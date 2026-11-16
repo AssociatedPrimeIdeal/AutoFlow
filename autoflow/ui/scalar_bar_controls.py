@@ -90,7 +90,9 @@ class ScalarBarControlsMixin:
         limits = (self._volume_scalar_range(obj, self._build_dataset(obj.data_key)) if self._is_volume_object(obj)
                   else obj.clim if obj.clim is not None else obj.actor.GetMapper().GetScalarRange())
         dialog = QtWidgets.QDialog(self.plotter.window())
-        dialog.setWindowTitle("Color limits")
+        scale = 1e-3 if obj.data_key == "pressure_gradient_volume" else 1.0
+        limits = tuple(float(value)*scale for value in limits)
+        dialog.setWindowTitle("Color limits (kPa/m)" if scale != 1.0 else "Color limits")
         form = QtWidgets.QFormLayout(dialog)
         low = QtWidgets.QLineEdit(f"{float(limits[0]):.10g}")
         high = QtWidgets.QLineEdit(f"{float(limits[1]):.10g}")
@@ -105,7 +107,7 @@ class ScalarBarControlsMixin:
 
         def apply():
             try:
-                self._set_scalar_bar_clim(uid, (float(low.text()), float(high.text())))
+                self._set_scalar_bar_clim(uid, (float(low.text())/scale, float(high.text())/scale))
             except (ValueError, TypeError) as exc:
                 error.setText(str(exc))
                 return

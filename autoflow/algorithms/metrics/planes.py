@@ -23,12 +23,32 @@ from .sampling import (
 )
 
 
+def _prepare_noise_keep_mask(noise_keep_mask, flow_shape):
+    if noise_keep_mask is None:
+        return None
+    keep = np.asarray(noise_keep_mask, dtype=bool)
+    if keep.ndim == 3:
+        keep = keep[..., np.newaxis]
+    if (keep.ndim != 4 or keep.shape[:3] != tuple(flow_shape[:3])
+            or keep.shape[3] not in (1, int(flow_shape[3]))):
+        raise ValueError("noise_keep_mask must use the velocity XYZ grid with one or T frames")
+    return keep
+
+
 def compute_plane_metrics(flow_xyzt3, segmask_binary_4d, spacing, origin, planes, RR=1000.0,
                           branch_labels_3d=None, path_info=None, forks=None,
                           paths=None, return_qc=False, segmentation_labels_3d=None,
                           segmentation_labels_4d=None, skip_support_mesh=False,
-                          progress_callback=None, sampling_context=None, flow_spacing=None):
+                          progress_callback=None, sampling_context=None, flow_spacing=None,
+                          noise_keep_mask=None):
+    """Measure the full ROI area and an optional noise-screened effective area.
+
+    ``noise_keep_mask`` is an explicit binary keep region on the velocity grid.
+    It screens flow/velocity samples without changing or reconnecting the ROI.
+    ``area_mm2`` remains the full ROI area for compatibility.
+    """
     flow = _ensure_flow5d(flow_xyzt3)
+    noise_keep_mask = _prepare_noise_keep_mask(noise_keep_mask, flow.shape)
     mask = np.asarray(segmask_binary_4d, dtype=bool)
     spacing = np.asarray(spacing, dtype=float).reshape(-1)[:3]
     origin = np.asarray(origin, dtype=float).reshape(-1)[:3]
@@ -58,7 +78,7 @@ def compute_plane_metrics(flow_xyzt3, segmask_binary_4d, spacing, origin, planes
     needs_support_mesh = not bool(skip_support_mesh)
     support_mesh_cache = (
         (sampling_context.support_mesh_cache if sampling_context is not None else
-         _build_plane_support_mesh_cache(mask, mask_phase_lookup, spacing, grid_origin))
+         _build_plane_support_mesh_cache(mask, mask_phase_lookup, spacing, grid_origin, planes=planes))
         if needs_support_mesh else None
     )
     if support_mesh_cache is not None and sampling_context is None:
@@ -97,7 +117,8 @@ def compute_plane_metrics(flow_xyzt3, segmask_binary_4d, spacing, origin, planes
         results.append(_compute_single_plane_metric(
             (flow, mask, spacing, origin, plane, Nt, RR,
              branch_grid, target_label, path_info, pp, mask_template, mask_phase_lookup,
-             support_mesh_cache, segmentation_labels_3d, segmentation_labels_4d, flow_spacing),
+             support_mesh_cache, segmentation_labels_3d, segmentation_labels_4d, flow_spacing,
+             noise_keep_mask),
             sampling_context=sampling_context,
         ))
         if progress_callback is not None:
@@ -120,7 +141,8 @@ def compute_plane_metrics(flow_xyzt3, segmask_binary_4d, spacing, origin, planes
 def _compute_single_plane_metric(args, sampling_context=None):
     (flow, mask, spacing, origin, plane, Nt, RR, branch_grid, target_label,
      path_info, path_points, mask_template, mask_phase_lookup,
-     support_mesh_cache, segmentation_labels_3d, segmentation_labels_4d, flow_spacing) = args
+     support_mesh_cache, segmentation_labels_3d, segmentation_labels_4d, flow_spacing,
+     noise_keep_mask) = args
     normal = np.asarray(plane.normal, dtype=float).reshape(3)
     normal = normal / (np.linalg.norm(normal) + 1e-12)
 
@@ -135,6 +157,9 @@ def _compute_single_plane_metric(args, sampling_context=None):
     flowrate_fwd = []     
     flowrate_rev = []     
     area = []
+    effective_area = []
+    noise_support = [None] * Nt
+    cut_support = [None] * Nt
     meanv_t = []         
     meanv_fwd_t = []     
     meanv_rev_t = []     
@@ -168,6 +193,7 @@ def _compute_single_plane_metric(args, sampling_context=None):
             flowrate.append(0.0); flowrate_fwd.append(0.0); flowrate_rev.append(0.0)
             meanv_t.append(0.0); meanv_fwd_t.append(0.0); meanv_rev_t.append(0.0)
             area.append(0.0)
+            effective_area.append(0.0)
             continue
         vec = np.asarray(
             _sample_field_from_slice_spec(flow[..., t, :], mask.shape[:3], "flow", slice_spec,
@@ -175,11 +201,29 @@ def _compute_single_plane_metric(args, sampling_context=None):
             dtype=float,
         )
         ca = np.asarray(slice_spec["areas"], dtype=float).reshape(-1)
+        area.append(float(np.sum(ca)) if len(ca) else 0.0)
         if vec.ndim != 2 or vec.shape[1] != 3 or len(vec) != len(ca):
             flowrate.append(0.0); flowrate_fwd.append(0.0); flowrate_rev.append(0.0)
             meanv_t.append(0.0); meanv_fwd_t.append(0.0); meanv_rev_t.append(0.0)
-            area.append(float(np.sum(ca)) if len(ca) else 0.0)
+            effective_area.append(0.0)
             continue
+
+        ids = np.asarray(slice_spec["cell_ids"], dtype=np.int64)
+        cut_support[t] = {"shape": list(mask.shape[:3]), "spacing": np.asarray(spacing).tolist(),
+                          "offset": 0. if flow_spacing is not None else .5,
+                          "ids": np.unique(ids).tolist(), "excluded": []}
+        if noise_keep_mask is not None:
+            keep = np.asarray(_sample_field_from_slice_spec(
+                noise_keep_mask[..., min(t, noise_keep_mask.shape[3] - 1)],
+                mask.shape[:3], "noise_support", slice_spec,
+                field_spacing=flow_spacing, mask_spacing=spacing, origin=origin,
+            ), dtype=bool).reshape(-1)
+            if keep.size != ca.size:
+                raise ValueError("Noise keep-mask samples do not match plane cut cells")
+            noise_support[t] = {"roi_mm2": area[-1], "excluded_mm2": float(np.sum(ca[~keep])),
+                                "cells": int(keep.size), "excluded_cells": int(np.count_nonzero(~keep))}
+            cut_support[t]["excluded"] = np.unique(ids[~keep]).tolist()
+            vec, ca = vec[keep], ca[keep]
 
         proj = np.dot(vec, normal)
         proj_fwd = proj * float(forward_sign)
@@ -187,6 +231,7 @@ def _compute_single_plane_metric(args, sampling_context=None):
         neg_mask = proj_fwd < 0.0
 
         area_t = float(np.sum(ca)) if len(ca) else 0.0
+        effective_area.append(area_t)
         sample_valid[t] = bool(area_t > 0 and np.all(np.isfinite(vec)) and np.all(np.isfinite(ca)))
 
         fr = float(np.sum(proj * ca) / 100.0) if area_t > 0.0 else 0.0
@@ -217,7 +262,6 @@ def _compute_single_plane_metric(args, sampling_context=None):
         meanv_t.append(mv)
         meanv_fwd_t.append(mv_fwd)
         meanv_rev_t.append(mv_rev)
-        area.append(area_t)
 
     netflow_mag = float(abs(np.mean(flowrate)) * RR / 1000.0) if len(flowrate) else 0.0
     netflow_fwd = float(np.mean(flowrate_fwd) * RR / 1000.0) if len(flowrate_fwd) else 0.0
@@ -238,7 +282,9 @@ def _compute_single_plane_metric(args, sampling_context=None):
         "roi_revision": int(getattr(plane, "roi_revision", 0)),
         "sample_valid_t": sample_valid,
         "rr_ms": float(RR),
-        "sample_invalid_reason_t": ["" if valid else "Empty or non-finite ROI support" for valid in sample_valid],
+        "sample_invalid_reason_t": ["" if valid else (
+            "Empty or non-finite effective ROI after noise removal" if noise_keep_mask is not None
+            else "Empty or non-finite ROI support") for valid in sample_valid],
         "sampling_status": "complete" if all(sample_valid) else "partial" if any(sample_valid) else "not_assessable",
         "peakv_cm_s_t": peak_abs_t,
         "peakv_forward_cm_s_t": peak_forward_t,
@@ -256,6 +302,11 @@ def _compute_single_plane_metric(args, sampling_context=None):
         "meanv_cm_s": float(np.mean(meanv_t)) if meanv_t else 0.0,
         "meanv_cm_s_t": [float(x) for x in meanv_t],
         "area_mm2": [float(x) for x in area],
+        "roi_area_mm2": [float(x) for x in area],
+        "effective_area_mm2": [float(x) for x in effective_area],
+        "noise_mask_applied": noise_keep_mask is not None,
+        "noise_roi_support": noise_support if noise_keep_mask is not None else None,
+        "review_cut_cells_t": cut_support,
         "roi_source_frame_t": roi_source_frame_t,
         "roi_carried_forward_t": roi_carried_forward_t,
         "roi_interpolated_t": roi_interpolated_t,
@@ -304,7 +355,7 @@ def _compute_single_plane_metric(args, sampling_context=None):
 def _compute_plane_metrics_process_chunk(
     indexed_planes, flow, mask, spacing, origin, RR, branch_labels_3d,
     path_info, paths, segmentation_labels_3d, segmentation_labels_4d,
-    progress_path, flow_spacing=None,
+    progress_path, flow_spacing=None, noise_keep_mask=None,
 ):
     indices = [int(index) for index, _plane in indexed_planes]
     planes = [plane for _index, plane in indexed_planes]
@@ -324,6 +375,7 @@ def _compute_plane_metrics_process_chunk(
             segmentation_labels_3d=segmentation_labels_3d,
             segmentation_labels_4d=segmentation_labels_4d,
             progress_callback=_mark_progress if progress_path else None, flow_spacing=flow_spacing,
+            noise_keep_mask=noise_keep_mask,
         )
     return list(zip(indices, metrics))
 
@@ -331,7 +383,7 @@ def _compute_plane_metrics_process_chunk(
 def _run_plane_metric_processes(
     flow, mask, spacing, origin, planes, RR, branch_labels_3d, path_info,
     paths, segmentation_labels_3d, segmentation_labels_4d, max_workers,
-    progress_callback, flow_spacing=None,
+    progress_callback, flow_spacing=None, noise_keep_mask=None,
 ):
     import tempfile
     from joblib import Parallel, delayed
@@ -346,6 +398,7 @@ def _run_plane_metric_processes(
                 delayed(_compute_plane_metrics_process_chunk)(
                     chunk, flow, mask, spacing, origin, RR, branch_labels_3d,
                     path_info, paths, segmentation_labels_3d, segmentation_labels_4d, progress_path, flow_spacing,
+                    noise_keep_mask,
                 ) for chunk in chunks if chunk
             )
         chunk_results = _wait_plane_processes(calculate, progress_path, len(planes), progress_callback)
@@ -360,8 +413,9 @@ def compute_plane_metrics_multithread(flow_xyzt3, segmask_binary_4d, spacing, or
                                        branch_labels_3d=None, path_info=None, forks=None,
                                        paths=None, return_qc=False, max_workers=None,
                                        segmentation_labels_3d=None, segmentation_labels_4d=None,
-                                       progress_callback=None, flow_spacing=None):
+                                       progress_callback=None, flow_spacing=None, noise_keep_mask=None):
     flow = _ensure_flow5d(flow_xyzt3)
+    noise_keep_mask = _prepare_noise_keep_mask(noise_keep_mask, flow.shape)
     mask = np.asarray(segmask_binary_4d, dtype=bool)
     spacing = np.asarray(spacing, dtype=float).reshape(-1)[:3]
     origin = np.asarray(origin, dtype=float).reshape(-1)[:3]
@@ -397,13 +451,14 @@ def compute_plane_metrics_multithread(flow_xyzt3, segmask_binary_4d, spacing, or
             segmentation_labels_3d=segmentation_labels_3d,
             segmentation_labels_4d=segmentation_labels_4d,
             progress_callback=progress_callback, flow_spacing=flow_spacing,
+            noise_keep_mask=noise_keep_mask,
         )
         return result
     else:
         results = _run_plane_metric_processes(
             flow, mask, spacing, origin, planes, RR, branch_labels_3d,
             path_info, paths, segmentation_labels_3d, segmentation_labels_4d,
-            max_workers, progress_callback, flow_spacing,
+            max_workers, progress_callback, flow_spacing, noise_keep_mask,
         )
     results, qc = apply_internal_consistency_to_metrics(results, path_info=path_info, forks=forks)
     for plane_index, metric in enumerate(results):

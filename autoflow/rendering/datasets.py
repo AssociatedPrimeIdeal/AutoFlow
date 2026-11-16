@@ -92,16 +92,20 @@ def active_wrap_mesh(result, t, spacing, origin, *, counts=False):
     return _extract_surface(grid.threshold(0.5, scalars='active', preference='cell'))
 
 
-def noise_display_points(workspace, max_points=40000):
+def noise_display_points(workspace, max_points=40000, *, phase=None):
     """Sparse rejected-voxel centres; zero-signal padding is omitted in 3D."""
     if workspace.pcmra_render_mask is None:
         return None
     mask = np.asarray(workspace.pcmra_render_mask, dtype=bool)
-    rejected = ~mask if mask.ndim == 3 else ~np.any(mask, axis=3)
+    t = int(getattr(workspace, "current_t", 0) if phase is None else phase)
+    rejected = ~mask if mask.ndim == 3 else ~mask[..., min(max(t, 0), mask.shape[3] - 1)]
     values = rejected.astype(np.float32)
     if workspace.mag_raw is not None:
         magnitude = np.asarray(workspace.mag_raw)
-        mean = np.mean(np.nan_to_num(magnitude, nan=0.0, posinf=0.0, neginf=0.0), axis=3, dtype=np.float64) if magnitude.ndim == 4 else magnitude
+        if mask.ndim == 4 and magnitude.ndim == 4:
+            mean = np.nan_to_num(magnitude[..., min(max(t, 0), magnitude.shape[3] - 1)], nan=0.0, posinf=0.0, neginf=0.0)
+        else:
+            mean = np.mean(np.nan_to_num(magnitude, nan=0.0, posinf=0.0, neginf=0.0), axis=3, dtype=np.float64) if magnitude.ndim == 4 else magnitude
         if mean.shape == rejected.shape:
             threshold = float((workspace.noise_removal_result or {}).get('magnitude_threshold', 0.0))
             if threshold <= 0:
@@ -138,18 +142,23 @@ def _display_phase(array, t):
     return array[..., min(max(0, int(t)), array.shape[3]-1)] if array.ndim == 4 else array
 
 
-def _smooth_display_values(mesh, values, iterations):
-    """Smooth finite display samples, without making unavailable samples valid."""
+def _display_smoothing_operator(mesh):
     from scipy.sparse import csr_matrix
-    values = np.asarray(values, dtype=np.float32)
-    valid = np.isfinite(values)
-    if not iterations or not np.any(valid):
-        return values
     faces = mesh.faces.reshape(-1, 4)[:, 1:]
     row = np.r_[faces[:, 0], faces[:, 1], faces[:, 2], faces[:, 1], faces[:, 2], faces[:, 0]]
     col = np.r_[faces[:, 1], faces[:, 2], faces[:, 0], faces[:, 0], faces[:, 1], faces[:, 2]]
     adjacency = csr_matrix((np.ones(len(row)), (row, col)), shape=(mesh.n_points, mesh.n_points))
     degree = np.maximum(np.asarray(adjacency.sum(axis=1)).ravel(), 1.)
+    return adjacency, degree
+
+
+def _smooth_display_values(mesh, values, iterations, *, operator=None):
+    """Smooth finite display samples, without making unavailable samples valid."""
+    values = np.asarray(values, dtype=np.float32)
+    valid = np.isfinite(values)
+    if not iterations or not np.any(valid):
+        return values
+    adjacency, degree = _display_smoothing_operator(mesh) if operator is None else operator
     numerator, weight = np.where(valid, values, 0.).astype(float), valid.astype(float)
     for _ in range(int(iterations)):
         numerator = .7*numerator + .3*(adjacency@numerator)/degree
@@ -259,15 +268,21 @@ def metric_display_mesh(workspace, data_key, t):
             native_labels = np.ones(volume.shape, np.uint8)
         occupied = np.argwhere(lumen)
         if len(occupied):
-            _, nearest = cKDTree((occupied+offset)*spacing+origin).query(surface.points)
+            _, nearest = cKDTree((occupied+offset)*spacing+origin).query(
+                surface.points, workers=4 if surface.n_points >= 8192 else 1)
             surface_labels = native_labels[tuple(occupied[nearest].T)]
+            # Scan the native volume once, then group only supported cells.
+            # Re-scanning XYZ for every anatomical label dominates cold play.
+            support_coordinates = np.argwhere(support)
+            support_labels = native_labels[tuple(support_coordinates.T)]
             for label in np.unique(surface_labels):
                 target = np.flatnonzero(surface_labels == label)
-                coordinates = np.argwhere(support & (native_labels == label))
+                coordinates = support_coordinates[support_labels == label]
                 if not len(coordinates):
                     continue
                 k = min(4, len(coordinates))
-                dist, indices = cKDTree((coordinates+offset)*spacing+origin).query(surface.points[target], k=k)
+                dist, indices = cKDTree((coordinates+offset)*spacing+origin).query(
+                    surface.points[target], k=k, workers=4 if len(target) >= 8192 else 1)
                 if k == 1:
                     dist, indices = dist[:, None], indices[:, None]
                 weights = 1./np.maximum(dist, .03)**2
@@ -275,6 +290,14 @@ def metric_display_mesh(workspace, data_key, t):
                 available = dist[:, 0] <= max_distance
                 values[target[available]] = ((samples*weights).sum(axis=1)/weights.sum(axis=1))[available]
     result = surface.copy(deep=True)
-    result.point_data[scalar] = _smooth_display_values(result, values, cfg["scalar_smoothing_iterations"])
+    operator = None
+    if cfg["scalar_smoothing_iterations"] and np.any(np.isfinite(values)):
+        cached_operator = getattr(workspace, '_metric_display_smoothing_cache', None)
+        if cached_operator is None or cached_operator[0] != key:
+            cached_operator = (key, _display_smoothing_operator(surface))
+            workspace._metric_display_smoothing_cache = cached_operator
+        operator = cached_operator[1]
+    result.point_data[scalar] = _smooth_display_values(
+        result, values, cfg["scalar_smoothing_iterations"], operator=operator)
     result.point_data["display_valid"] = np.isfinite(result.point_data[scalar]).astype(np.uint8)
     return result

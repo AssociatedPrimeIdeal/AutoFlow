@@ -294,6 +294,11 @@ class ConnectionGraph:
     def resolve(self, name, spec):
         anchor = spec["anchor"]
         from .label_branches import BRANCH_ANCHORS, LabelBranches
+        if anchor == "straight_label_trunk":
+            from .straight_trunk import straight_trunk
+            if 'label_branches' not in self.cache:
+                self.cache['label_branches'] = LabelBranches(self)
+            return straight_trunk(self.cache['label_branches'], name, spec)
         if anchor in BRANCH_ANCHORS:
             if 'label_branches' not in self.cache:
                 self.cache['label_branches'] = LabelBranches(self)
@@ -420,7 +425,7 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
     anchors = {spec["anchor"] for spec in rule["placements"]}
     from .label_branches import BRANCH_ANCHORS
     source = ("single_label_branches" if anchors <= BRANCH_ANCHORS else
-              "continuous_label_trunks" if anchors <= {"label_trunk", "label_reference"} else
+              "continuous_label_trunks" if anchors <= {"label_trunk", "label_reference", "straight_label_trunk"} else
               "observed_label_connections" if "label_connections" in anchors else
               "label_path_properties" if anchors <= {"label_level", "label_longest", "label_terminal"}
               else "anatomical_landmarks")
@@ -446,6 +451,8 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                 missing = sum(row.get('failed_components',0) for row in placement_qc['trunk_selection']) or 1
                 qc["requested_plane_count"] += count*missing
                 qc.setdefault("omitted_positions", []).append({"reason":reason,"placement_index":placement_index})
+        if spec["anchor"] == "straight_label_trunk":
+            placement_qc["trunk_selection"] = list(context.cache['label_branches'].audit)
         if spec["anchor"] in BRANCH_ANCHORS:
             placement_qc["branch_selection"] = list(context.cache['label_branches'].audit)
             if reason and selections:

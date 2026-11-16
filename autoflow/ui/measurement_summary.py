@@ -101,6 +101,7 @@ class MeasurementSummary(QtWidgets.QFrame):
         self.reading.show()
         for index, (name_label, value_label) in enumerate(self.stat_labels):
             populated = index < len(statistics)
+            self.statistics.layout().setColumnStretch(index, int(populated))
             if populated:
                 name, number = statistics[index]
                 name_label.setText(name)
@@ -131,7 +132,7 @@ class MeasurementSummary(QtWidgets.QFrame):
                 reading = QtWidgets.QHBoxLayout()
                 reading.setContentsMargins(0, 0, 0, 0)
                 reading.setSpacing(5)
-                value_label = self._label("statValue")
+                value_label = self._label("secondary" if name in ("Forward flow", "Reverse flow") else "statValue")
                 unit_label = self._label("secondary")
                 unit_label.setText(unit)
                 reading.addWidget(value_label)

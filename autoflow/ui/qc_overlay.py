@@ -29,7 +29,7 @@ class QCOverlay(QtCore.QObject):
         local = np.array([r["point_mm"] for r in self.records], dtype=float).reshape(-1, 3)
         self.points = self.scene.world_to_display_points(local + self.scene.workspace.origin) if len(local) else local
         with self.scene.render_batch():
-            for status, color in (("fail", "#e03131"), ("warn", "#ffd43b"), ("stale", "#868e96")):
+            for status, color in (("fail", "#e03131"), ("warn", "#df4751"), ("stale", "#868e96")):
                 indices = [i for i, record in enumerate(self.records) if record["status"] == status]
                 data = pv.PolyData(self.points[indices])
                 if status not in self.actors and len(indices):

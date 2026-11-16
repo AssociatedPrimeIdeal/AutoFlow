@@ -47,13 +47,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--correction", action="store_true", help="Run background correction, phase unwrapping, DV reconstruction when applicable, Noise Removal, then PC-MRA before segmentation; defaults to lap4D with no mask.")
     parser.add_argument("--generate-pcmra", action="store_true", default=None, help="Generate PC-MRA from current working velocity after requested correction steps.")
     parser.add_argument("--noise-removal", action=argparse.BooleanOptionalAction, default=None, help="Filter only PC-MRA display; enabled by default. Preserve magnitude, velocity and measurement ROI.")
-    parser.add_argument("--noise-removal-method", choices=["magnitude_temporal", "magnitude"], default=None)
+    parser.add_argument("--noise-removal-method", choices=["magnitude_temporal", "magnitude_local_velocity"], default=None)
     parser.add_argument("--noise-magnitude-fraction", type=float, default=None, help="Fraction of maximum temporal-mean magnitude; default 0.05. 0 keeps all positive magnitude.")
     parser.add_argument("--noise-velocity-std-max", type=float, default=None, help="Fraction of maximum temporal speed SD; default 0.80. 0 disables temporal screening; not VENC-normalized.")
-    parser.add_argument("--noise-coherence", dest="noise_coherence_enabled", action=argparse.BooleanOptionalAction,
-                        default=None, help="Continuous PC-MRA display coherence weighting; enabled by default.")
-    parser.add_argument("--noise-coherence-strength", choices=["medium", "strong"], default=None,
-                        help="Display weighting strength; default strong. Does not change measured values.")
+    parser.add_argument("--noise-local-magnitude-ratio", type=float, default=None, help="Local magnitude ratio; default 0.75.")
+    parser.add_argument("--noise-local-sigma-mm", type=float, default=None, help="Physical Gaussian standard deviation in mm; default 2.")
+    parser.add_argument("--noise-velocity-gate", dest="noise_velocity_gate_enabled", action=argparse.BooleanOptionalAction,
+                        default=None, help="Require sufficient VENC-normalized speed for additional local rejection; default on.")
+    parser.add_argument("--noise-velocity-percentile", type=float, default=None, help="Temporal normalized-speed percentile; default 90.")
+    parser.add_argument("--noise-velocity-threshold", type=float, default=None, help="Normalized-speed gate; default 0.1. Applies only to local rejection.")
     parser.add_argument("--bgc", dest="background_phase_correction", action="store_true", help="Run background phase correction after loading, before segmentation.")
     parser.add_argument(
         "--bgc-method",
@@ -179,12 +181,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--junction-cluster-min-cycle-rank", type=int, default=None,
         help="Minimum independent-cycle count for a junction-cluster candidate (default: 2).")
     parser.add_argument("--cycle-flow-threshold", type=float, default=None,
-                        help="Delete positive-label paths, including cross-label paths, with Flow C strictly below this value in [0, 1] (default: 0.3); zero disables deletions.")
+                        help="Delete positive-label paths, including cross-label paths, with Flow C strictly below this value in [0, 1] (default: 0.25); zero disables deletions.")
     cycle_guard = parser.add_mutually_exclusive_group()
     cycle_guard.add_argument("--cycle-preserve-connectivity", dest="cycle_preserve_connectivity", action="store_true",
-                             help="Protect physical components, endpoints and positive-label coverage during Flow filtering (default).")
+                             help="Protect physical components and positive-label coverage during Flow filtering (default).")
     cycle_guard.add_argument("--no-cycle-preserve-connectivity", dest="cycle_preserve_connectivity", action="store_false",
-                             help="Allow Flow filtering to split/remove components and terminal paths; unknown-label edges remain outside filtering.")
+                             help="Allow Flow filtering to split or erase components and eliminate labels; unknown-label edges remain outside filtering.")
     parser.set_defaults(cycle_preserve_connectivity=None)
     parser.add_argument(
         "--min-edge-points",
@@ -205,7 +207,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument("--autoseg", action="store_true", help="If the loaded case has no segmentation, run auto segmentation before segmentation-dependent steps.")
-    parser.add_argument("--autoseg-backend", default=None, help="Auto segmentation backend: nnUNet4D for temporal prediction or nnUNet for static 3D prediction copied across time.")
+    parser.add_argument("--autoseg-backend", default=None, choices=['nnUNet4D'], help="4D temporal auto segmentation.")
     parser.add_argument("--autoseg-model", default=None, help="Auto segmentation model folder, or 'auto' for the backend-specific Dataset7010/Dataset7020 profile.")
     parser.add_argument("--autoseg-checkpoint", default=None, help="Checkpoint name, or 'auto' for Dataset7010 final / Dataset7020 best.")
     parser.add_argument(
@@ -213,7 +215,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Auto segmentation folds: single, all (ensemble), or comma-separated fold IDs (default: single).",
     )
-    parser.add_argument("--autoseg-device", default=None, help="Auto segmentation device: auto, cpu, or cuda.")
+    parser.add_argument("--autoseg-device", default=None, help="Auto, CPU, or detected GPU IDs, for example cuda:0 or cuda:0,2.")
+    parser.add_argument("--autoseg-prediction-mode", choices=['all', 'peak_pcmra'], default=None, help="Predict all phases (default), or only the frame with the strongest mean PC-MRA signal.")
+    parser.add_argument("--autoseg-gpu-memory-limit-gb", type=float, default=None, help="Auto segmentation GPU memory budget per device, in GB (default: 24).")
+    parser.add_argument("--autoseg-ram-memory-limit-gb", type=float, default=None, help="Auto segmentation shared RAM budget, in GB (default: 64).")
     parser.add_argument("--autoseg-label-map", default=None, help="Optional JSON label remap passed to auto segmentation.")
     parser.add_argument(
         "--force-recompute-seg",
@@ -300,8 +305,11 @@ def main() -> int:
         "noise_removal_method": args.noise_removal_method,
         "noise_magnitude_fraction": args.noise_magnitude_fraction,
         "noise_velocity_std_max": args.noise_velocity_std_max,
-        "noise_coherence_enabled": args.noise_coherence_enabled,
-        "noise_coherence_strength": args.noise_coherence_strength,
+        "noise_local_magnitude_ratio": args.noise_local_magnitude_ratio,
+        "noise_local_sigma_mm": args.noise_local_sigma_mm,
+        "noise_velocity_gate_enabled": args.noise_velocity_gate_enabled,
+        "noise_velocity_percentile": args.noise_velocity_percentile,
+        "noise_velocity_threshold": args.noise_velocity_threshold,
         "background_phase_method": args.bgc_method,
         "background_phase_corr_fit_order": args.background_phase_fit_order,
         "background_phase_threshold": args.background_phase_threshold,
@@ -365,6 +373,9 @@ def main() -> int:
         "autoseg_checkpoint": args.autoseg_checkpoint,
         "autoseg_folds": args.autoseg_folds,
         "autoseg_device": args.autoseg_device,
+        "autoseg_prediction_mode": args.autoseg_prediction_mode,
+        "autoseg_gpu_memory_limit_gb": args.autoseg_gpu_memory_limit_gb,
+        "autoseg_ram_memory_limit_gb": args.autoseg_ram_memory_limit_gb,
         "autoseg_label_map": args.autoseg_label_map,
         "force_recompute_seg": args.force_recompute_seg,
         "ignore_embedded_segmentation": args.ignore_embedded_segmentation,
@@ -428,8 +439,12 @@ def main() -> int:
     from .case_types import NoiseRemovalConfig
     try:
         NoiseRemovalConfig(method=config.noise_removal_method, magnitude_fraction=config.noise_magnitude_fraction,
-                           velocity_std_max=config.noise_velocity_std_max, coherence_enabled=config.noise_coherence_enabled,
-                           coherence_strength=config.noise_coherence_strength)
+                           velocity_std_max=config.noise_velocity_std_max,
+                           local_magnitude_ratio=config.noise_local_magnitude_ratio,
+                           local_sigma_mm=config.noise_local_sigma_mm,
+                           velocity_gate_enabled=config.noise_velocity_gate_enabled,
+                           velocity_percentile=config.noise_velocity_percentile,
+                           velocity_threshold=config.noise_velocity_threshold)
     except ValueError as exc:
         parser.error(str(exc))
     results, _ = run_batch(config)

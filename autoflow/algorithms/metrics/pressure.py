@@ -1,10 +1,10 @@
 """Pressure gradients, relative-pressure reconstruction and centreline profiles."""
 
 import numpy as np
-from ...task_control import report_progress
+from ...task_control import check_cancelled, report_progress
 from scipy.ndimage import binary_erosion, gaussian_filter, generate_binary_structure, label
 from scipy.sparse import bmat, csc_matrix, csr_matrix, diags
-from scipy.sparse.linalg import LinearOperator, cg, factorized, minres, spsolve
+from scipy.sparse.linalg import LinearOperator, cg, factorized, minres, spsolve, splu
 
 try:
     import pyamg
@@ -14,12 +14,32 @@ except ImportError:  # Keep source checkouts usable before dependencies are refr
 from ._common import _ensure_mask4d
 
 
-def _periodic_central_difference(values, dt_s):
+class _SparsePressureFactor:
+    """Reusable direct factor with a conservative cache memory estimate."""
+
+    def __init__(self, matrix):
+        self._factor = splu(matrix.tocsc())
+        # SuperLU owns its factors outside NumPy. Account for their storage,
+        # permutations and allocation overhead rather than counting a closure.
+        from ...core.cache import cache_bytes
+        self.cache_nbytes = 2 * (cache_bytes(self._factor.L) + cache_bytes(self._factor.U)
+                                 + self._factor.perm_r.nbytes + self._factor.perm_c.nbytes)
+
+    def __call__(self, rhs):
+        return self._factor.solve(rhs)
+
+
+def _periodic_central_difference(values, dt_s, centers=None):
     """Central temporal derivative with the cardiac cycle treated as periodic."""
     arr = np.asarray(values)
     if arr.ndim < 2 or arr.shape[-2] <= 1:
-        return np.zeros_like(arr, dtype=np.result_type(arr, np.float32))
+        return np.zeros_like(arr if centers is None else arr[centers], dtype=np.result_type(arr, np.float32))
     dt = max(float(dt_s), 1e-12)
+    if centers is not None:
+        phase = centers[-1]
+        after = centers[:-1] + ((phase + 1) % arr.shape[-2],)
+        before = centers[:-1] + ((phase - 1) % arr.shape[-2],)
+        return (arr[after] - arr[before]) / (2.0 * dt)
     return (np.roll(arr, -1, axis=-2) - np.roll(arr, 1, axis=-2)) / (2.0 * dt)
 
 
@@ -298,38 +318,33 @@ def _build_ste_mac_system(mask_t, spacing_m):
         low_coords = face_low[axis]
         offset = int(face_offsets[axis])
         face_map = face_maps[axis]
-        for local_id, low_coord in enumerate(low_coords):
-            row = offset + int(local_id)
-            matrix_rows.append(row)
-            matrix_cols.append(row)
-            matrix_data.append(diagonal)
-            for direction, step in enumerate(spacing_m):
-                for sign in (-1, 1):
-                    neighbour = low_coord.copy()
-                    neighbour[direction] += sign
-                    if np.any(neighbour < 0) or np.any(neighbour >= np.asarray(mask_t.shape)):
-                        continue
-                    neighbour_id = int(face_map[tuple(neighbour)])
-                    if neighbour_id >= 0:
-                        matrix_rows.append(row)
-                        matrix_cols.append(offset + neighbour_id)
-                        matrix_data.append(-1.0 / (step * step))
+        rows = offset + np.arange(len(low_coords), dtype=np.int32)
+        matrix_rows.append(rows)
+        matrix_cols.append(rows)
+        matrix_data.append(np.full(len(rows), diagonal))
+        for direction, step in enumerate(spacing_m):
+            for sign in (-1, 1):
+                neighbour = low_coords.copy()
+                neighbour[:, direction] += sign
+                inside = ((neighbour[:, direction] >= 0)
+                          & (neighbour[:, direction] < mask_t.shape[direction]))
+                candidates = np.flatnonzero(inside)
+                ids = face_map[tuple(neighbour[inside].T)]
+                present = ids >= 0
+                matrix_rows.append(rows[candidates[present]])
+                matrix_cols.append(offset + ids[present])
+                matrix_data.append(np.full(np.count_nonzero(present), -1.0/(step*step)))
     velocity_laplacian = csr_matrix(
-        (matrix_data, (matrix_rows, matrix_cols)),
+        (np.concatenate(matrix_data), (np.concatenate(matrix_rows), np.concatenate(matrix_cols))),
         shape=(face_count, face_count),
         dtype=np.float64,
     )
 
-    div_rows = []
-    div_cols = []
-    div_data = []
-    for face_id, (low_coord, high_coord, axis) in enumerate(zip(all_low, all_high, all_axis)):
-        scale = 1.0 / spacing_m[int(axis)]
-        low_id = int(cell_index[tuple(low_coord)])
-        high_id = int(cell_index[tuple(high_coord)])
-        div_rows.extend((low_id, high_id))
-        div_cols.extend((face_id, face_id))
-        div_data.extend((scale, -scale))
+    # Each face contributes to its two adjacent pressure cells.
+    scales = 1.0/np.asarray(spacing_m)[all_axis]
+    div_rows = np.column_stack((cell_index[tuple(all_low.T)], cell_index[tuple(all_high.T)])).ravel()
+    div_cols = np.repeat(np.arange(face_count, dtype=np.int32), 2)
+    div_data = np.column_stack((scales, -scales)).ravel()
     divergence = csr_matrix(
         (div_data, (div_rows, div_cols)),
         shape=(n_cells, face_count),
@@ -382,10 +397,15 @@ def _solve_ste_mac_pressure(grad_t, system):
 
     matrix = system["matrix"]
     solution = None
-    if matrix.shape[0] <= 12000:
+    if matrix.shape[0] <= 48000:
         try:
-            candidate = np.asarray(spsolve(matrix.tocsc(), rhs), dtype=np.float64)
-            if np.all(np.isfinite(candidate)):
+            solver = system.get('direct_solver')
+            if solver is None:
+                solver = _SparsePressureFactor(matrix)
+                system['direct_solver'] = solver
+            candidate = np.asarray(solver(rhs), dtype=np.float64)
+            residual = np.linalg.norm(matrix @ candidate - rhs) / max(np.linalg.norm(rhs), 1.0)
+            if np.all(np.isfinite(candidate)) and np.isfinite(residual) and residual <= 1e-8:
                 solution = candidate
         except Exception:
             solution = None
@@ -477,6 +497,8 @@ def reconstruct_relative_pressure_map(pressure_gradient_array, support_mask, spa
             rhs = system["rhs_operator"] @ rhs_rows
             sol = _solve_reconstruction_system(system, rhs)
 
+        # Solving can add a factor/preconditioner; refresh the byte accounting.
+        system_cache[cache_key] = system
         pressure_t = np.zeros(mask_t.shape, dtype=np.float32)
         coords = system["coords"]
         if len(coords):
@@ -634,8 +656,34 @@ def compute_centerline_pressure_profiles(relative_pressure_array, centerline_pat
     return profiles
 
 
+def _pressure_stencil(velocity, centers, dt_s, spacing_m, rho, viscosity_pa_s, use_convection):
+    """Return Pa/m from native cm/s samples, bounding temporary FP64 storage."""
+    vectors = np.empty((len(centers[0]), 3), dtype=np.float32)
+    for start in range(0, len(vectors), 65536):
+        check_cancelled()
+        block = slice(start, start + 65536)
+        indices = tuple(axis[block] for axis in centers)
+        vc = velocity[indices].astype(np.float64)
+        phase = indices[-1]
+        nt = velocity.shape[3]
+        previous = velocity[indices[:-1] + ((phase - 1) % nt,)]
+        following = velocity[indices[:-1] + ((phase + 1) % nt,)]
+        gradient = np.subtract(following, previous, dtype=np.float64) * (-rho * 0.01 / (2.0 * dt_s))
+        for axis, step_m in enumerate(spacing_m):
+            before, after = list(indices), list(indices)
+            before[axis] = before[axis] - 1
+            after[axis] = after[axis] + 1
+            low = velocity[tuple(before)].astype(np.float64)
+            high = velocity[tuple(after)].astype(np.float64)
+            gradient += ((high - vc) + (low - vc)) * (viscosity_pa_s * 0.01 / step_m**2)
+            if use_convection:
+                gradient -= (high - low) * vc[:, axis, None] * (rho * 0.0001 / (2.0 * step_m))
+        vectors[block] = gradient
+    return vectors
+
+
 def compute_pressure_gradient_metrics(mask4d, flow, spacing, rr, rho=1060.0, viscosity=4.0,
-                                      smoothing_sigma=0.0, support_erosion_iters=1, use_convective_acceleration=True,
+                                      smoothing_sigma=0.0, support_erosion_iters=0, use_convective_acceleration=True,
                                       pressure_method="ppe", centerline_paths=None,
                                       origin=(0, 0, 0)):
     mask4d = _ensure_mask4d(mask4d)
@@ -679,8 +727,11 @@ def compute_pressure_gradient_metrics(mask4d, flow, spacing, rr, rho=1060.0, vis
     work_flow = flow[spatial_slices + (slice(None), slice(None))]
     finite_velocity = np.all(np.isfinite(work_flow), axis=-1)
     valid_samples = work_mask & finite_velocity
-    velocity = np.where(finite_velocity[..., None], work_flow, 0.0).astype(np.float32) / 100.0
+    # Keep acquired cm/s values intact until differences have been taken.
+    # Rounding each sample to float32 m/s first loses small curvatures.
+    velocity = work_flow
     if sigma > 0.0:
+        velocity = np.where(finite_velocity[..., None], work_flow, np.float32(0))
         weights = valid_samples.astype(np.float32)
         denominator = gaussian_filter(weights, sigma=(sigma, sigma, sigma, 0.0), mode='constant')
         for comp in range(3):
@@ -710,38 +761,17 @@ def compute_pressure_gradient_metrics(mask4d, flow, spacing, rr, rho=1060.0, vis
             )
     # Gather only supported stencil centres; preserve all difference formulas,
     # temporal neighbours, solver settings and full-size public output arrays.
-    dx, dy, dz = [float(max(s, 1e-12)) for s in spacing_m]
     inner_indices = np.nonzero(support_work[1:-1, 1:-1, 1:-1, :])
     centers = tuple(index + 1 for index in inner_indices[:3]) + (inner_indices[3],)
-    vc = velocity[centers]
-    du_dt = _periodic_central_difference(velocity, dt_s)[1:-1, 1:-1, 1:-1, :, :][inner_indices]
-    conv = np.zeros_like(vc, dtype=np.float32)
-    lap = np.zeros_like(vc, dtype=np.float32)
-    axis_indices = []
-    for axis in range(3):
-        before, after = list(centers), list(centers)
-        before[axis] = before[axis] - 1
-        after[axis] = after[axis] + 1
-        axis_indices.append((tuple(before), tuple(after)))
-    for comp in range(3):
-        before_x, after_x = axis_indices[0]
-        before_y, after_y = axis_indices[1]
-        before_z, after_z = axis_indices[2]
-        du_dx = (velocity[after_x + (comp,)] - velocity[before_x + (comp,)]) / (2.0 * dx)
-        du_dy = (velocity[after_y + (comp,)] - velocity[before_y + (comp,)]) / (2.0 * dy)
-        du_dz = (velocity[after_z + (comp,)] - velocity[before_z + (comp,)]) / (2.0 * dz)
-        d2u_dx2 = (velocity[after_x + (comp,)] - 2.0 * vc[..., comp] + velocity[before_x + (comp,)]) / (dx * dx)
-        d2u_dy2 = (velocity[after_y + (comp,)] - 2.0 * vc[..., comp] + velocity[before_y + (comp,)]) / (dy * dy)
-        d2u_dz2 = (velocity[after_z + (comp,)] - 2.0 * vc[..., comp] + velocity[before_z + (comp,)]) / (dz * dz)
-        if use_convective_acceleration:
-            conv[..., comp] = vc[..., 0] * du_dx + vc[..., 1] * du_dy + vc[..., 2] * du_dz
-        lap[..., comp] = d2u_dx2 + d2u_dy2 + d2u_dz2
-    grad_inner = -rho * (du_dt + conv) + mu_pa_s * lap
-    grad_work = np.zeros(work_flow.shape, dtype=np.float32)
-    grad_work[centers] = grad_inner.astype(np.float32)
-    grad_mag_work = np.sqrt(np.sum(np.square(grad_work, dtype=np.float32), axis=-1)).astype(np.float32)
+    grad_inner = _pressure_stencil(velocity, centers, dt_s, spacing_m, rho, mu_pa_s, use_convective_acceleration)
+    grad = np.zeros(flow.shape, dtype=np.float32)
+    grad_work = grad[spatial_slices]
+    grad_work[centers] = grad_inner
+    grad_mag = np.zeros(mask4d.shape, dtype=np.float32)
+    supported_magnitude = np.sqrt(np.sum(np.square(grad_inner, dtype=np.float32), axis=-1))
+    grad_mag[spatial_slices][centers] = supported_magnitude
 
-    display_upper = _finite_percentile_abs(grad_mag_work[support_work], 99.0, default=1.0)
+    display_upper = _finite_percentile_abs(supported_magnitude, 99.0, default=1.0)
     display_upper = display_upper if display_upper > 0 else 1.0
 
     pressure_result_work = reconstruct_relative_pressure_map(
@@ -751,12 +781,8 @@ def compute_pressure_gradient_metrics(mask4d, flow, spacing, rr, rho=1060.0, vis
         method=pressure_method,
     )
 
-    grad = np.zeros(flow.shape, dtype=np.float32)
-    grad[spatial_slices + (slice(None), slice(None))] = grad_work
-    grad_mag = np.zeros(mask4d.shape, dtype=np.float32)
-    grad_mag[spatial_slices + (slice(None),)] = grad_mag_work
     grad_peak = np.zeros(mask4d.shape[:3], dtype=np.float32)
-    grad_peak[spatial_slices] = np.max(grad_mag_work, axis=3).astype(np.float32)
+    grad_peak[spatial_slices] = np.max(grad_mag[spatial_slices], axis=3)
     support_mask = np.zeros(mask4d.shape, dtype=bool)
     support_mask[spatial_slices + (slice(None),)] = support_work
     relative_pressure = np.zeros(mask4d.shape, dtype=np.float32)

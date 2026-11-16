@@ -4,13 +4,13 @@ from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
 from .preprocess import (
-    _component_counts, _component_keep_mask, _label_components, preprocess_mask_for_skeleton,
+    SKELETON_CC_CONNECTIVITY, _component_counts, _component_keep_mask, _label_components, preprocess_mask_for_skeleton,
 )
 
 
 def generate_skeleton_from_mask3d(mask3d, resolution):
     mask3d = np.asarray(mask3d, dtype=bool)
-    component_labels, component_count = _label_components(mask3d)
+    component_labels, component_count = _label_components(mask3d, connectivity=SKELETON_CC_CONNECTIVITY)
     return _skeleton_from_components(component_labels, component_count, resolution)
 
 
@@ -41,7 +41,7 @@ def _skeletonize_unmodified_pass(mask, params, resolution):
     """Reuse the component labels for selection and Lee thinning."""
     if not getattr(params, "remove_small_cc", False):
         return generate_skeleton_from_mask3d(mask, resolution)
-    labels, counts = _component_counts(mask)
+    labels, counts = _component_counts(mask, connectivity=SKELETON_CC_CONNECTIVITY)
     keep = _component_keep_mask(counts, resolution,
         mode=getattr(params, "cc_filter_mode", "hybrid"),
         min_volume_mm3=getattr(params, "min_cc_volume_mm3", 50.0),

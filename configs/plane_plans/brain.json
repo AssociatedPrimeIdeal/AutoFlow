@@ -44,8 +44,8 @@
           "path_selection": "unique",
           "position": "fractions",
           "fractions": [
-            0.33,
-            0.66
+            0.2,
+            0.4
           ],
           "inlet_selection": "lowest_z"
         }
@@ -56,9 +56,7 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "label_branch",
-          "scope": "label",
-          "path_selection": "longest",
+          "anchor": "straight_label_trunk",
           "position": "fractions",
           "fractions": [
             0.5
@@ -127,7 +125,9 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "label_reference_branch",
+          "anchor": "flow_inlet_branch",
+          "scope": "label",
+          "inlet_selection": "terminal",
           "path_selection": "longest",
           "position": "fractions",
           "fractions": [
@@ -141,7 +141,9 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "label_reference_branch",
+          "anchor": "flow_inlet_branch",
+          "scope": "label",
+          "inlet_selection": "terminal",
           "path_selection": "longest",
           "position": "fractions",
           "fractions": [
@@ -202,8 +204,8 @@
           "path_selection": "unique",
           "position": "fractions",
           "fractions": [
-            0.33,
-            0.66
+            0.2,
+            0.4
           ],
           "inlet_selection": "lowest_z"
         }
@@ -219,8 +221,8 @@
           "path_selection": "unique",
           "position": "fractions",
           "fractions": [
-            0.3333333333333333,
-            0.6666666666666666
+            0.2,
+            0.4
           ],
           "fraction_reference": "flow_end",
           "outlet_selection": "lowest_z"
@@ -237,8 +239,8 @@
           "path_selection": "unique",
           "position": "fractions",
           "fractions": [
-            0.3333333333333333,
-            0.6666666666666666
+            0.2,
+            0.4
           ],
           "fraction_reference": "flow_end",
           "outlet_selection": "lowest_z"

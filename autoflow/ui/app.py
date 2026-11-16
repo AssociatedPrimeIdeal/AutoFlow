@@ -172,7 +172,6 @@ _BACKGROUND_PHASE_METHOD_ITEMS = [
 
 
 from .plane_measurements import (
-    _PLANE_CURVE_SERIES_OPTIONS, PLANE_CYCLE_OPTIONS,
     measurement_options, measurement_unavailable_reason,
 )
 
@@ -316,7 +315,7 @@ class _AutoSegmentationWorker(_TaskWorker):
     finished = QtCore.Signal(object)
     failed = QtCore.Signal(str)
 
-    def __init__(self, mag, flow, resolution, origin, *, model_folder, backend, checkpoint_name, folds, device, auto_label_map, cache_path, artifact_prefix, source_spatial_order=None, source_group=None):
+    def __init__(self, mag, flow, resolution, origin, *, model_folder, backend, checkpoint_name, folds, device, auto_label_map, cache_path, artifact_prefix, prediction_mode='all', gpu_memory_limit_gb=24, ram_memory_limit_gb=64, source_spatial_order=None, source_group=None):
         super().__init__()
         self._mag = mag
         self._flow = flow
@@ -327,6 +326,9 @@ class _AutoSegmentationWorker(_TaskWorker):
         self._checkpoint_name = str(checkpoint_name)
         self._folds = str(folds or "single")
         self._device = str(device)
+        self._prediction_mode = str(prediction_mode)
+        self._gpu_memory_limit_gb = float(gpu_memory_limit_gb)
+        self._ram_memory_limit_gb = float(ram_memory_limit_gb)
         self._auto_label_map = auto_label_map
         self._cache_path = str(cache_path or "")
         self._artifact_prefix = str(artifact_prefix)
@@ -359,6 +361,9 @@ class _AutoSegmentationWorker(_TaskWorker):
                 checkpoint_name=self._checkpoint_name,
                 folds=self._folds,
                 device=self._device,
+                prediction_mode=self._prediction_mode,
+                gpu_memory_limit_gb=self._gpu_memory_limit_gb,
+                ram_memory_limit_gb=self._ram_memory_limit_gb,
                 auto_label_map=self._auto_label_map,
                 artifact_prefix=self._artifact_prefix,
                 progress_callback=self._emit_progress,
@@ -1018,9 +1023,15 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 label = "WSS / TKE / Pressure / Vortex"
             button = QtWidgets.QPushButton(label)
             button.setToolTip(step_tooltips.get(step, step.label))
-            button.clicked.connect(partial(self._run_single_step, step))
-            if step == StepId.RECONSTRUCT_DUAL_VENC or action_sections(step, self.workspace):
+            if step == StepId.COMPUTE_PWV:
+                button.setText("Set up PWV…")
+                button.clicked.connect(self._configure_pwv)
                 self._attach_action_settings(button, step, partial(self._run_single_step, step))
+                button.setToolTip("Choose vessel groups and timing settings, then save and run PWV.")
+            else:
+                button.clicked.connect(partial(self._run_single_step, step))
+                if step == StepId.RECONSTRUCT_DUAL_VENC or action_sections(step, self.workspace):
+                    self._attach_action_settings(button, step, partial(self._run_single_step, step))
             self.step_buttons[step] = button
             row, column = divmod(index, 3)
             gl.addWidget(button, row, column)
@@ -1050,8 +1061,17 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             return
         self.workspace.pcmra_render_mask = None
         self.workspace.pcmra_render_weight = None
-        self.workspace._noise_coherence_signature = None
+        self.workspace._noise_render_signature = None
         self.workspace.noise_removal_result = {}
+        if self.workspace.measurement_noise_mask is not None:
+            from ..core.plane_state import invalidate_planes
+            invalidate_planes(self.workspace, [plane.plane_id for plane in self.workspace.planes], "Measurement noise mask reset")
+            self._mark_action_settings_pending((StepId.COMPUTE_PLANE_METRICS,))
+        self.workspace.measurement_noise_mask = None
+        self.workspace.measurement_noise_result = {}
+        self.workspace._measurement_noise_signature = None
+        self._refresh_analysis_panel()
+        self._refresh_selection_info()
         self.workspace.remove_object_by_data_key("noise_region")
         self.workspace.pipeline.completed.pop(StepId.REMOVE_NOISE.value, None)
         self.scene.invalidate_cache("pcmra_volume")
@@ -1467,18 +1487,50 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.segmentation_panel.btn_apply_cleanup_4d.clicked.connect(self._on_apply_4d_cleanup)
 
     def _on_apply_4d_cleanup(self):
+        if (self._pipeline_running_guard("rebuilding segmentation")
+                or self._autoseg_running_guard("rebuilding segmentation")
+                or self._pathline_running_guard("rebuilding segmentation")):
+            return
         if not self.workspace.data_loaded or self.workspace.segmask_raw is None:
             self.log("Load a 4D segmentation before applying connected-component cleanup.")
             return
-        self._sync_params_to_ws()
-        self.workspace.reset_segmentation_results()
+        ws = self.workspace
+        if (ws.planes or ws.centerline_paths or len(ws.graph.points) or ws.skeleton_points is not None
+                or ws.derived.artifact_signatures or ws.derived.pwv_results or ws.derived.plane_metrics
+                or ws.streamline_active or ws.pathline_cache):
+            answer = QtWidgets.QMessageBox.question(self, "Rebuild segmentation",
+                f"Rebuilding clears the current skeleton, graph, {len(ws.planes)} planes, "
+                "their measurements, derived fields and trajectories. Continue?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if answer != QtWidgets.QMessageBox.Yes:
+                return
+        candidate = ws.copy_for_task()
+        self._sync_params_to_ws(workspace=candidate)
+
+        def rebuild(progress, log):
+            candidate.reset_segmentation_results()
+            self.pipeline.preprocess(candidate)
+            return SceneController.prepare_segmentation_cache(candidate)
+
         try:
-            self.pipeline.preprocess(self.workspace)
+            prepared = self._run_modal_task("Rebuild Segmentation", "Cleaning segmentation…", rebuild)
+            ws.__dict__.update(vars(candidate))
+            self._plane_undo_stack.clear()
+            self._clear_plane_drag_widgets()
+            self._selected_plane_index = -1
+            self.ortho_viewer.set_selected_plane(None)
+            self.scene.invalidate_cache()
+            self.scene.adopt_segmentation_cache(prepared)
             self.scene.sync_from_workspace()
             self._refresh_all()
             self.log("Applied 4D connected-component cleanup and rebuilt segmentation surfaces.")
+        except TaskCancelled:
+            self.log("Segmentation rebuild cancelled.")
         except Exception as exc:
-            self.log(f"4D cleanup failed: {type(exc).__name__}: {exc}")
+            self._show_blocking_error(f"4D cleanup failed: {type(exc).__name__}: {exc}")
+
+    def _configure_pwv(self):
+        self._open_action_settings(StepId.COMPUTE_PWV, partial(self._run_single_step, StepId.COMPUTE_PWV))
 
     def _build_pwv_dock(self):
         self.pwv_dock = QtWidgets.QDockWidget("Measurements", self)
@@ -1508,6 +1560,9 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.combo_pwv_group = QtWidgets.QComboBox()
         self.combo_pwv_group.currentIndexChanged.connect(self._on_pwv_group_changed)
         pwv_row.addWidget(self.combo_pwv_group, 1)
+        self.btn_configure_pwv = QtWidgets.QPushButton("Set up PWV…")
+        self.btn_configure_pwv.clicked.connect(self._configure_pwv)
+        pwv_row.addWidget(self.btn_configure_pwv)
         self.analysis_controls_stack.addWidget(pwv_controls)
 
         curve_controls = QtWidgets.QWidget(self)
@@ -1529,7 +1584,14 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.combo_centerline_pressure_path.currentIndexChanged.connect(self._on_centerline_pressure_path_changed)
         pressure_row.addWidget(self.combo_centerline_pressure_path, 1)
         self.analysis_controls_stack.addWidget(pressure_controls)
-        self.analysis_controls_stack.addWidget(QtWidgets.QWidget(self))
+        pair_controls = QtWidgets.QWidget(self)
+        pair_row = QtWidgets.QHBoxLayout(pair_controls)
+        pair_row.setContentsMargins(0, 0, 0, 0)
+        self.combo_pressure_pair = QtWidgets.QComboBox()
+        self.combo_pressure_pair.setToolTip("Saved pressure comparisons: first plane minus second plane")
+        self.combo_pressure_pair.currentIndexChanged.connect(self._on_pressure_pair_changed)
+        pair_row.addWidget(self.combo_pressure_pair, 1)
+        self.analysis_controls_stack.addWidget(pair_controls)
 
         layout.addWidget(self.analysis_controls_stack)
 
@@ -1789,12 +1851,20 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         plot_error = str(result.get("plot_error", "") or "")
         if plot_error:
             lines.append(f"Plot error: {plot_error}")
+        flags = [str(flag).replace("_", " ") for flag in result.get("quality_flags", [])]
+        timing = []
+        for key, title in (("fitted_delay_ms", "Fitted delay"), ("original_sample_interval_ms", "Acquired interval")):
+            value = result.get(key)
+            if value is not None and np.isfinite(value):
+                timing.append((title, f"{value:.2g} ms"))
+        lines.extend(f"{title}: {value}" for title, value in timing)
+        lines.extend(flags)
         self.label_pwv_status.set_measurement(
             "", f"{status} · {valid_count}/{plane_count} valid planes",
             f"{float(pwv):.4g}" if pwv is not None and np.isfinite(pwv) else "—", "m/s",
             [("Fit R²", f"{float(fit_r2):.3f}" if fit_r2 is not None and np.isfinite(fit_r2) else "—"),
-             ("Path length", f"{float(longest_path):.1f} mm" if longest_path is not None else "—")],
-            notes="\n".join(value for value in (message, plot_error) if value), plain_text="\n".join(lines))
+             ("Path length", f"{float(longest_path):.1f} mm" if longest_path is not None else "—"), *timing],
+            notes="\n".join(value for value in (message, *flags, plot_error) if value), plain_text="\n".join(lines))
         style_analysis_figure(self)
         self.canvas_pwv.draw_idle()
 
@@ -1816,14 +1886,6 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         if reason:
             self.label_pwv_status.setText(f"Plane {int(plane_idx)} · {series_label}\n{reason}")
             self._clear_pwv_axes(reason, title=series_label)
-            return
-        if series_key in dict(PLANE_CYCLE_OPTIONS):
-            value = float(metric[series_key])
-            unit = 'mL/beat' if series_key.endswith('_mL_beat') else ''
-            self.label_pwv_status.set_measurement(f"Plane {int(plane_idx)}", series_label,
-                f'{value:.4g}', unit, [], notes='Cardiac-cycle summary',
-                plain_text=f'Plane {plane_idx}\n{series_label}: {value:.4g} {unit}')
-            self._clear_pwv_axes(f'{value:.4g} {unit}', title=series_label)
             return
         values = update_plane_curve(self, int(plane_idx), metric, series_key, series_label, _flowrate_display_curve)
         current_t = int(np.clip(self.workspace.current_t, 0, max(0, values.size-1)))
@@ -1886,6 +1948,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.combo_pwv_group.blockSignals(False)
 
     def _refresh_analysis_panel(self):
+        self._refresh_pressure_comparisons()
         if hasattr(self, "pwv_dock") and not self.pwv_dock.isVisible():
             self._analysis_dirty = True
             return
@@ -1997,7 +2060,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.log(message)
             self.statusBar().showMessage(message, 8000)
         except Exception as exc:
-            self.log(f"3D RENDER ERROR: {type(exc).__name__}: {exc}")
+            self._show_blocking_error(f"3D RENDER ERROR: {type(exc).__name__}: {exc}")
             self.log(traceback.format_exc())
             self.statusBar().showMessage(f"3D rendering failed: {exc}; see Log.", 8000)
 
@@ -2274,7 +2337,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.log(f"QC report exported: {out_path}")
             self.statusBar().showMessage(f"QC report exported: {out_path}", 8000)
         except Exception as exc:
-            self.log(f"QC EXPORT ERROR: {type(exc).__name__}: {exc}")
+            self._show_blocking_error(f"QC EXPORT ERROR: {type(exc).__name__}: {exc}")
 
     def _selected_plane_indices(self):
         selected = []
@@ -2323,10 +2386,11 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.log(f"Exported {len(plane_indices)} plane coordinates: {out_path}")
             self.statusBar().showMessage(f"Exported {len(plane_indices)} plane coordinates", 8000)
         except Exception as exc:
-            self.log(f"PLANE EXPORT ERROR: {type(exc).__name__}: {exc}")
+            self._show_blocking_error(f"PLANE EXPORT ERROR: {type(exc).__name__}: {exc}")
 
     def _bind_scene(self):
         self.scene = SceneController(self.plotter, self.workspace, self.log)
+        self.scene.prepare_cycle_task = self._run_modal_task
         background = str(self._config_bundle.get("ui", {}).get("background_color") or BACKGROUND_COLOR)
         self.scene.set_background(background)
         self.scene.initialize()
@@ -2673,7 +2737,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             else:
                 raise ValueError(f"incompatible segmentation shape {seg.shape[:3]}")
         except Exception as error:
-            self.log(f"Import segmentation failed: {type(error).__name__}: {error}")
+            self._show_blocking_error(f"Import segmentation failed: {type(error).__name__}: {error}")
             return False
         ws.segmentation.import_path = str(path)
         ws.segmentation.input_source = "imported"
@@ -2689,7 +2753,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
     def _run_threshold_segmentation(self):
         ws = self.workspace
         if ws.needs_dual_venc_reconstruction():
-            self.log("Run Dual-VENC Reconstruction before generating segmentation.")
+            self._show_blocking_error("Run Dual-VENC Reconstruction before generating segmentation. Open Preprocessing → Dual-VENC Reconstruction, run it, then retry.")
             return False
         seg_state = ws.segmentation
         if ws.segmentation.dirty:
@@ -2709,7 +2773,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 opening=seg_state.threshold_opening,
             )
         except Exception as e:
-            self.log(f"Threshold segmentation failed: {type(e).__name__}: {e}")
+            self._show_blocking_error(f"Threshold segmentation failed: {type(e).__name__}: {e}")
             return False
         ws.set_segmentation_source("threshold", seg, provenance=provenance)
         self._ensure_segmentation_label_metadata(np.max(seg, axis=3))
@@ -2728,13 +2792,13 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             )
             self.log(f"Threshold segmentation saved: {sidecar}")
         except Exception as e:
-            self.log(f"Threshold sidecar save failed: {type(e).__name__}: {e}")
+            self._show_blocking_error(f"Threshold sidecar save failed: {type(e).__name__}: {e}")
         return True
 
     def _run_auto_segmentation(self):
         ws = self.workspace
         if ws.needs_dual_venc_reconstruction():
-            self.log("Run Dual-VENC Reconstruction before generating segmentation.")
+            self._show_blocking_error("Run Dual-VENC Reconstruction before generating segmentation. Open Preprocessing → Dual-VENC Reconstruction, run it, then retry.")
             return False
         seg_state = ws.segmentation
         if self._autoseg_thread is not None:
@@ -2743,15 +2807,12 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         if ws.segmentation.dirty:
             self.log("Apply or cancel segmentation edits before running auto segmentation.")
             return False
-        backend_token = str(seg_state.auto_backend or "nnUNet").strip().lower()
-        if backend_token not in {"nnunet", "nnunet4d", "nnunet_4d", "4d"}:
-            self.log(f"Auto segmentation backend is not supported: {seg_state.auto_backend}")
-            return False
+        backend_token = 'nnunet4d'
         if ws.mag_raw is None or ws.flow_raw is None:
-            self.log("Auto segmentation requires loaded mag and flow data.")
+            self._show_blocking_error("Auto segmentation requires loaded mag and flow data.")
             return False
         try:
-            resolver = resolve_nnunet_4d_model_folder if backend_token in {"nnunet4d", "nnunet_4d", "4d"} else resolve_nnunet_model_folder
+            resolver = resolve_nnunet_4d_model_folder
             resolved_model = resolver(seg_state.auto_model)
         except Exception:
             self._on_autoseg_failed(traceback.format_exc())
@@ -2776,10 +2837,13 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             ws.resolution,
             ws.origin,
             model_folder=model_argument,
-            backend=seg_state.auto_backend,
+            backend='nnUNet4D',
             checkpoint_name=checkpoint_name,
             folds=seg_state.auto_folds,
             device=resolved_device,
+            prediction_mode=seg_state.auto_prediction_mode,
+            gpu_memory_limit_gb=seg_state.auto_gpu_memory_limit_gb,
+            ram_memory_limit_gb=seg_state.auto_ram_memory_limit_gb,
             auto_label_map=seg_state.auto_label_map,
             cache_path=cache_path,
             artifact_prefix=artifact_prefix,
@@ -2949,7 +3013,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self,
             "Import Segmentation",
             self.workspace.segmentation.import_path or "",
-            "Segmentation (*.h5 *.hdf5 *.npy *.npz *.nii *.nii.gz);;All (*)",
+            "Segmentation (*.h5 *.hdf5 *.npy *.npz *.nii *.nii.gz *.nrrd);;All (*)",
         )
         if not path:
             return
@@ -2977,7 +3041,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             save_segmentation_file(path, seg, resolution=self.workspace.segmentation_spacing, origin=self.workspace.origin, provenance=dict(provenance, grid="shared_1mm"))
             self.log(f"Saved segmentation: {path}")
         except Exception as e:
-            self.log(f"Save segmentation failed: {type(e).__name__}: {e}")
+            self._show_blocking_error(f"Save segmentation failed: {type(e).__name__}: {e}")
 
     def _labeler_exchange_metadata(self, segmentation):
         """Describe a reusable Labeler working directory for the current input."""
@@ -3040,7 +3104,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         from .labeler_exchange import labeler_segmentation_grid
         segmentation, editor_spacing, editor_grid = labeler_segmentation_grid(ws)
         if segmentation is None or ws.mag_raw is None or ws.flow_raw is None:
-            self.log("SpatioTemporal Labeler requires magnitude, flow, and an active segmentation.")
+            self._show_blocking_error("SpatioTemporal Labeler requires magnitude, flow, and an active segmentation.")
             return
         if (
             self._labeler_process is not None
@@ -3050,7 +3114,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             return
         labeler_spec = importlib.util.find_spec("spatiotemporal_labeler")
         if labeler_spec is None:
-            self.log(
+            self._show_blocking_error(
                 "SpatioTemporal Labeler is not installed in the AutoFlow Python environment. "
                 "Install with pip install .[gui,labeler]."
             )
@@ -3099,7 +3163,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.log("Labeler export cancelled; the editor was not launched.")
             return
         except Exception as exc:
-            self.log(f"Could not launch SpatioTemporal Labeler: {type(exc).__name__}: {exc}")
+            self._show_blocking_error(f"Could not launch SpatioTemporal Labeler: {type(exc).__name__}: {exc}")
             return
         finally:
             self._labeler_export_running = False
@@ -3143,7 +3207,11 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         # found on PATH. The checked-out source is selected above while
         # the optional installed dependency supplies Labeler's runtime packages.
         program = sys.executable
-        arguments = ["-m", "spatiotemporal_labeler"]
+        from .labeler_exchange import labeler_sidecar_path
+        sidecar = labeler_sidecar_path(ws.paths.flow_path)
+        arguments = ["-m", "autoflow.ui.labeler_entry"]
+        if sidecar is not None:
+            arguments.extend(["--save-sidecar", str(sidecar)])
         # PC-MRA is last and becomes the initial feature; extras remain selectable.
         launch_image_paths = feature_paths
         for image_path in launch_image_paths:
@@ -3172,7 +3240,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self._labeler_segmentation_path = ""
             self._labeler_segmentation_mtime_ns = None
             self._refresh_segmentation_ui()
-            self.log(f"Could not launch SpatioTemporal Labeler: {error_text}")
+            self._show_blocking_error(f"Could not launch SpatioTemporal Labeler: {error_text}")
             return
         self._refresh_segmentation_ui()
         self.log(
@@ -4018,7 +4086,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         try:
             self.pipeline._save_planes_json(self.workspace)
         except Exception as exc:
-            self.log(f"Manual plane save failed: {type(exc).__name__}: {exc}")
+            self._show_blocking_error(f"Manual plane save failed: {type(exc).__name__}: {exc}")
         self._activate_plane_drag_widgets(plane_idx)
         self.log(f"Added manual plane {plane_idx} at the current ortho cursor")
 
@@ -4159,6 +4227,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                     wss_surfaces=self.workspace.derived.wss_surfaces,
                     field_spacing=self.workspace.resolution,
                 )
+                for payload in plane_pixelwise:
+                    payload["measurement_noise"] = dict(self.workspace.measurement_noise_result)
                 save_plane_pixelwise_h5(plane_pixelwise_path, plane_pixelwise, rr_ms=self.workspace.rr, source_format=self.workspace.input_state.source_format)
                 self.workspace.derived.plane_pixelwise_file = plane_pixelwise_path
             except Exception:
@@ -5278,27 +5348,10 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         return None
 
     def _render_object_range(self, obj):
-        if obj.data_key == "pcmra_volume":
-            data = self.scene._build_dataset(obj.data_key)
-            return self.scene._volume_scalar_range(obj, data, respect_clim=False)
-        data = self.scene._build_dataset(obj.data_key)
-        if data is None or not obj.scalars:
-            return None
-        values = None
-        if obj.scalars in getattr(data, "point_data", {}):
-            values = np.asarray(data.point_data[obj.scalars], dtype=float)
-        elif obj.scalars in getattr(data, "cell_data", {}):
-            values = np.asarray(data.cell_data[obj.scalars], dtype=float)
-        if values is None:
-            return None
-        finite = values[np.isfinite(values)]
-        if finite.size == 0:
-            return None
-        low = float(np.min(finite))
-        high = float(np.percentile(finite, 99.5))
-        if not np.isfinite(high) or high <= low:
-            high = float(np.max(finite))
-        return (low, high if high > low else low + 1.0)
+        cycle = self.scene._render_cycles.get(obj.data_key)
+        if cycle is not None and cycle[1] is not None:
+            return cycle[1][self.workspace.current_t][2]
+        return self.scene.layer_control_range(obj, self.scene._build_dataset(obj.data_key))
 
     def _refresh_render_range_control(self):
         obj = self._selected_render_object()
@@ -5337,8 +5390,10 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.slider_render_window.setEnabled(True)
         self.slider_render_level.setEnabled(True)
         self.btn_reset_render_range.setEnabled(True)
-        self.label_render_window.setText(f"{width:.4g}")
-        self.label_render_level.setText(f"{level:.4g}")
+        scale = 1e-3 if obj.data_key == "pressure_gradient_volume" else 1.0
+        suffix = " kPa/m" if scale != 1.0 else ""
+        self.label_render_window.setText(f"{width*scale:.4g}{suffix}")
+        self.label_render_level.setText(f"{level*scale:.4g}{suffix}")
 
     def _on_render_range_changed(self, _value):
         obj = self._selected_render_object()
@@ -5356,8 +5411,10 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         if high <= low:
             return
         obj.clim = (low, high)
-        self.label_render_window.setText(f"{width:.4g}")
-        self.label_render_level.setText(f"{level:.4g}")
+        scale = 1e-3 if obj.data_key == "pressure_gradient_volume" else 1.0
+        suffix = " kPa/m" if scale != 1.0 else ""
+        self.label_render_window.setText(f"{width*scale:.4g}{suffix}")
+        self.label_render_level.setText(f"{level*scale:.4g}{suffix}")
         self.scene.readd_object(obj, refresh_scalar_bar=False)
         self.scene.render_all()
 
@@ -5387,6 +5444,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         item = self._sync_plane_selection_order()
         uid = item.data(0, QtCore.Qt.UserRole) if item is not None else None
         node_type = item.data(0, _BROWSER_NODE_ROLE) if item is not None else None
+        self.scene.select_scalar_bar_object(uid)
         if self.selection_tabs.currentIndex() != 2:
             selected_object = self.workspace.scene_objects.get(uid)
             if node_type in {"path", "path_reference"} or (selected_object and selected_object.kind == ObjectKind.BRANCH):
@@ -5637,7 +5695,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             try:
                 self.pipeline.preprocess(self.workspace)
             except Exception as exc:
-                self.log(f"Pathline preparation failed: {type(exc).__name__}: {exc}")
+                self._show_blocking_error(f"Pathline preparation failed: {type(exc).__name__}: {exc}")
                 self._close_progress_dialog(self._pathline_progress_dialog)
                 self._pathline_progress_dialog = None
                 return
@@ -5820,7 +5878,10 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.log("Pathlines cancelled; no new trajectories were applied.")
             self.statusBar().showMessage("Pathlines cancelled", 8000)
         else:
-            self.log(f"PATHLINE ERROR:\n{str(error_text).strip()}")
+            text = str(error_text).strip()
+            self._close_progress_dialog(self._pathline_progress_dialog)
+            self._show_blocking_error(text.splitlines()[-1] if text else 'Pathline generation failed.',
+                                      title='Pathlines failed', details=text)
             self.statusBar().showMessage("Pathlines failed", 10000)
 
     def _cleanup_pathline_task(self):
@@ -6001,18 +6062,16 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self._refresh_selection_info()
 
     def _refresh_time_views(self):
-        viewer = self.ortho_viewer
-        if viewer._roi_transaction is not None and getattr(viewer, "_roi_edit_frame", self.workspace.current_t) != self.workspace.current_t:
-            viewer._cancel_plane_roi()
-            self.statusBar().showMessage("ROI draft discarded when changing phase. Apply ROI before navigating to keep it.", 6000)
         with getattr(self.scene, "render_batch", nullcontext)():
             self.scene.update_time(self.workspace.current_t)
-            self.ortho_viewer.refresh()
+            self.ortho_viewer.refresh(update_plane=False)
             self._refresh_render_range_control()
         move_phase_cursor(self)
 
     def _on_play(self):
         if self.workspace.time_count() <= 1:
+            return
+        if not self.scene.prepare_render_cycles(self.workspace.scene_objects.values(), retry=True):
             return
         self._playback_frame_times_ms.clear()
         self._playback_render_times_ms.clear()
@@ -6047,6 +6106,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.scene.update_time(self.workspace.current_t)
             self.ortho_viewer.refresh(update_plane=False)
             self._refresh_render_range_control()
+        move_phase_cursor(self)
         render_elapsed_ms = (time.perf_counter() - tick_started_at) * 1000.0
         self._playback_render_times_ms.append(render_elapsed_ms)
         average_render_ms = sum(self._playback_render_times_ms) / len(self._playback_render_times_ms)
@@ -6083,10 +6143,10 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             # Carry processing settings, but retain source metadata and review
             # arrays in the previous case until the load succeeds.
             self._sync_params_to_ws()
-            for name in ("loader_params", "phase_unwrap_params", "noise_removal_params", "skeleton_params",
+            for name in ("loader_params", "phase_unwrap_params", "noise_removal_params", "measurement_noise_params", "skeleton_params",
                          "plane_gen_params", "pwv_params", "streamline_params", "derived_params", "render_settings"):
                 setattr(pending, name, copy.deepcopy(getattr(previous, name)))
-            for name in ("auto_backend", "auto_model", "auto_checkpoint", "auto_folds", "auto_device", "auto_label_map",
+            for name in ("auto_backend", "auto_model", "auto_checkpoint", "auto_folds", "auto_device", "auto_prediction_mode", "auto_gpu_memory_limit_gb", "auto_ram_memory_limit_gb", "auto_label_map",
                          "cleanup_4d_components", "cleanup_4d_mode", "cleanup_4d_min_volume_mm3"):
                 setattr(pending.segmentation, name, copy.deepcopy(getattr(previous.segmentation, name)))
             pending.paths.segmask_path = resolved.input_path
@@ -6129,7 +6189,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         except TaskCancelled:
             self.log("Input loading cancelled; the previous workspace is retained.")
         except Exception as e:
-            self.log(f"LOAD ERROR: {type(e).__name__}: {e}")
+            self._show_blocking_error(f"LOAD ERROR: {type(e).__name__}: {e}")
             self.log(traceback.format_exc())
         return False
 
@@ -6187,7 +6247,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             parameters = self._input_parameters_from_ui()
             signature = self._current_input_signature()
         except ValueError as exc:
-            self.log(f"INPUT PARAMETER ERROR: {exc}")
+            self._show_blocking_error(f"INPUT PARAMETER ERROR: {exc}")
             self.statusBar().showMessage(str(exc), 10000)
             return
         if signature == self._input_signature:
@@ -6259,11 +6319,11 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         try:
             cases = discover_h5_input_cases(path)
         except Exception as exc:
-            self.log(f"LOAD ERROR: {type(exc).__name__}: {exc}")
+            self._show_blocking_error(f"LOAD ERROR: {type(exc).__name__}: {exc}")
             self.statusBar().showMessage("H5 could not be opened; see Log.", 10000)
             return
         if not cases:
-            self.log(f"LOAD ERROR: ValueError: no supported H5 cases found: {path}")
+            self._show_blocking_error(f"LOAD ERROR: ValueError: no supported H5 cases found: {path}")
             return
         resolved = cases[0]
         if len(cases) > 1:
@@ -6545,7 +6605,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         if self._pipeline_running_guard("exporting videos") or self._autoseg_running_guard("exporting videos"):
             return
         if not self.workspace.data_loaded:
-            self.log("No data loaded. Use File > Load H5 or File > Load DICOM.")
+            self._show_blocking_error("No data loaded. Use File > Load H5 or File > Load DICOM.")
             return
         options = self._prompt_video_export_options()
         if options is None:
@@ -6593,7 +6653,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         except TaskCancelled:
             self.log("Video export cancelled.")
         except Exception as e:
-            self.log(f"VIDEO EXPORT ERROR: {type(e).__name__}: {e}")
+            self._show_blocking_error(f"VIDEO EXPORT ERROR: {type(e).__name__}: {e}")
             self.log(traceback.format_exc())
 
     def _on_close_workspace(self):
@@ -6738,6 +6798,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self._refresh_timeline()
         if steps & {
             StepId.GENERATE_PLANES,
+            StepId.REMOVE_NOISE,
             StepId.COMPUTE_PLANE_METRICS,
             StepId.COMPUTE_PWV,
             StepId.COMPUTE_DERIVED_METRICS,
@@ -6776,6 +6837,30 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         except Exception:
             self.log(f"VIEW REFRESH ERROR: {traceback.format_exc()}")
 
+    def _show_blocking_error(self, message, *, title="Cannot continue", details=""):
+        """Log and show a scoped, nonblocking error without nesting event loops."""
+        self.log(str(message))
+        if details and str(details) != str(message):
+            self.log(str(details))
+        dialog = getattr(self, '_blocking_error_dialog', None)
+        if dialog is not None and dialog.isVisible():
+            dialog.setText(str(message))
+            if details:
+                dialog.setDetailedText(str(details))
+            dialog.raise_()
+            return
+        progress = getattr(self, '_pipeline_progress_dialog', None)
+        if progress is not None:
+            progress.hide()
+        dialog = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Critical, title, str(message),
+                                      QtWidgets.QMessageBox.Ok, self)
+        dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        if details:
+            dialog.setDetailedText(str(details))
+        self._blocking_error_dialog = dialog
+        dialog.finished.connect(lambda _result: setattr(self, '_blocking_error_dialog', None))
+        dialog.open()
+
     def _on_pipeline_failed(self, error_text):
         self._run_all_pathlines_after_pipeline = False
         if str(error_text) == "Cancelled":
@@ -6789,7 +6874,10 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         partial_steps = correction_steps.intersection(getattr(self, "_pipeline_task_steps", []))
         if partial_steps:
             self._finish_pipeline_scene_refresh(partial_steps)
-        self.log(f"PIPELINE ERROR:\n{str(error_text).strip()}")
+        details = str(error_text).strip()
+        lines = [line.strip() for line in details.splitlines() if line.strip()]
+        summary = lines[-1] if lines else "Analysis failed."
+        self._show_blocking_error(summary, title=f"{self._pipeline_task_label} failed", details=details)
         self.statusBar().showMessage(f"{self._pipeline_task_label} failed", 10000)
 
     def _cleanup_pipeline_task(self):
@@ -6822,7 +6910,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 prepare_segmentation=False,
             )
         except Exception as exc:
-            self.log(f"RUN ALL FLOW VISUALIZATION ERROR: {type(exc).__name__}: {exc}")
+            self._show_blocking_error(f"RUN ALL FLOW VISUALIZATION ERROR: {type(exc).__name__}: {exc}")
             self.log(traceback.format_exc())
 
     def _run_single_step(self, step):
@@ -6834,7 +6922,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                                         allow_plane_drafts=step == StepId.COMPUTE_PLANE_METRICS):
             return
         if not self.workspace.data_loaded:
-            self.log("No data loaded. Use File > Load H5 or File > Load DICOM.")
+            self._show_blocking_error("No data loaded. Use File > Load H5 or File > Load DICOM.")
             return
         if self._edit_mode is not None:
             if step == StepId.EDIT_SKELETON and self._edit_mode == "skeleton":
@@ -6848,7 +6936,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         try:
             self._sync_params_to_ws()
             if self.workspace.needs_dual_venc_reconstruction() and (step == StepId.REMOVE_NOISE or step not in _WORKFLOW_STEPS["correction"]):
-                self.log("Run Dual-VENC Reconstruction before Noise Removal or analysis.")
+                self._show_blocking_error("Run Dual-VENC Reconstruction before Noise Removal or analysis. Open Preprocessing → Dual-VENC Reconstruction, run it, then retry.")
                 return
             if step == StepId.UNWRAP_PHASE:
                 self._prepare_unwrap_action()
@@ -6879,8 +6967,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 return
             self._start_pipeline_task([step], step.label)
         except Exception as e:
-            self.log(f"STEP ERROR: {type(e).__name__}: {e}")
-            self.log(traceback.format_exc())
+            self._show_blocking_error(f"{type(e).__name__}: {e}", details=traceback.format_exc())
 
     def _revert_phase_unwrap(self):
         if self._pipeline_running_guard("restoring loaded flow"):
@@ -6901,7 +6988,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                                         allow_plane_drafts=self._workflow_stage_key() == "hemodynamics"):
             return
         if not self.workspace.data_loaded:
-            self.log("No data loaded. Use File > Load H5 or File > Load DICOM.")
+            self._show_blocking_error("No data loaded. Use File > Load H5 or File > Load DICOM.")
             return
         if self._edit_mode is not None:
             self.log("Finish current interactive edit first.")
@@ -6912,7 +6999,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             return
         self._clear_plane_drag_widgets()
         if stage_key != "correction" and self.workspace.needs_dual_venc_reconstruction():
-            self.log("Run Dual-VENC Reconstruction before analysis.")
+            self._show_blocking_error("Run Dual-VENC Reconstruction before analysis. Open Preprocessing → Dual-VENC Reconstruction, run it, then retry.")
             return
         all_steps = _workflow_run_all_steps(stage_key, self.workspace)
         if StepId.UNWRAP_PHASE in all_steps:
@@ -7064,6 +7151,11 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             event.ignore()
             return
         self.ortho_viewer._cancel_plane_roi()
+        pressure_jobs = getattr(self, '_pressure_jobs', None)
+        if pressure_jobs is not None and not pressure_jobs.close():
+            self.log("Stopping pressure comparison; close again after it stops.")
+            event.ignore()
+            return
         if not self._plane_jobs.close():
             self.log("Stopping plane calculation; close again after it stops.")
             event.ignore()

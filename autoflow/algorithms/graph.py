@@ -34,13 +34,16 @@ def _edge_is_in_label(points, label, segmentation_labels, spacing, origin=(0, 0,
 
 
 def build_graph_from_points(points, spacing, connectivity=26, *, segmentation_labels=None, origin=(0, 0, 0),
-                            separated_label_values=()):
+                            separated_label_values=(), triangle_records=None, review_stages=None):
     """Connect voxel-center skeleton points by face (6) or face/edge/corner (26)."""
     connectivity = validate_graph_connectivity(connectivity)
     points = np.asarray(points, dtype=float).reshape(-1, 3)
     spacing = np.asarray(spacing, dtype=float).reshape(3)
     if len(points) == 0:
-        return GraphData()
+        graph = GraphData()
+        if review_stages is not None:
+            review_stages["Voxel graph"] = graph
+        return graph
     scaled = points / spacing
     tree = cKDTree(scaled)
     pairs = tree.query_pairs(r=(1. if connectivity == 6 else np.sqrt(3)) * (1.0 + 1e-11), output_type="ndarray")
@@ -64,11 +67,14 @@ def build_graph_from_points(points, spacing, connectivity=26, *, segmentation_la
             keep.append(len(values & separated) < 2)
         edges = edges[np.asarray(keep, dtype=bool)]
     graph = GraphData(points=points, edges=edges)
-    graph = remove_triangle_cycles(graph, segmentation_labels=segmentation_labels, spacing=spacing, origin=origin)
+    if review_stages is not None:
+        review_stages["Voxel graph"] = graph
+    kwargs = {"records": triangle_records} if triangle_records is not None else {}
+    graph = remove_triangle_cycles(graph, segmentation_labels=segmentation_labels, spacing=spacing, origin=origin, **kwargs)
     return graph
 
 
-def remove_triangle_cycles(graph, *, segmentation_labels=None, spacing=(1, 1, 1), origin=(0, 0, 0)):
+def remove_triangle_cycles(graph, *, segmentation_labels=None, spacing=(1, 1, 1), origin=(0, 0, 0), records=None):
     """Contract isolated triangle junctions to their physical-coordinate centroid.
 
     Keep external edges by remapping their endpoints, without another spatial
@@ -121,6 +127,10 @@ def remove_triangle_cycles(graph, *, segmentation_labels=None, spacing=(1, 1, 1)
     keep = np.ones(len(points), dtype=bool)
     representative = np.arange(len(points))
     for triangle in junctions:
+        if records is not None:
+            ring = list(triangle) + [triangle[0]]
+            records.append({"decision": "contracted", "reason": "isolated triangle to centroid",
+                            "points_mm": points[ring].tolist()})
         points[triangle[0]] = np.mean(points[list(triangle)], axis=0)
         representative[list(triangle)] = triangle[0]
         keep[list(triangle[1:])] = False
@@ -131,7 +141,7 @@ def remove_triangle_cycles(graph, *, segmentation_labels=None, spacing=(1, 1, 1)
     return GraphData(points=points[keep], edges=np.unique(new_edges, axis=0))
 
 
-def remove_short_terminal_branches(graph, min_edge_points=9, *, min_edge_count=None):
+def remove_short_terminal_branches(graph, min_edge_points=9, *, min_edge_count=None, records=None):
     """Remove short terminal branches from a skeleton graph.
 
     The graph built from voxel skeleton points contains one graph edge per
@@ -170,6 +180,7 @@ def remove_short_terminal_branches(graph, min_edge_points=9, *, min_edge_count=N
             if first_edge in visited_edges:
                 continue
             path_edges = []
+            path_nodes = [int(start), int(neighbor)] if records is not None else None
             previous = int(start)
             current = int(neighbor)
             visited_edges.add(first_edge)
@@ -187,11 +198,16 @@ def remove_short_terminal_branches(graph, min_edge_points=9, *, min_edge_count=N
                 if edge in visited_edges:
                     break
                 path_edges.append(edge)
+                if path_nodes is not None:
+                    path_nodes.append(nxt)
                 visited_edges.add(edge)
                 previous, current = current, nxt
 
             if len(path_edges) < threshold:
                 edges_to_remove.update(path_edges)
+                if records is not None:
+                    records.append({"decision": "removed", "reason": f"{len(path_edges)} edges, minimum {threshold}",
+                                    "points_mm": np.asarray(graph.points)[path_nodes].tolist()})
 
     if not edges_to_remove:
         return graph

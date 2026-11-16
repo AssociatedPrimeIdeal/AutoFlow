@@ -6,6 +6,7 @@ import numpy as np
 
 
 RETENTION_REASONS = {
+    'preserve_component': 'Removal would split or erase a physical component.',
     'preserve_component_or_endpoint': 'Removal would disconnect a physical component or lose an original endpoint.',
     'preserve_positive_label_coverage': 'Removal would erase all retained graph support for a positive label.',
     'flow_C_at_or_above_threshold': 'C is at or above the threshold; only strictly lower C is eligible.',

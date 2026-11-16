@@ -9,6 +9,8 @@ def cache_bytes(value, seen=None):
     if id(value) in seen:
         return 0
     seen.add(id(value))
+    if hasattr(value, "cache_nbytes"):
+        return max(0, int(value.cache_nbytes))
     if isinstance(value, np.ndarray):
         return int(value.nbytes)
     if isinstance(value, (bytes, str)):

@@ -76,8 +76,11 @@ class AutoFlowConfig:
     noise_removal_method: str = "magnitude_temporal"
     noise_magnitude_fraction: float = 0.05
     noise_velocity_std_max: float = 0.80
-    noise_coherence_enabled: bool = True
-    noise_coherence_strength: str = "strong"
+    noise_local_magnitude_ratio: float = 0.75
+    noise_local_sigma_mm: float = 2.0
+    noise_velocity_gate_enabled: bool = True
+    noise_velocity_percentile: float = 90.0
+    noise_velocity_threshold: float = 0.1
     phase_unwrap_device: str = "auto"
     phase_unwrap_tfc: bool = True
     phase_unwrap_lap4d_ts: float = 2.0
@@ -120,7 +123,7 @@ class AutoFlowConfig:
     cc_rel_min_ratio: float = 0.10
     min_edge_points: int = 9
     graph_connectivity: int = 26
-    cycle_flow_threshold: float = 0.3
+    cycle_flow_threshold: float = 0.25
     cycle_preserve_connectivity: bool = True
     junction_cluster_enabled: bool = True
     junction_cluster_max_extent_voxels: float = 0.0
@@ -152,6 +155,9 @@ class AutoFlowConfig:
     autoseg_checkpoint: str = "auto"
     autoseg_folds: str = "single"
     autoseg_device: str = "auto"
+    autoseg_prediction_mode: str = "all"
+    autoseg_gpu_memory_limit_gb: float = 24.0
+    autoseg_ram_memory_limit_gb: float = 64.0
     autoseg_label_map: str = ""
     force_recompute_seg: bool = False
     write_segmentation_cache: bool = True
@@ -251,7 +257,11 @@ def build_workspace(config: Optional[AutoFlowConfig] = None) -> Workspace:
     from .case_types import NoiseRemovalConfig
     ws.noise_removal_params = NoiseRemovalConfig(enabled=cfg.noise_removal, method=cfg.noise_removal_method,
         magnitude_fraction=cfg.noise_magnitude_fraction, velocity_std_max=cfg.noise_velocity_std_max,
-        coherence_enabled=cfg.noise_coherence_enabled, coherence_strength=cfg.noise_coherence_strength)
+        local_magnitude_ratio=cfg.noise_local_magnitude_ratio,
+        local_sigma_mm=cfg.noise_local_sigma_mm,
+        velocity_gate_enabled=cfg.noise_velocity_gate_enabled,
+        velocity_percentile=cfg.noise_velocity_percentile,
+        velocity_threshold=cfg.noise_velocity_threshold)
     ws.phase_unwrap_params.device = str(cfg.phase_unwrap_device or "auto")
     ws.phase_unwrap_params.tfc = bool(cfg.phase_unwrap_tfc)
     ws.phase_unwrap_params.lap4d_ts = float(cfg.phase_unwrap_lap4d_ts)
@@ -267,6 +277,9 @@ def build_workspace(config: Optional[AutoFlowConfig] = None) -> Workspace:
     ws.segmentation.auto_checkpoint = str(cfg.autoseg_checkpoint or "auto")
     ws.segmentation.auto_folds = str(cfg.autoseg_folds or "single")
     ws.segmentation.auto_device = str(cfg.autoseg_device or "auto")
+    ws.segmentation.auto_prediction_mode = str(cfg.autoseg_prediction_mode or 'all')
+    ws.segmentation.auto_gpu_memory_limit_gb = float(cfg.autoseg_gpu_memory_limit_gb)
+    ws.segmentation.auto_ram_memory_limit_gb = float(cfg.autoseg_ram_memory_limit_gb)
     ws.segmentation.auto_label_map = str(cfg.autoseg_label_map or "")
     ws.plane_gen_params.positions_file = str(cfg.reuse_planes or "")
     ws.plane_gen_params.import_mode = str(cfg.plane_import_mode or "world")
@@ -388,6 +401,9 @@ def run_case(
         autoseg_checkpoint=cfg.autoseg_checkpoint,
         autoseg_folds=cfg.autoseg_folds,
         autoseg_device=cfg.autoseg_device,
+        autoseg_prediction_mode=cfg.autoseg_prediction_mode,
+        autoseg_gpu_memory_limit_gb=cfg.autoseg_gpu_memory_limit_gb,
+        autoseg_ram_memory_limit_gb=cfg.autoseg_ram_memory_limit_gb,
         autoseg_label_map=cfg.autoseg_label_map,
         segmentation_only=cfg.segmentation_only,
         correction_all=cfg.correction_all,
@@ -396,8 +412,11 @@ def run_case(
         noise_removal_method=cfg.noise_removal_method,
         noise_magnitude_fraction=cfg.noise_magnitude_fraction,
         noise_velocity_std_max=cfg.noise_velocity_std_max,
-        noise_coherence_enabled=cfg.noise_coherence_enabled,
-        noise_coherence_strength=cfg.noise_coherence_strength,
+        noise_local_magnitude_ratio=cfg.noise_local_magnitude_ratio,
+        noise_local_sigma_mm=cfg.noise_local_sigma_mm,
+        noise_velocity_gate_enabled=cfg.noise_velocity_gate_enabled,
+        noise_velocity_percentile=cfg.noise_velocity_percentile,
+        noise_velocity_threshold=cfg.noise_velocity_threshold,
         phase_unwrap_enabled=cfg.phase_unwrap_enabled,
         phase_unwrap_method=cfg.phase_unwrap_method,
         phase_unwrap_mask=cfg.phase_unwrap_mask,
@@ -587,6 +606,9 @@ def run_batch(config: AutoFlowConfig) -> Tuple[List[Dict[str, Any]], str]:
                 autoseg_checkpoint=config.autoseg_checkpoint,
                 autoseg_folds=config.autoseg_folds,
                 autoseg_device=config.autoseg_device,
+                autoseg_prediction_mode=config.autoseg_prediction_mode,
+                autoseg_gpu_memory_limit_gb=config.autoseg_gpu_memory_limit_gb,
+                autoseg_ram_memory_limit_gb=config.autoseg_ram_memory_limit_gb,
                 autoseg_label_map=config.autoseg_label_map,
                 segmentation_only=config.segmentation_only,
                 correction_all=config.correction_all,
@@ -595,8 +617,11 @@ def run_batch(config: AutoFlowConfig) -> Tuple[List[Dict[str, Any]], str]:
                 noise_removal_method=config.noise_removal_method,
                 noise_magnitude_fraction=config.noise_magnitude_fraction,
                 noise_velocity_std_max=config.noise_velocity_std_max,
-                noise_coherence_enabled=config.noise_coherence_enabled,
-                noise_coherence_strength=config.noise_coherence_strength,
+                noise_local_magnitude_ratio=config.noise_local_magnitude_ratio,
+                noise_local_sigma_mm=config.noise_local_sigma_mm,
+                noise_velocity_gate_enabled=config.noise_velocity_gate_enabled,
+                noise_velocity_percentile=config.noise_velocity_percentile,
+                noise_velocity_threshold=config.noise_velocity_threshold,
                 requested_metrics=list(config.requested_metrics),
                 requested_videos=list(config.requested_videos),
                 fps=config.fps,

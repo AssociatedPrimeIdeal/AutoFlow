@@ -36,7 +36,11 @@ build/
 site/
 /scripts/
 data/phantom_*.h5
-
+plane_metrics_pixelwise.h5
+plane_metrics.json
+plane_qc.json
+planes.h5
+planes.json
 # Local-only archive and experimental reconstruction work
 /autoflow-gui-source-final-model.zip
 /ztemp/

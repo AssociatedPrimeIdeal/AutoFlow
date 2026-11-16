@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import uuid
+import zipfile
 
 import numpy as np
 from scipy.ndimage import affine_transform
@@ -187,11 +188,31 @@ def save_geometry_cache(path, labels, native, native_spacing, origin, source, te
         if temporal.ndim != 4 or temporal.shape[:3] != arrays['labels'].shape:
             raise ValueError('Temporal geometry must be XYZT on the same geometry grid')
         arrays['labels_4d'] = temporal
-        metadata.update(temporal_shape=list(temporal.shape), temporal_sha256=segmentation_digest(temporal))
+        metadata.update(temporal_shape=list(temporal.shape))
     temporary = path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp.npz')
     try:
-        with open(temporary, 'xb') as stream:
-            np.savez_compressed(stream, **arrays, metadata=np.asarray(json.dumps(metadata)))
+        # The temporal array normally arrives C-contiguous from the merger.
+        # Hash those same immutable bytes while zlib compresses the NPY stream.
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            digest = None
+            if temporal_labels is not None:
+                if temporal.flags.c_contiguous and temporal.nbytes >= 32 * 1024**2:
+                    pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                    digest = pool.submit(segmentation_digest, temporal)
+                else:
+                    metadata['temporal_sha256'] = segmentation_digest(temporal)
+            stream = stack.enter_context(open(temporary, 'xb'))
+            archive = stack.enter_context(zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_DEFLATED,
+                                        compresslevel=1, allowZip64=True))
+            for name, array in arrays.items():
+                with archive.open(name+'.npy', 'w', force_zip64=True) as item:
+                    np.lib.format.write_array(item, array, allow_pickle=False)
+            if digest is not None:
+                metadata['temporal_sha256'] = digest.result()
+            with archive.open('metadata.npy', 'w', force_zip64=True) as item:
+                np.lib.format.write_array(item, np.asarray(json.dumps(metadata)), allow_pickle=False)
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):

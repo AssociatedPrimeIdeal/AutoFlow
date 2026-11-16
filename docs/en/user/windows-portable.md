@@ -20,7 +20,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Join-Portable.ps1 -Destina
 
 An explicit `-Destination .` writes the ZIP to the current folder and also works around the empty default-directory error in the original v2.0.1 joiner on Windows PowerShell 5.1. Updated joiners resolve their default directory after parameter binding and use the script folder.
 
-The joiner verifies each part and the reconstructed ZIP. Extract the ZIP normally, then double-click the executable. A complete ZIP is also produced by local builds.
+The joiner verifies each part and the reconstructed ZIP with streamed SHA-256 hashing. It supports Windows PowerShell 5.1 and PowerShell 7 without requiring `Get-FileHash` to be available. A bad part is rejected before joining; an invalid final ZIP is retained only as `.assembling` for inspection. Extract the verified ZIP normally, then double-click the executable. A complete ZIP is also produced by local builds.
 
 ## Folder layout
 

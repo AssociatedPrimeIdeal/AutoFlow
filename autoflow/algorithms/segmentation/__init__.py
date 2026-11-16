@@ -96,7 +96,6 @@ from .nnunet_grouped import (
     _load_4d_pipeline_module,
     _install_nnunet_4d_resampler,
     _nnunet_4d_temporal_radius,
-    _nnunet_4d_grouped_requested,
     _generate_nnunet_4d_grouped,
 )
 

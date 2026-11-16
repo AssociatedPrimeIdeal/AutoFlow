@@ -97,8 +97,15 @@ def _prepare_nnunet_gpu_model_folder(model_path, target_path, folds, checkpoint_
 
 
 def _run_subprocess(command, *, env=None, cwd=None, runner=None, progress_callback=None,
-                    output_dir=None, expected_predictions=1, progress_total=5):
+                    output_dir=None, expected_predictions=1, progress_total=5,
+                    gpu_memory_limit_gb=24, ram_memory_limit_gb=64):
     check_cancelled()
+    from .ram_budget import ProcessMemoryGuard, validate_memory_limits
+    gpu_memory_limit_gb, ram_memory_limit_gb = validate_memory_limits(gpu_memory_limit_gb, ram_memory_limit_gb)
+    env = dict(os.environ if env is None else env)
+    env.update(AUTOFLOW_SEGMENTATION_GPU_GB=str(gpu_memory_limit_gb),
+               AUTOFLOW_SEGMENTATION_RAM_GB=str(ram_memory_limit_gb),
+               AUTOFLOW_SHARED_PARENT_PID=str(os.getpid()))
     if portable_root() is not None and "-device" in command:
         # The deployed Dataset7010/7020 resampler also runs in spawn workers.
         # Keep an explicit CPU selection effective even on a CUDA workstation.
@@ -112,10 +119,14 @@ def _run_subprocess(command, *, env=None, cwd=None, runner=None, progress_callba
     }
     with TemporaryFile(mode="w+b") as stdout, TemporaryFile(mode="w+b") as stderr:
         process = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env, cwd=cwd, **options)
+        device = str(command[command.index('-device') + 1]) if '-device' in command else 'cpu'
+        guard = ProcessMemoryGuard(process.pid, gpu_memory_limit_gb, ram_memory_limit_gb,
+                                   cuda=device.startswith('cuda'))
         try:
             next_update = 0.0
             while process.poll() is None:
                 check_cancelled()
+                guard.check()
                 now = time.perf_counter()
                 if progress_callback is not None and now >= next_update:
                     completed = sum(
@@ -137,8 +148,10 @@ def _run_subprocess(command, *, env=None, cwd=None, runner=None, progress_callba
             raise
         stdout.seek(0)
         stderr.seek(0)
-        return subprocess.CompletedProcess(command, process.returncode,
+        result = subprocess.CompletedProcess(command, process.returncode,
             stdout.read().decode("utf-8", errors="replace"), stderr.read().decode("utf-8", errors="replace"))
+        result.memory_limits = guard.summary()
+        return result
 
 
 def _subprocess_failure_details(result):

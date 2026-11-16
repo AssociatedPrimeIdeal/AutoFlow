@@ -18,7 +18,7 @@
   "cc_rel_min_ratio": 0.1,
   "min_edge_points": 9,
   "graph_connectivity": 26,
-  "cycle_flow_threshold": 0.3,
+  "cycle_flow_threshold": 0.25,
   "cycle_preserve_connectivity": true,
   "junction_cluster_enabled": true,
   "junction_cluster_max_extent_voxels": 0.0,

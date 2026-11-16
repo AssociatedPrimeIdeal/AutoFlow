@@ -317,7 +317,8 @@ class LabelBranches:
                 endpoint = row['nodes'][1 - flow_start if outlet else flow_start]
                 if flow_endpoint and (continuations[endpoint] or uncertain[endpoint] - {index}):
                     continue
-                if spec.get(endpoint_selection) == 'lowest_z':
+                if (spec.get(endpoint_selection) in {'terminal', 'lowest_z'} or
+                        (name == 'ACA' and anchor == 'flow_inlet_branch')):
                     # Other labels at a junction do not extend this label.
                     if label_degree[endpoint] != 1:
                         continue

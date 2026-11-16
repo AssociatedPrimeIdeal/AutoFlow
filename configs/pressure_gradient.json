@@ -1,7 +1,7 @@
 {
   "method": "ppe",
   "smoothing_sigma": 0.0,
-  "support_erosion_iters": 1,
+  "support_erosion_iters": 0,
   "use_convective_acceleration": true,
   "render": {
     "cmap": "viridis",

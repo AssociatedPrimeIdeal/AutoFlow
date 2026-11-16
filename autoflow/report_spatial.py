@@ -12,7 +12,7 @@ import numpy as np
 
 from .core.plane_state import metric_validity, selected_metric
 from .qc_locations import iter_issues, qc_status
-from .task_control import check_cancelled
+from .task_control import TaskCancelled, check_cancelled
 
 DEFAULT_LIMITS = {
     "max_segmentation_points": 8000, "max_skeleton_points": 4000,
@@ -246,7 +246,7 @@ def _boundary_slabs(volume, labelled, digest):
         yield points, labels, int(np.count_nonzero(positive))
 
 
-def _segmentation_context(ws, spacing, limits):
+def _segmentation_context(ws, spacing, limits, surfaces=None):
     volume, field, phase_scope, phase_indices, labelled = None, None, "static_aggregate", [], False
     for name in ("segmentation_analysis_labels_3d", "segmentation_analysis_mask", "segmask_labels_3d", "segmask_3d"):
         value = getattr(ws, name, None)
@@ -331,6 +331,15 @@ def _segmentation_context(ws, spacing, limits):
                   labels_limited=labels_limited,
                   sampling_method="real six-neighbor boundary voxel centers; per-label extrema plus uniform traversal samples",
                   note="Display sampling only; no segmentation or measurement arrays are changed.")
+    if surfaces is not None and not labels_limited:
+        try:
+            from .report_surfaces import smooth_report_surface
+            surfaces.extend(smooth_report_surface(volume, labelled, spacing, extrema,
+                                                  limits["max_segmentation_points"], count))
+        except TaskCancelled:
+            raise
+        except (ImportError, MemoryError, RuntimeError, ValueError) as error:
+            result["surface_note"] = f"Display surface unavailable: {error}"
     return result
 
 
@@ -361,7 +370,7 @@ def unavailable_spatial_context(message, *, error_type=None):
 
 
 def build_spatial_context(ws, quality_report, *, selected_plane_ids=None, limits=None):
-    """Build bounded JSON-sized geometry without VTK, rendering, or analysis."""
+    """Collect display geometry and recorded results for an offline review."""
     resolved = dict(DEFAULT_LIMITS)
     if limits:
         for key, maximum in DEFAULT_LIMITS.items():
@@ -377,7 +386,7 @@ def build_spatial_context(ws, quality_report, *, selected_plane_ids=None, limits
                    dependency_signature=quality_report["dependency_signature"],
                    coordinate_note="Workspace local physical mm; scene coordinates = local_mm + origin_mm. No additional scanner-axis reorientation.",
                    phase_count=int(ws.time_count()), geometry_is_static=True)
-    segmentation = _segmentation_context(ws, spacing_array, resolved)
+    segmentation = _segmentation_context(ws, spacing_array, resolved, context["surfaces"])
     context["segmentation"] = segmentation
     observed_labels = set(segmentation["observed_label_ids"])
     paths, path_source = _paths(ws)
@@ -452,10 +461,10 @@ def build_spatial_context(ws, quality_report, *, selected_plane_ids=None, limits
         if phases and check.get("phase_scope") != "static_geometry":
             check["phase_scope"] = "phases"
         anchors = []
-        if check.get("location_method") == "graph_cycle_center":
+        if check.get("location_method") in {"graph_cycle_center", "flow_segment_midpoint"}:
             point = _point(check.get("center_local_mm"))
             if point is not None:
-                anchors.append((str(check.get("cycle_id") or issue_id), point, "graph_cycle_center", True))
+                anchors.append((str(check.get("cycle_id") or issue_id), point, check["location_method"], True))
         elif kind == "plane":
             for uid in check.get("plane_ids", []):
                 plane = planes.get(str(uid))

@@ -460,6 +460,12 @@ class SliceView(QtWidgets.QFrame):
         self.title_label.setObjectName("sliceTitle")
         self.position_label = QtWidgets.QLabel()
         self.position_label.setObjectName("slicePosition")
+        from .plane_slice_controls import SLICE_LINK_COLORS
+        self.plane_link_badge = QtWidgets.QLabel()
+        self.plane_link_badge.setFixedSize(6, 12)
+        self.plane_link_badge.setStyleSheet(f"background: {SLICE_LINK_COLORS[self.spec.name]}; border-radius: 3px;")
+        self.plane_link_badge.hide()
+        header_layout.addWidget(self.plane_link_badge)
         header_layout.addWidget(self.title_label)
         header_layout.addStretch(1)
         header_layout.addWidget(self.position_label)
@@ -586,6 +592,9 @@ class SliceView(QtWidgets.QFrame):
         if enabled == previously_enabled:
             return
         self.view_box.plane_translation_enabled = bool(enabled)
+        self.plane_link_badge.setVisible(bool(enabled))
+        if not enabled:
+            self.plane_controls.set_reference_guides([])
         self.plane_center_item.setVisible(bool(enabled))
         if not enabled:
             self.view_box._translating_plane = False
@@ -609,7 +618,7 @@ class SliceView(QtWidgets.QFrame):
         if self.view_box.plane_translation_enabled:
             hint = "Drag the cyan center to move. "
             if enabled:
-                hint += "Drag either orange endpoint to rotate around the center. "
+                hint += "Drag the mint line or its direction markers to rotate. "
             self.plot.setToolTip(hint + "Shift+drag pans; right-drag zooms.")
         else:
             self.plot.setToolTip("")

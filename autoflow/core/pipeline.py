@@ -25,7 +25,8 @@ from ..algorithms import (
     segmentation_timestamp,
 )
 from ..algorithms.phase_unwrapping import unwrap_phase, resolve_mask_source
-from ..algorithms.noise_removal import pcmra_render_mask, pcmra_coherence_weight
+from ..algorithms.noise_removal import (pcmra_render_mask, noise_mask_arguments,
+    build_measurement_noise_mask, ensure_measurement_noise_mask, measurement_noise_signature)
 from ..algorithms.data.venc import _reconstruct_dual_venc
 from ..algorithms.flow_seeding import volume_seed_domain
 from ..algorithms.flow_display import pathline_color_style
@@ -43,7 +44,7 @@ from ..algorithms.graph_junctions import simplify_junction_clusters
 _DERIVED_ALGORITHM_VERSIONS = {
     "wss": "wss-native-segmentation-native-velocity-v7",
     "tke": "tke-masked-v2",
-    "pressure": "pressure-profile-support-v3",
+    "pressure": "pressure-native-differences-v4",
     "vortex": "vortex-finite-stencil-v2",
 }
 
@@ -73,6 +74,25 @@ class StepResult:
         self.skipped = skipped
         self.message = message
         self.outputs = outputs or []
+
+
+def _pack_review_stages(stages):
+    """Store display coordinates and topology from each completed graph operation."""
+    import base64
+
+    geometries = []
+    stage_indices = {}
+    indices = {}
+    for name, graph in stages.items():
+        identity = id(graph)
+        if identity not in indices:
+            indices[identity] = len(geometries)
+            geometries.append({
+                "points": base64.b64encode(np.asarray(graph.points, dtype="<f4").tobytes()).decode("ascii"),
+                "edges": base64.b64encode(np.asarray(graph.edges, dtype="<u4").tobytes()).decode("ascii"),
+            })
+        stage_indices[name] = indices[identity]
+    return {"stages": stage_indices, "geometry": geometries}
 
 
 class PipelineEngine:
@@ -370,7 +390,7 @@ class PipelineEngine:
             ws.add_object(name="pressure_gradient_volume", kind=ObjectKind.METRIC,
                           data_key="pressure_gradient_volume", visible=False, opacity=float(np.clip(ws.derived_params.pressure_gradient_layer_opacity, 0.0, 1.0)),
                           scalars="PressureGradient", cmap=styles["pressure_gradient_volume"]["cmap"], clim=pressure_gradient_clim, dynamic=True,
-                          show_scalar_bar=bool(render_cfg.get("pressure_gradient_show_scalar_bar", True)), scalar_bar_title="|Pressure Grad| (Pa/m)",
+                          show_scalar_bar=bool(render_cfg.get("pressure_gradient_show_scalar_bar", True)), scalar_bar_title="|Pressure Grad| (kPa/m)",
                           scalar_bar_cfg=dict(render_cfg.get("pressure_gradient_bar_cfg", {}) or {}))
         if ws.derived.relative_pressure_array is not None:
             ws.add_object(name="relative_pressure_volume", kind=ObjectKind.METRIC,
@@ -491,9 +511,12 @@ class PipelineEngine:
         ws._loaded_input_kwargs = dict(load_kwargs)
         ws.pcmra_render_mask = None
         ws.pcmra_render_weight = None
-        ws._noise_coherence_signature = None
+        ws._noise_render_signature = None
         ws.pcmra_array = None
         ws.noise_removal_result = {}
+        ws.measurement_noise_mask = None
+        ws.measurement_noise_result = {}
+        ws._measurement_noise_signature = None
         for step in (StepId.BACKGROUND_CORRECTION, StepId.REMOVE_NOISE, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC, StepId.GENERATE_PCMRA):
             ws.pipeline.completed.pop(step.value, None)
             ws.pipeline.skipped.pop(step.value, None)
@@ -533,6 +556,9 @@ class PipelineEngine:
                 "auto_checkpoint",
                 "auto_folds",
                 "auto_device",
+                "auto_prediction_mode",
+                "auto_gpu_memory_limit_gb",
+                "auto_ram_memory_limit_gb",
                 "auto_label_map",
                 "cleanup_4d_components",
                 "cleanup_4d_mode",
@@ -1117,40 +1143,50 @@ class PipelineEngine:
         return StepResult(StepId.RECONSTRUCT_DUAL_VENC, True, False,
                           "Dual-VENC reconstructed from LV and current HV; rerun downstream results manually")
 
-    def _refresh_noise_coherence(self, ws, *, force=False):
-        """Update display-only state; no analysis revisions or data/ROI changes."""
-        cfg = ws.noise_removal_params
-        signature = (id(ws.mag_raw), id(ws.flow_raw), bool(cfg.coherence_enabled), cfg.coherence_strength)
-        if not force and getattr(ws, "_noise_coherence_signature", None) == signature:
-            return
-        if cfg.coherence_enabled:
-            weight, report = pcmra_coherence_weight(ws.mag_raw, ws.flow_raw, strength=cfg.coherence_strength)
-        else:
-            weight, report = None, {"coherence_enabled": False, "coherence_strength": cfg.coherence_strength}
-        check_cancelled()
-        ws.pcmra_render_weight = weight
-        ws.noise_removal_result = dict(ws.noise_removal_result, **report, parameters=cfg.to_dict())
-        ws._noise_coherence_signature = signature
-
     def _step_remove_noise(self, ws):
         if not ws.data_loaded or ws.mag_raw is None or ws.flow_raw is None:
             return StepResult(StepId.REMOVE_NOISE, False, False, "Load magnitude and velocity before noise removal")
         cfg = ws.noise_removal_params
         try:
-            mask, report = pcmra_render_mask(ws.mag_raw, ws.flow_raw, ws.venc, method=cfg.method,
-                                              magnitude_fraction=cfg.magnitude_fraction, velocity_std_max=cfg.velocity_std_max)
+            if cfg.enabled:
+                mask, report = pcmra_render_mask(ws.mag_raw, ws.flow_raw, ws.venc,
+                    spacing=ws.resolution, **noise_mask_arguments(cfg))
+            else:
+                mask, report = None, {"enabled": False, "parameters": cfg.to_dict(), "scope": "pcmra_rendering_only"}
+            measurement_mask, measurement_report = build_measurement_noise_mask(
+                ws.mag_raw, ws.flow_raw, ws.venc, ws.measurement_noise_params, spacing=ws.resolution)
         except Exception as exc:
             return StepResult(StepId.REMOVE_NOISE, False, False, f"Noise removal failed: {exc}")
+        old_mask = ws.measurement_noise_mask
+        from ..algorithms.noise_removal import measurement_noise_parameters, applied_measurement_noise_parameters
+        previous_noise = applied_measurement_noise_parameters(ws.measurement_noise_result)
+        measurement_changed = ((old_mask is None) != (measurement_mask is None)
+            or previous_noise != measurement_noise_parameters(ws.measurement_noise_params)
+            or (old_mask is not None and measurement_mask is not None and not np.array_equal(old_mask, measurement_mask)))
         ws.pcmra_render_mask = mask
         ws.noise_removal_result = report
-        self._refresh_noise_coherence(ws, force=True)
+        ws.pcmra_render_weight = None
+        ws._noise_render_signature = measurement_noise_signature(ws.mag_raw, ws.flow_raw, cfg,
+            spacing=ws.resolution, venc=ws.venc) if cfg.enabled else None
+        ws.measurement_noise_mask = measurement_mask
+        ws.measurement_noise_result = measurement_report
+        ws._measurement_noise_signature = measurement_noise_signature(ws.mag_raw, ws.flow_raw, ws.measurement_noise_params,
+            spacing=ws.resolution, venc=ws.venc)
+        if measurement_changed and any(plane.metrics for plane in ws.planes):
+            from .plane_state import invalidate_planes
+            invalidate_planes(ws, [plane.plane_id for plane in ws.planes], "Measurement noise mask changed")
+            ws.pipeline.completed.pop(StepId.COMPUTE_PLANE_METRICS.value, None)
         ws.remove_object_by_data_key("noise_region")
-        ws.add_object(name="Noise Region", kind=ObjectKind.AUX, data_key="noise_region",
-                      group_name="Global", visible=False, opacity=0.3, point_size=2.0, color="#ff0000", dynamic=False)
+        if mask is not None:
+            ws.add_object(name="Noise Region", kind=ObjectKind.AUX, data_key="noise_region",
+                          group_name="Global", visible=False, opacity=0.3, point_size=2.0, color="#ff0000",
+                          dynamic=mask.ndim == 4 and mask.shape[3] > 1)
         ws.pipeline.mark_done(StepId.REMOVE_NOISE)
+        rendering = f"{report['retained_fraction']:.1%} retained" if mask is not None else "off"
+        measurement = f"{measurement_report['retained_fraction']:.1%} retained" if measurement_mask is not None else "off"
         return StepResult(StepId.REMOVE_NOISE, True, False,
-                          f"PC-MRA rendering region retained {report['retained_fraction']:.1%}; "
-                          f"coherence {'off' if not cfg.coherence_enabled else cfg.coherence_strength}; quantitative data unchanged")
+                          f"PC-MRA noise screening: {rendering}; plane measurement screening: {measurement}; "
+                          "source magnitude/velocity and anatomical ROI unchanged")
 
     def _step_generate_pcmra(self, ws):
         """Materialize PC-MRA only when requested, after all correction actions."""
@@ -1163,14 +1199,12 @@ class PipelineEngine:
         if (flow.ndim != 5 or flow.shape[-1] != 3 or magnitude.ndim != 4
                 or magnitude.shape[:3] != flow.shape[:3] or magnitude.shape[3] not in (1, flow.shape[3])):
             return StepResult(StepId.GENERATE_PCMRA, False, False, "Magnitude/velocity dimensions do not match for PC-MRA")
-        if ws.noise_removal_params.enabled:
-            if ws.pcmra_render_mask is None:
-                result = self._step_remove_noise(ws)
-                if not result.success:
-                    return StepResult(StepId.GENERATE_PCMRA, False, False, result.message)
-            else:
-                # Generation is explicit, so also catch caller-owned in-place edits.
-                self._refresh_noise_coherence(ws, force=True)
+        if ws.noise_removal_params.enabled and (ws.pcmra_render_mask is None or
+                getattr(ws, "_noise_render_signature", None) != measurement_noise_signature(
+                    ws.mag_raw, ws.flow_raw, ws.noise_removal_params, spacing=ws.resolution, venc=ws.venc)):
+            result = self._step_remove_noise(ws)
+            if not result.success:
+                return StepResult(StepId.GENERATE_PCMRA, False, False, result.message)
         pcmra = np.empty(flow.shape[:4], dtype=np.float32)
         for tidx in range(flow.shape[3]):
             report_progress({"stage": "pcmra", "current": tidx, "total": flow.shape[3],
@@ -1189,7 +1223,7 @@ class PipelineEngine:
             obj.dynamic = True
         ws.pipeline.mark_done(StepId.GENERATE_PCMRA)
         return StepResult(StepId.GENERATE_PCMRA, True, False,
-                          "Generated unweighted PC-MRA; noise mask/coherence apply only to rendering")
+                          "Generated unweighted PC-MRA; display mask applies only to rendering")
 
     def _step_unwrap_phase(self, ws):
         """Optional traditional or learned phase unwrapping with diagnostics."""
@@ -1471,24 +1505,45 @@ class PipelineEngine:
                 geometry_labels = ws.segmask_labels_3d
             rebuild = rebuild_groups is None or group_name in rebuild_groups
             if rebuild:
+                triangle_records = []
+                review_stages = {}
                 local_graph = build_graph_from_points(local_points, geometry_spacing, connectivity=group_params.graph_connectivity,
-                    segmentation_labels=geometry_labels, separated_label_values=separated_values)
+                    segmentation_labels=geometry_labels, separated_label_values=separated_values, triangle_records=triangle_records,
+                    review_stages=review_stages)
+                review_stages["Triangle contraction"] = local_graph
                 local_graph, junction_cleanup = simplify_junction_clusters(local_graph, geometry_labels,
                     geometry_spacing, enabled=group_params.junction_cluster_enabled,
                     max_extent_voxels=group_params.junction_cluster_max_extent_voxels,
                     min_cycle_rank=group_params.junction_cluster_min_cycle_rank,
                     flow=ws.flow_raw, flow_spacing=ws.resolution)
+                review_stages["Junction routing"] = local_graph
+                junction_cleanup["triangle_records"] = triangle_records
                 group_state["junction_cluster_cleanup"] = junction_cleanup
+                from ..algorithms.graph_mask_flow import clip_graph_to_masks
+                native_group = group_state.get("segmask_binary")
+                first_phase = native_group[..., 0] if native_group is not None and native_group.ndim == 4 else native_group
+                local_graph, mask_clip = clip_graph_to_masks(
+                    local_graph, first_phase, ws.resolution, group_state.get("skeleton_geometry_mask"), geometry_spacing)
+                review_stages["Mask clipping"] = local_graph
                 local_graph, cycle_cleanup = remove_intralabel_cycles(local_graph, geometry_labels,
                     geometry_spacing, flow_spacing=ws.resolution, support_mask=group_state.get("skeleton_geometry_mask"), flow=ws.flow_raw,
-                    temporal_mask=group_state.get("segmask_binary"), flow_threshold=group_params.cycle_flow_threshold,
+                    temporal_mask=native_group, native_labels=ws.segmask_labels,
+                    boundary_nodes=mask_clip.get("boundary_nodes", ()), flow_threshold=group_params.cycle_flow_threshold,
                     preserve_connectivity=group_params.cycle_preserve_connectivity)
+                review_stages["Flow-C filtering"] = local_graph
+                cycle_cleanup["mask_clip"] = mask_clip
                 group_state["cycle_cleanup"] = cycle_cleanup
                 min_edge_points = max(0, int(getattr(group_params, "min_edge_points", 9)))
-                local_graph = remove_short_terminal_branches(local_graph, min_edge_points=min_edge_points)
+                terminal_records = []
+                local_graph = remove_short_terminal_branches(local_graph, min_edge_points=min_edge_points,
+                                                              records=terminal_records)
+                review_stages["Terminal pruning"] = local_graph
+                cycle_cleanup["terminal_records"] = terminal_records
                 from ..algorithms.cycle_opening import open_redundant_cycles
                 local_graph, opening = open_redundant_cycles(local_graph,
                     group_state.get("skeleton_geometry_mask", group_state.get("geometry_mask_3d")), geometry_spacing)
+                review_stages["Loop opening"] = local_graph
+                group_state["graph_review_outputs"] = _pack_review_stages(review_stages)
                 group_state["cycle_cleanup"]["lumen_cycle_opening"] = opening
             else:
                 local_graph = group_state.get("graph", GraphData())
@@ -1613,6 +1668,9 @@ class PipelineEngine:
 
     def _derived_artifact_signatures(self, ws):
         dp = ws.derived_params
+        pressure_version = _DERIVED_ALGORITHM_VERSIONS['pressure']
+        if str(dp.pressure_method) == 'ste':
+            pressure_version += '-ste-direct-v4'
         geometry = measurement_segmentation(ws)
         paths = ws.centerline_paths_smooth if len(ws.centerline_paths_smooth) > 0 else ws.centerline_paths
         common = {
@@ -1647,7 +1705,7 @@ class PipelineEngine:
             }),
             "pressure": _payload_fingerprint({
                 **common,
-                "algorithm": _DERIVED_ALGORITHM_VERSIONS["pressure"],
+                "algorithm": pressure_version,
                 "rr_ms": float(ws.rr),
                 "centerline_paths": [_array_fingerprint(path) for path in paths],
                 "params": {
@@ -1876,6 +1934,7 @@ class PipelineEngine:
     ):
         if not ws.has_flow():
             return [], {}, "Plane metrics skipped: no flow"
+        measurement_mask = ensure_measurement_noise_mask(ws)
         previous_policy = ws.segmentation_geometry.get('quantitative_policy')
         if ws.segmask_raw is not None and (ws.segmentation_analysis_binary is None
                 or (previous_policy and previous_policy != QUANTITATIVE_POLICY)):
@@ -1919,7 +1978,8 @@ class PipelineEngine:
                 path_info=ws.path_info, forks=ws.forks, paths=paths_for_tangent,
                 return_qc=True, segmentation_labels_3d=geometry.labels_3d,
                 segmentation_labels_4d=geometry.labels,
-                progress_callback=progress_callback, flow_spacing=ws.resolution)
+                progress_callback=progress_callback, flow_spacing=ws.resolution,
+                noise_keep_mask=measurement_mask)
         else:
             metrics, qc = compute_plane_metrics(
                 ws.flow_raw, geometry.binary, geometry.spacing, ws.origin, ws.planes,
@@ -1927,7 +1987,8 @@ class PipelineEngine:
                 path_info=ws.path_info, forks=ws.forks, paths=paths_for_tangent,
                 return_qc=True, segmentation_labels_3d=geometry.labels_3d,
                 segmentation_labels_4d=geometry.labels,
-                progress_callback=progress_callback, sampling_context=sampling_context, flow_spacing=ws.resolution)
+                progress_callback=progress_callback, sampling_context=sampling_context, flow_spacing=ws.resolution,
+                noise_keep_mask=measurement_mask)
         if include_derived:
             metrics, plane_pixelwise = augment_plane_metrics_with_derived(
                 metrics, ws.planes, geometry.binary, geometry.spacing, ws.origin,
@@ -1963,7 +2024,9 @@ class PipelineEngine:
                         "timepoints": [],
                     }
                 )
-        metrics = [dict(metric, roi_geometry_source=geometry.source,
+        for payload in plane_pixelwise:
+            payload["measurement_noise"] = dict(ws.measurement_noise_result)
+        metrics = [dict(metric, measurement_noise=dict(ws.measurement_noise_result), roi_geometry_source=geometry.source,
                         roi_spacing_mm=geometry.spacing.tolist(), roi_geometry_policy=QUANTITATIVE_POLICY)
                    for metric in metrics]
         metrics = [stamp_metric(plane, metric, i) for i, (plane, metric) in enumerate(zip(ws.planes, metrics))]
@@ -2555,42 +2618,13 @@ class PipelineEngine:
             compute_vortex="vortex" in selected,
         )
         augmented_planes = 0
-        geometry = measurement_segmentation(ws)
-        if selected & {"wss", "tke", "pressure"} and len(ws.planes) > 0 and len(ws.derived.plane_metrics) == len(ws.planes):
-            metrics, plane_pixelwise = augment_plane_metrics_with_derived(
-                ws.derived.plane_metrics,
-                ws.planes,
-                geometry.binary,
-                geometry.spacing,
-                ws.origin,
-                branch_labels_3d=geometry.branches,
-                segmentation_labels_3d=geometry.labels_3d,
-                segmentation_labels_4d=geometry.labels,
-                tke_array=ws.derived.tke_array if "tke" in selected else None,
-                pressure_gradient_array=ws.derived.pressure_gradient_array if "pressure" in selected else None,
-                relative_pressure_array=ws.derived.relative_pressure_array if "pressure" in selected else None,
-                pressure_gradient_support_mask=ws.derived.pressure_gradient_support_mask if "pressure" in selected else None,
-                wss_surfaces=ws.derived.wss_surfaces if "wss" in selected else None,
-
-                field_spacing=ws.resolution,
-            )
-            ws.derived.plane_metrics = metrics
-            for index, metric in enumerate(metrics):
-                ws.planes[index].metrics = dict(metric)
-            out_dir = self._output_dir(ws)
-            with open(os.path.join(out_dir, "plane_metrics.json"), "w", encoding="utf-8") as f:
-                json.dump(metrics, f, ensure_ascii=False, indent=2)
-            if ws.derived.plane_qc:
-                with open(os.path.join(out_dir, "plane_qc.json"), "w", encoding="utf-8") as f:
-                    json.dump(ws.derived.plane_qc, f, ensure_ascii=False, indent=2)
-            plane_pixelwise_path = os.path.join(out_dir, "plane_metrics_pixelwise.h5")
-            save_plane_pixelwise_h5(
-                plane_pixelwise_path,
-                plane_pixelwise,
-                rr_ms=ws.rr,
-                source_format=ws.input_state.source_format,
-            )
-            ws.derived.plane_pixelwise_file = plane_pixelwise_path
+        if selected & {"wss", "tke", "pressure"} and ws.planes:
+            # Rebuild current plane records instead of augmenting stale records
+            # (whose field_validity flags would keep hiding the new values).
+            # Reuse all valid global fields and preserve plane/ROI geometry.
+            metrics, _, _ = self._compute_plane_metrics_internal(
+                ws, save=True, use_multithread=ws.derived_params.use_multithread,
+                include_derived=True, ensure_derived=False)
             self._save_planes_json(ws)
             augmented_planes = len(metrics)
         has_tke = ws.derived.tke_array is not None or ws.derived.tke_volume is not None

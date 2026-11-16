@@ -248,9 +248,7 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "label_branch",
-          "scope": "label",
-          "path_selection": "longest",
+          "anchor": "straight_label_trunk",
           "position": "random",
           "fraction_range": [
             0.1,
@@ -324,7 +322,9 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "label_reference_branch",
+          "anchor": "flow_inlet_branch",
+          "scope": "label",
+          "inlet_selection": "terminal",
           "path_selection": "longest",
           "position": "random",
           "fraction_range": [
@@ -339,7 +339,9 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "label_reference_branch",
+          "anchor": "flow_inlet_branch",
+          "scope": "label",
+          "inlet_selection": "terminal",
           "path_selection": "longest",
           "position": "random",
           "fraction_range": [

@@ -49,6 +49,9 @@ def _write_plane_pixelwise_h5(path, plane_payloads, rr_ms=None, source_format=""
             grp.create_dataset("normal_xyz", data=np.asarray(payload.get("normal", [1.0, 0.0, 0.0]), dtype=np.float32))
             grp.attrs["label"] = int(payload.get("label", 0))
             grp.attrs["path_index"] = int(payload.get("path_index", -1))
+            if "measurement_noise" in payload:
+                import json
+                grp.attrs["measurement_noise"] = json.dumps(payload["measurement_noise"], sort_keys=True)
             timepoints = payload.get("timepoints", [])
             times_grp = grp.create_group("timepoints")
             for entry in timepoints:
@@ -68,7 +71,7 @@ def load_metrics_as_table(metrics_json_path, qc_json_path=None):
     with open(metrics_json_path, "r", encoding="utf-8") as f:
         metrics = _json.load(f)
     scalar_keys = [
-        "plane_id", "geometry_revision", "roi_revision", "validity", "stale_reason", "sampling_status",
+        "plane_id", "geometry_revision", "roi_revision", "validity", "stale_reason", "sampling_status", "noise_mask_applied",
         "label", "segmentation_label", "path_index", "distance", "target_branch_label",
         "peakv_cm_s", "netflow_mL_beat", "meanv_cm_s", "path_ic", "segmentation_label_ic",
         "path_direction",
@@ -99,6 +102,9 @@ def load_metrics_as_table(metrics_json_path, qc_json_path=None):
             row[f"flowrate_t{t}"] = m["flowrate_mL_s"][t]
         for t in range(len(m.get("area_mm2", []))):
             row[f"area_t{t}"] = m["area_mm2"][t]
+        for key in ("roi_area_mm2", "effective_area_mm2"):
+            for t, value in enumerate(m.get(key, [])):
+                row[f"{key}_t{t}"] = value
         for key in ("roi_source_frame_t", "roi_carried_forward_t", "roi_interpolated_t",
                     "roi_source_frames_t", "roi_interpolation_weight_t", "roi_resolution_t"):
             for t, value in enumerate(m.get(key, [])):
@@ -108,7 +114,7 @@ def load_metrics_as_table(metrics_json_path, qc_json_path=None):
             row[f"sample_valid_t{t}"] = bool(ok)
             if not ok:
                 for key in list(row):
-                    if key.endswith(f"_t{t}") and not key.startswith(("roi_", "sample_")):
+                    if key.endswith(f"_t{t}") and not key.startswith(("roi_", "effective_area_", "sample_")):
                         row[key] = None
         for t in range(len(m.get("meanv_cm_s_t", []))):
             row[f"meanv_t{t}"] = m["meanv_cm_s_t"][t]
@@ -132,14 +138,15 @@ def load_metrics_as_table(metrics_json_path, qc_json_path=None):
         unavailable = m.get("validity") == "stale" or ("sample_valid_t" in m and (not valid or not all(valid)))
         if unavailable:
             geometry = {"label", "segmentation_label", "path_index", "distance", "target_branch_label", "plane_id",
-                        "geometry_revision", "roi_revision", "validity", "stale_reason", "sampling_status"}
+                        "geometry_revision", "roi_revision", "validity", "stale_reason", "sampling_status", "noise_mask_applied"}
             for key in scalar_keys:
                 if key not in geometry and isinstance(row.get(key), (int, float, np.number)):
                     row[key] = None
         for t, ok in enumerate(valid):
             if not ok or m.get("validity") == "stale":
                 for key in list(row):
-                    if key.endswith(f"_t{t}") and not key.startswith(("roi_", "sample_")):
+                    if (key.endswith(f"_t{t}") and not key.startswith(("roi_", "sample_"))
+                            and not (key.startswith("effective_area_") and m.get("validity") != "stale")):
                         row[key] = None
         from ...core.plane_state import metric_family
         flags = m.get("field_validity", {})

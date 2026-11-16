@@ -97,10 +97,10 @@ def _action_sections(action, ws):
             choices=(("Magnitude", "mag"), ("Flow X", "flow_x"), ("Flow Y", "flow_y"), ("Flow Z", "flow_z")),
             default=[], help="PC-MRA and the current segmentation are always included. Check extra images to cache and open. Unchecked image caches are removed after a successful export; saved masks are retained.")])]
     if action == "measurements":
-        field = number("render_settings.measurements.flowrate_spline_order", "Flowrate spline order", 1, 3, integer=True)
+        field = number("render_settings.measurements.flowrate_spline_order", "Curve interpolation order", 1, 3, integer=True)
         field.default = 3
-        field.help = ("1: straight segments; 2: quadratic; 3: cubic. Only the displayed flowrate line changes. "
-                      "Original samples, current-phase values, metrics and exports are preserved; short series lower the order automatically.")
+        field.help = ("1: straight segments; 2: quadratic; 3: cubic. Only displayed time-series curves change, including flowrate, velocity and pressure. "
+                      "Original samples, current-phase values, metrics and exports are preserved; short series lower the order automatically; missing phases remain gaps.")
         pinned = Field("render_settings.measurements.pinned_metrics", "Show", "checklist",
                        choices=tuple((f"{name} ({unit})", key) for key, name, unit, _source in PINNED_METRICS),
                        default=list(DEFAULT_PINNED_METRICS),
@@ -113,11 +113,13 @@ def _action_sections(action, ws):
                                              Field("input.venc_order", "Stored velocity channels · VENCOrder", "input_order")])]
     if action == "segmentation":
         return [("Segmentation", [
-            option("segmentation.auto_backend", "Mode", ("3D", "nnUNet"), ("4D", "nnUNet4D")),
             Field("segmentation.auto_model", "Model", "model"),
+            option("segmentation.auto_prediction_mode", "Frames", ("All phases", "all"), ("Peak PC-MRA frame", "peak_pcmra")),
             Field("segmentation.auto_checkpoint", "Checkpoint", "checkpoint"),
             Field("segmentation.auto_folds", "Folds"),
-            option("segmentation.auto_device", "Device", ("Auto", "auto"), ("CPU", "cpu"), ("CUDA", "cuda")),
+            Field("segmentation.auto_device", "Device", "device"),
+            number("segmentation.auto_gpu_memory_limit_gb", "GPU limit per card (GB)", 1, 4096),
+            number("segmentation.auto_ram_memory_limit_gb", "RAM limit (GB)", 4, 1048576),
             Field("segmentation.auto_label_map", "Label map (JSON)", "json"),
         ])]
     if action == StepId.BACKGROUND_CORRECTION:
@@ -136,15 +138,47 @@ def _action_sections(action, ws):
         ])]
     if action == StepId.REMOVE_NOISE:
         n = "noise_removal_params."
-        return [("Noise removal", [
-            option(n + "method", "Method", ("Magnitude + temporal speed SD", "magnitude_temporal"),
-                   ("Magnitude only", "magnitude")),
-            number(n + "magnitude_fraction", "Magnitude fraction of maximum", 0, 1),
+        m = "measurement_noise_params."
+        methods = (("Magnitude + temporal speed SD", "magnitude_temporal"),
+                   ("Global/local magnitude + velocity", "magnitude_local_velocity"))
+        render_enabled = lambda v: v[n + "enabled"]
+        measurement_enabled = lambda v: v[m + "enabled"]
+        render_flag = flag(n + "enabled", "Enable")
+        render_flag.help = "Filter PC-MRA rendering only. Measurement screening is configured independently on the Measurements page."
+        measurement_flag = flag(m + "enabled", "Enable")
+        measurement_flag.help = "Screen basic plane flow and velocity samples; retain the complete anatomical ROI area. Enabled by default with the global/local magnitude + velocity mask. Advanced TKE, WSS and pressure fields are unchanged."
+        return [("PC-MRA rendering", [
+            render_flag,
+            option(n + "method", "Method", *methods, visible=render_enabled),
+            number(n + "magnitude_fraction", "Magnitude fraction of maximum", 0, 1, visible=render_enabled),
             number(n + "velocity_std_max", "Temporal SD fraction of maximum", 0, 1,
-                   visible=lambda v: v[n + "method"] == "magnitude_temporal"),
-            flag(n + "coherence_enabled", "Coherence filter"),
-            option(n + "coherence_strength", "Strength", ("Medium", "medium"), ("Strong", "strong"),
-                   visible=lambda v: v[n + "coherence_enabled"]),
+                   visible=lambda v: render_enabled(v) and v[n + "method"] == "magnitude_temporal"),
+            number(n + "local_magnitude_ratio", "Local magnitude ratio", 0, 1,
+                   visible=lambda v: render_enabled(v) and v[n + "method"] == "magnitude_local_velocity"),
+            number(n + "local_sigma_mm", "Gaussian sigma (mm)", 0.01, 100,
+                   visible=lambda v: render_enabled(v) and v[n + "method"] == "magnitude_local_velocity"),
+            flag(n + "velocity_gate_enabled", "Velocity gate",
+                 visible=lambda v: render_enabled(v) and v[n + "method"] == "magnitude_local_velocity"),
+            number(n + "velocity_percentile", "Speed percentile", 0, 100,
+                   visible=lambda v: render_enabled(v) and v[n + "method"] == "magnitude_local_velocity" and v[n + "velocity_gate_enabled"]),
+            number(n + "velocity_threshold", "Normalized speed threshold", 0, 100,
+                   visible=lambda v: render_enabled(v) and v[n + "method"] == "magnitude_local_velocity" and v[n + "velocity_gate_enabled"]),
+        ]), ("Measurements", [
+            measurement_flag,
+            option(m + "method", "Method", *methods, visible=measurement_enabled),
+            number(m + "magnitude_fraction", "Magnitude fraction of maximum", 0, 1, visible=measurement_enabled),
+            number(m + "velocity_std_max", "Temporal SD fraction of maximum", 0, 1,
+                   visible=lambda v: measurement_enabled(v) and v[m + "method"] == "magnitude_temporal"),
+            number(m + "local_magnitude_ratio", "Local magnitude ratio", 0, 1,
+                   visible=lambda v: measurement_enabled(v) and v[m + "method"] == "magnitude_local_velocity"),
+            number(m + "local_sigma_mm", "Gaussian sigma (mm)", 0.01, 100,
+                   visible=lambda v: measurement_enabled(v) and v[m + "method"] == "magnitude_local_velocity"),
+            flag(m + "velocity_gate_enabled", "Velocity gate",
+                 visible=lambda v: measurement_enabled(v) and v[m + "method"] == "magnitude_local_velocity"),
+            number(m + "velocity_percentile", "Speed percentile", 0, 100,
+                   visible=lambda v: measurement_enabled(v) and v[m + "method"] == "magnitude_local_velocity" and v[m + "velocity_gate_enabled"]),
+            number(m + "velocity_threshold", "Normalized speed threshold", 0, 100,
+                   visible=lambda v: measurement_enabled(v) and v[m + "method"] == "magnitude_local_velocity" and v[m + "velocity_gate_enabled"]),
         ])]
     if action == StepId.UNWRAP_PHASE:
         methods = [("Laplacian 4D", "lap4D"), ("Graph-cut 3D", "gc3D"), ("NPRS", "nprs")]
@@ -182,7 +216,7 @@ def _action_sections(action, ws):
                            number(s + "junction_cluster_max_extent_voxels", "Optional cluster extent per axis (voxels; 0 = unlimited)", 0, 10000),
                            number(s + "junction_cluster_min_cycle_rank", "Minimum cluster cycle rank", 1, 1000000, integer=True),
                            number(s + "cycle_flow_threshold", "Flow C threshold (delete paths below)", 0, 1),
-                           flag(s + "cycle_preserve_connectivity", "Protect components, endpoints and label coverage"),
+                           flag(s + "cycle_preserve_connectivity", "Protect components and label coverage"),
                            number(s + "min_edge_points", "Minimum terminal edge count", 0, 100000, integer=True)])]
     if action == StepId.GENERATE_PLANES:
         fixed = lambda v: v[p + "plane_mode"] == "fixed_step"
@@ -480,12 +514,14 @@ class ActionSettingsDialog(QtWidgets.QDialog):
         for control in self.controls.values():
             if self._input_settings:
                 control.changed.connect(self._update_input_mapping)
+            elif isinstance(control, QtWidgets.QLineEdit):
+                control.textChanged.connect(self._update_visibility)
+            elif hasattr(getattr(control, 'selectionChanged', None), 'connect'):
+                control.selectionChanged.connect(self._update_visibility)
             elif isinstance(control, QtWidgets.QComboBox):
                 control.currentIndexChanged.connect(self._update_visibility)
             elif isinstance(control, QtWidgets.QCheckBox):
                 control.toggled.connect(self._update_visibility)
-            elif isinstance(control, QtWidgets.QLineEdit):
-                control.textChanged.connect(self._update_visibility)
             elif isinstance(control, QtWidgets.QListWidget):
                 control.itemChanged.connect(self._update_visibility)
             elif isinstance(control, (QtWidgets.QSpinBox, QtWidgets.QDoubleSpinBox)):
@@ -508,7 +544,10 @@ class ActionSettingsDialog(QtWidgets.QDialog):
         return values
 
     def _make_control(self, field):
-        if field.kind == "info":
+        if field.kind == "device":
+            from .segmentation_devices import SegmentationDeviceSelector
+            control = SegmentationDeviceSelector()
+        elif field.kind == "info":
             control = QtWidgets.QLabel()
             control.setWordWrap(True)
         elif field.kind in {"input_triplet", "input_order"}:
@@ -544,10 +583,12 @@ class ActionSettingsDialog(QtWidgets.QDialog):
         elif field.kind == "bool":
             control = QtWidgets.QCheckBox()
         elif field.kind in {"int", "float"}:
-            control = QtWidgets.QSpinBox() if field.kind == "int" else QtWidgets.QDoubleSpinBox()
+            compact_memory = field.key.endswith(('_gpu_memory_limit_gb', '_ram_memory_limit_gb'))
+            control = (QtWidgets.QSpinBox() if field.kind == "int" else
+                       _RatioSpinBox() if compact_memory else QtWidgets.QDoubleSpinBox())
             if field.kind == "float":
                 control.setDecimals(4)
-                control.setSingleStep(.01)
+                control.setSingleStep(1. if compact_memory else .01)
             control.setRange(field.minimum, field.maximum)
         elif field.kind == "json":
             control = QtWidgets.QPlainTextEdit()
@@ -610,7 +651,15 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             row = QtWidgets.QHBoxLayout()
             add = QtWidgets.QPushButton("Add group")
             remove = QtWidgets.QPushButton("Remove selected")
-            add.clicked.connect(lambda: control.insertRow(control.rowCount()))
+            choose = QtWidgets.QPushButton("Choose vessels…")
+            choose.setEnabled(self.workspace.has_segmentation())
+            choose.clicked.connect(lambda: self._choose_group_vessels(control))
+            row.addWidget(choose)
+            def add_group():
+                index = control.rowCount()
+                control.insertRow(index)
+                control.setCurrentCell(index, 0)
+            add.clicked.connect(add_group)
             remove.clicked.connect(lambda: self._remove_groups(control))
             row.addWidget(add)
             row.addWidget(remove)
@@ -799,6 +848,44 @@ class ActionSettingsDialog(QtWidgets.QDialog):
         finally:
             dialog.deleteLater()
 
+    def _choose_group_vessels(self, table):
+        row = table.currentRow()
+        item = table.item(row, 1) if row >= 0 else None
+        label_map = self.workspace.label_params.label_map
+        names = {int(value): name for name, value in label_map.items()}
+        tokens = re.split(r"[,;+\s]+", item.text()) if item else []
+        checked = set(PwvParams._coerce_labels(tokens, label_map))
+        present = set(self.workspace.unique_labels())
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("Choose PWV vessels")
+        layout = QtWidgets.QVBoxLayout(dialog)
+        choices = QtWidgets.QListWidget(dialog)
+        for label in sorted(present | checked):
+            name = names.get(label, str(label))
+            entry = QtWidgets.QListWidgetItem(name if label in present else f"{name} (absent)", choices)
+            entry.setData(QtCore.Qt.UserRole, label)
+            entry.setCheckState(QtCore.Qt.Checked if label in checked else QtCore.Qt.Unchecked)
+        layout.addWidget(choices)
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QtWidgets.QDialog.Accepted:
+            return
+        labels = [choices.item(i).data(QtCore.Qt.UserRole) for i in range(choices.count())
+                  if choices.item(i).checkState() == QtCore.Qt.Checked]
+        if not labels:
+            return
+        if row < 0:
+            row = table.rowCount()
+            table.insertRow(row)
+        selected = [names.get(label, str(label)) for label in labels]
+        if not table.item(row, 0) or not table.item(row, 0).text().strip():
+            table.setItem(row, 0, QtWidgets.QTableWidgetItem(" + ".join(selected)))
+        table.setItem(row, 1, QtWidgets.QTableWidgetItem(", ".join(selected)))
+        table.setCurrentCell(row, 1)
+
     def _remove_groups(self, table):
         rows = {index.row() for index in table.selectedIndexes()}
         for row in sorted(rows or {table.currentRow()}, reverse=True):
@@ -832,6 +919,8 @@ class ActionSettingsDialog(QtWidgets.QDialog):
                 control.setCurrentIndex(max(index, 0))
             elif field.kind == "model":
                 control.setEditText(str(value or "auto"))
+            elif field.kind == "device":
+                control.setValue(value)
             elif field.kind == "checklist":
                 chosen = set(value or [])
                 for index in range(control.count()):
@@ -877,6 +966,8 @@ class ActionSettingsDialog(QtWidgets.QDialog):
 
     def _raw_value(self, field):
         control = self.controls[field.key]
+        if field.kind == 'device':
+            return control.value()
         if field.kind == "choice":
             return control.currentData()
         if field.kind == "model":
@@ -979,14 +1070,13 @@ class ActionSettingsDialog(QtWidgets.QDialog):
         self._mask_method = method
 
     def _update_models(self):
-        mode = self.controls.get("segmentation.auto_backend")
-        if mode is None or mode.currentData() == self._model_backend:
+        if 'segmentation.auto_model' not in self.controls or self._model_backend == 'nnUNet4D':
             return
         combo = self.controls["segmentation.auto_model"]
         value = self._raw_value(next(f for f in self.fields if f.key == "segmentation.auto_model"))
         if self._model_backend is not None and value in self._model_presets:
             value = "auto"
-        resolver = resolve_nnunet_4d_model_folder if mode.currentData() == "nnUNet4D" else resolve_nnunet_model_folder
+        resolver = resolve_nnunet_4d_model_folder
         try:
             resolved = str(resolver("auto"))
         except Exception:
@@ -1004,7 +1094,7 @@ class ActionSettingsDialog(QtWidgets.QDialog):
         else:
             combo.setEditText(value)
         del blocker
-        self._model_backend = mode.currentData()
+        self._model_backend = 'nnUNet4D'
 
     def values(self):
         values = dict(self._initial)
@@ -1141,7 +1231,7 @@ class ActionSettingsMixin:
         title = action.label.replace("&&", "&") if isinstance(action, StepId) else {
             "input": "Reload input", "segmentation": "Automatic segmentation", "render": "3D colorbar layout", "measurements": "Measurements", "labeler": "Labeler images",
         }.get(action if isinstance(action, str) else "", "Run all")
-        auxiliary = (("Reset noise mask", "reset_noise"),) if action == StepId.REMOVE_NOISE else (
+        auxiliary = (("Reset noise masks", "reset_noise"),) if action == StepId.REMOVE_NOISE else (
             (("Revert unwrapping", "revert_unwrap"),) if action == StepId.UNWRAP_PHASE else ())
         dialog = ActionSettingsDialog(title, sections, self.workspace, defaults, self,
                                       run_label="Apply and reload" if action == "input" else ("Save and run" if run is not None else None),
@@ -1177,6 +1267,8 @@ class ActionSettingsMixin:
 
     def _publish_action_settings(self, values):
         from ..core.plane_state import invalidate_metric_families
+        from ..algorithms.noise_removal import measurement_noise_parameters
+        previous_noise = measurement_noise_parameters(self.workspace.measurement_noise_params)
         flow_display_changed = any(_flow_display_setting(key) and value != _get(self.workspace, key, None)
                                    for key, value in values.items())
         families = set()
@@ -1220,8 +1312,19 @@ class ActionSettingsMixin:
             candidate.pwv_params = PwvParams.from_dict(payload, label_map=ws.label_params.label_map)
         if "phase_unwrap_params.method" in values:
             candidate.phase_unwrap_params.enabled = True
+        for root in roots & {"noise_removal_params", "measurement_noise_params"}:
+            getattr(candidate, root).__post_init__()
         for root in roots:
             setattr(ws, root, getattr(candidate, root))
+        if previous_noise != measurement_noise_parameters(ws.measurement_noise_params):
+            from ..core.plane_state import invalidate_planes
+            ws.measurement_noise_mask = None
+            ws.measurement_noise_result = {}
+            ws._measurement_noise_signature = None
+            invalidate_planes(ws, [plane.plane_id for plane in ws.planes], "Measurement noise settings changed")
+            self._mark_action_settings_pending((StepId.COMPUTE_PLANE_METRICS,))
+            self._last_quality_report = None
+            self._refresh_selection_info()
         invalidate_metric_families(ws, families)
         if pwv_changed:
             ws.analysis_revision += 1
@@ -1267,14 +1370,15 @@ class ActionSettingsMixin:
         if pathlines_changed:
             self.workspace.input_state.metadata["gui_pending_pathline_planes"] = list(range(len(self.workspace.planes)))
 
-    def _sync_params_to_ws(self):
+    def _sync_params_to_ws(self, *, workspace=None):
         # Computation settings already live in Workspace. Only the review dock
         # has live controls outside the transactional dialogs.
         if hasattr(self, "segmentation_panel"):
             panel = self.segmentation_panel
-            self.workspace.segmentation.cleanup_4d_components = panel.check_cleanup_4d.isChecked()
-            self.workspace.segmentation.cleanup_4d_mode = str(panel.combo_cleanup_4d_mode.currentData() or "absolute")
-            self.workspace.segmentation.cleanup_4d_min_volume_mm3 = panel.spin_cleanup_4d_volume.value()
+            seg = (self.workspace if workspace is None else workspace).segmentation
+            seg.cleanup_4d_components = panel.check_cleanup_4d.isChecked()
+            seg.cleanup_4d_mode = str(panel.combo_cleanup_4d_mode.currentData() or "absolute")
+            seg.cleanup_4d_min_volume_mm3 = panel.spin_cleanup_4d_volume.value()
 
     def _sync_params_to_ui(self):
         pending = set(self.workspace.input_state.metadata.get("gui_pending_settings", []))

@@ -72,6 +72,11 @@ def annotate_checks(ws, checks):
                     details.append(_issue(child, ws, "plane", [plane.plane_id],
                                           [plane.path_index] if plane.path_index >= 0 else [], observed=value, unit=unit,
                                           validity="stale" if state == "stale" else "current"))
+        elif check["id"].startswith("centerline.flow_guard:"):
+            value = check["value"]
+            check.update(scope_kind="segment", location_method="flow_segment_midpoint",
+                         phase_scope="static_geometry", center_local_mm=value["center_local_mm"],
+                         label_ids=value["label_ids"])
         elif check["id"] == "centerline.cycles":
             for child in check.get("details", []):
                 cycle = child.get("value", {})
@@ -149,7 +154,7 @@ def issue_anchors(ws, report):
         if issue.get("status") not in {"warn", "fail"} and not stale:
             continue
         points = []
-        if issue.get("location_method") == "graph_cycle_center":
+        if issue.get("location_method") in {"graph_cycle_center", "flow_segment_midpoint"}:
             point = issue.get("center_local_mm")
             if point is not None and np.asarray(point).shape == (3,):
                 points = [point]

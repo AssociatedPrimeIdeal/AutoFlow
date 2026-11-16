@@ -329,6 +329,18 @@ def _parse_nnunet_label_map(label_map_spec, model_labels):
 
 def _apply_label_map(segmentation, label_map):
     source = np.asarray(segmentation, dtype=np.int16)
+    # Native class IDs have a compact int16 domain. One lookup preserves
+    # simultaneous remapping, including negative labels and untouched IDs,
+    # without scanning every voxel once per mapped class.
+    if label_map and all(
+        isinstance(a, (int, np.integer)) and isinstance(b, (int, np.integer))
+        and -32768 <= int(a) <= 32767 and -32768 <= int(b) <= 32767
+        for a, b in label_map.items()
+    ):
+        lookup = np.arange(65536, dtype=np.uint16).view(np.int16)
+        for source_id, target_id in label_map.items():
+            lookup[int(source_id) & 65535] = int(target_id)
+        return np.asarray(lookup[source.view(np.uint16)], dtype=np.int16)
     seg = source.copy()
     for source_id, target_id in label_map.items():
         seg[source == int(source_id)] = int(target_id)

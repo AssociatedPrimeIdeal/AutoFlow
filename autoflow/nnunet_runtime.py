@@ -17,7 +17,8 @@ def _gpu_first_predict(original, predictor, input_image, torch):
     padded_bytes = int(input_image.shape[0]) * math.prod(padded_shape) * input_image.element_size()
     # Keep ample room for the network, output accumulators, and export worker.
     # Small/busy GPUs retain nnUNet's original CPU-padding path.
-    free, _ = torch.cuda.mem_get_info(predictor.device)
+    from .algorithms.segmentation.cuda_budget import available_cuda_memory
+    free = available_cuda_memory(torch, predictor.device)
     if free < input_bytes + padded_bytes + 16 * 1024**3:
         return original(predictor, input_image)
     gpu_image = None

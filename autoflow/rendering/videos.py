@@ -1,3 +1,4 @@
+from ..display_units import pressure_gradient_legend_mapper
 from concurrent.futures import ThreadPoolExecutor
 import os
 import sys
@@ -1158,8 +1159,14 @@ def render_pressure_gradient_video(
                         scalars="PressureGradient",
                         clim=clim,
                         **metric_style(ws, "pressure_gradient_volume"),
-                        **_scalar_bar_mesh_kwargs(show_scalar_bar, "|Pressure Grad| (Pa/m)", pressure_gradient_bar_cfg, ws=ws),
+                        show_scalar_bar=False,
                     )
+                    bar_options = _scalar_bar_mesh_kwargs(show_scalar_bar, "|Pressure Grad| (kPa/m)", pressure_gradient_bar_cfg, ws=ws)
+                    if bar_options["show_scalar_bar"]:
+                        bar_args = bar_options["scalar_bar_args"]
+                        if bar_args.get("fmt") == "%.0f":
+                            bar_args["fmt"] = "%.3g"
+                        plotter.add_scalar_bar(mapper=pressure_gradient_legend_mapper(pg_actor.GetMapper()), **bar_args)
                 else:
                     pg_actor.SetVisibility(1)
                     mapper = pg_actor.GetMapper()

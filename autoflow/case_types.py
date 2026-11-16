@@ -184,36 +184,85 @@ class PhaseUnwrappingConfig:
 
 @dataclass
 class NoiseRemovalConfig:
-    """PC-MRA display screening and coherence weighting; no quantitative changes."""
+    """Binary PC-MRA display screening, independent of measurement screening."""
     enabled: bool = True
     method: str = "magnitude_temporal"
     magnitude_fraction: float = 0.05
     velocity_std_max: float = 0.80
-    coherence_enabled: bool = True
-    coherence_strength: str = "strong"
+    local_magnitude_ratio: float = 0.75
+    local_sigma_mm: float = 2.0
+    velocity_gate_enabled: bool = True
+    velocity_percentile: float = 90.0
+    velocity_threshold: float = 0.1
 
     def __post_init__(self):
-        if self.method not in {"magnitude_temporal", "magnitude"}:
-            raise ValueError("noise removal method must be magnitude_temporal or magnitude")
-        self.coherence_strength = str(self.coherence_strength).strip().lower()
-        if self.coherence_strength not in {"medium", "strong"}:
-            raise ValueError("coherence_strength must be medium or strong")
-        for name in ("magnitude_fraction", "velocity_std_max"):
+        if self.method not in {"magnitude_temporal", "magnitude_local_velocity"}:
+            raise ValueError("noise removal method must be magnitude_temporal or magnitude_local_velocity")
+        for name in ("magnitude_fraction", "velocity_std_max", "local_magnitude_ratio"):
             value = float(getattr(self, name))
             if not np.isfinite(value) or not 0.0 <= value <= 1.0:
                 raise ValueError(f"{name} must be between 0 and 1")
+            setattr(self, name, value)
+        for name in ("local_sigma_mm", "velocity_percentile", "velocity_threshold"):
+            value = float(getattr(self, name))
+            if not np.isfinite(value) or value < 0 or (name == "local_sigma_mm" and value == 0) or (name == "velocity_percentile" and value > 100):
+                raise ValueError(f"Invalid {name}: expected a finite {'positive' if name == 'local_sigma_mm' else 'nonnegative'} value" + (" at most 100" if name == "velocity_percentile" else ""))
             setattr(self, name, value)
 
     def to_dict(self):
         return {"enabled": bool(self.enabled), "method": self.method,
                 "magnitude_fraction": self.magnitude_fraction, "velocity_std_max": self.velocity_std_max,
-                "coherence_enabled": bool(self.coherence_enabled), "coherence_strength": self.coherence_strength}
+                "local_magnitude_ratio": self.local_magnitude_ratio, "local_sigma_mm": self.local_sigma_mm,
+                "velocity_gate_enabled": bool(self.velocity_gate_enabled),
+                "velocity_percentile": self.velocity_percentile, "velocity_threshold": self.velocity_threshold}
 
     @staticmethod
     def from_dict(d):
         payload = dict(d or {})
+        if payload.get("method") in {"magnitude", "magnitude_4d", "magnitude_max"}:
+            payload.update(method="magnitude_local_velocity", magnitude_fraction=0.025)
         return NoiseRemovalConfig(**{name: payload[name] for name in
-            ("enabled", "method", "magnitude_fraction", "velocity_std_max", "coherence_enabled", "coherence_strength") if name in payload})
+            ("enabled", "method", "magnitude_fraction", "velocity_std_max", "local_magnitude_ratio",
+             "local_sigma_mm", "velocity_gate_enabled", "velocity_percentile", "velocity_threshold") if name in payload})
+
+
+@dataclass
+class MeasurementNoiseConfig:
+    """Independent default-on screening of basic plane flow/velocity samples."""
+    enabled: bool = True
+    method: str = "magnitude_local_velocity"
+    magnitude_fraction: float = 0.025
+    velocity_std_max: float = 0.80
+    local_magnitude_ratio: float = 0.75
+    local_sigma_mm: float = 2.0
+    velocity_gate_enabled: bool = True
+    velocity_percentile: float = 90.0
+    velocity_threshold: float = 0.1
+
+    def __post_init__(self):
+        validated = NoiseRemovalConfig(method=self.method, magnitude_fraction=self.magnitude_fraction,
+            velocity_std_max=self.velocity_std_max, local_magnitude_ratio=self.local_magnitude_ratio,
+            local_sigma_mm=self.local_sigma_mm, velocity_gate_enabled=self.velocity_gate_enabled,
+            velocity_percentile=self.velocity_percentile, velocity_threshold=self.velocity_threshold)
+        for name, value in validated.to_dict().items():
+            if name != "enabled":
+                setattr(self, name, value)
+
+    def to_dict(self):
+        return {"enabled": bool(self.enabled), "method": self.method,
+                "magnitude_fraction": self.magnitude_fraction, "velocity_std_max": self.velocity_std_max,
+                "local_magnitude_ratio": self.local_magnitude_ratio, "local_sigma_mm": self.local_sigma_mm,
+                "velocity_gate_enabled": bool(self.velocity_gate_enabled),
+                "velocity_percentile": self.velocity_percentile, "velocity_threshold": self.velocity_threshold}
+
+    @staticmethod
+    def from_dict(value):
+        payload = dict(value or {})
+        if payload.get("method") in {"magnitude", "magnitude_4d", "magnitude_max"}:
+            payload.update(method="magnitude_local_velocity", magnitude_fraction=0.025)
+        return MeasurementNoiseConfig(**{key: payload[key] for key in
+            ("enabled", "method", "magnitude_fraction", "velocity_std_max", "local_magnitude_ratio",
+             "local_sigma_mm", "velocity_gate_enabled", "velocity_percentile", "velocity_threshold") if key in payload})
 
 
 @dataclass

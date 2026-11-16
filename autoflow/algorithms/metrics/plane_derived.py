@@ -140,7 +140,7 @@ def summarize_plane_derived_metrics(plane, mask4d, spacing, origin, branch_label
     if mask_phase_lookup is None:
         mask_phase_lookup = _build_mask_phase_lookup(mask4d) if needs_volume_slice else []
     if support_mesh_cache is None and needs_volume_slice:
-        support_mesh_cache = _build_plane_support_mesh_cache(mask4d, mask_phase_lookup, spacing, grid_origin)
+        support_mesh_cache = _build_plane_support_mesh_cache(mask4d, mask_phase_lookup, spacing, grid_origin, planes=[plane])
         _add_labeled_plane_support_meshes(
             support_mesh_cache, mask4d,
             segmentation_labels_4d if segmentation_labels_4d is not None else segmentation_labels_3d,
@@ -350,7 +350,7 @@ def _augment_plane_metrics_serial(plane_metrics, planes, mask4d, spacing, origin
     else:
         shared_branch_grid = _build_branch_grid(branch_labels_3d, spacing, grid_origin)
         mask_phase_lookup = _build_mask_phase_lookup(mask4d)
-        support_mesh_cache = _build_plane_support_mesh_cache(mask4d, mask_phase_lookup, spacing, grid_origin)
+        support_mesh_cache = _build_plane_support_mesh_cache(mask4d, mask_phase_lookup, spacing, grid_origin, planes=planes)
         _add_labeled_plane_support_meshes(
             support_mesh_cache, mask4d,
             segmentation_labels_4d if segmentation_labels_4d is not None else segmentation_labels_3d,

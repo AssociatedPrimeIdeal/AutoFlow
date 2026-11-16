@@ -58,7 +58,7 @@ LABEL_LAYOUT_DEFAULTS = {
 
 LANDMARK_ANCHORS = {
     "label_branch", "label_reference_branch", "flow_inlet_branch", "flow_outlet_branch", "portal_branch",
-    "label_connections", "label_longest", "label_trunk", "label_reference",
+    "label_connections", "label_longest", "label_trunk", "label_reference", "straight_label_trunk",
     "label_level", "label_terminal", "pulmonary_split", "portal_confluence",
     "pv_first_split", "portal_trunk", "vertebral_confluence", "pca_split",
     "left_carotid_split", "right_carotid_split", "sinus_confluence",
@@ -79,14 +79,15 @@ def default_label_placements(name):
         return [spec]
     if name in {"LVenousOutflow", "RVenousOutflow"}:
         return [{"anchor": "flow_outlet_branch", "scope": "label", "path_selection": "unique",
-                 "position": "fractions", "fractions": [1/3, 2/3], "fraction_reference": "flow_end",
+                 "position": "fractions", "fractions": [.2, .4], "fraction_reference": "flow_end",
                  "outlet_selection": "lowest_z"}]
-    if name=='AAO':return branch([.2,.5,.8])
+    if name=='AAO':return branch([.3,.5,.7])
     if name=='DAO':return branch([.1,.3,.5])
-    if name in {'LICA','RICA','LCarotid'}:return branch([.33,.66],inlet=True)
+    if name in {'LICA','RICA','LCarotid'}:return branch([.2,.4],inlet=True)
     if name in {'LVA','RVA'}:return branch([.3,.5],inlet=True)
-    if name=='BA':return branch([.5])
-    if name in {'LIJV','RIJV'}:return branch([1/3,2/3])
+    if name == 'BA':
+        return [{"anchor": "straight_label_trunk", "position": "fractions", "fractions": [.5]}]
+    if name in {'LIJV','RIJV'}:return branch([.2,.4])
     if name in {'LRA','RRA'}:return reference(fractions=[.1,.3,.5],all_origins=True)
     if name=='PV':return [{"anchor":"portal_branch","path_selection":"unique",
                           "position":"fractions","fractions":[.2,.5,.8],"connection_fallback":"flow_endpoint"}]
@@ -97,7 +98,13 @@ def default_label_placements(name):
     if name in {'RBCT','CCA','LBCT','BCT','LSA'}:return reference(offset=10.)
     if name in {'SMV','SV'}:
         rules=reference(offset=10.);rules[0]['connection_fallback']='flow_endpoint';return rules
-    if name in {'ACA','LMCA','RMCA','LPCA','RPCA'}:return reference(fractions=[.1],all_origins=name=='ACA')
+    if name == 'ACA':
+        return reference(fractions=[.1], all_origins=True)
+    if name in {'LPCA', 'RPCA'}:
+        return [{"anchor": "flow_inlet_branch", "scope": "label", "inlet_selection": "terminal",
+                 "path_selection": "longest", "position": "fractions", "fractions": [.1]}]
+    if name in {'LMCA', 'RMCA'}:
+        return reference(fractions=[.1])
     return reference(offset=5.)
 
 
@@ -130,8 +137,8 @@ def _validate_placement(name, placement, *, allow_fallback=True):
         raise ValueError(f"{name} path_selection applies only to label-level/interval anchors")
     for field, required_anchor in (("inlet_selection", "flow_inlet_branch"), ("outlet_selection", "flow_outlet_branch")):
         if field in placement and (anchor != required_anchor or not isinstance(placement[field], str)
-                                   or placement[field] not in {"any", "lowest_z"}):
-            raise ValueError(f"{name}: {field} requires {required_anchor} and any or lowest_z")
+                                   or placement[field] not in {"any", "terminal", "lowest_z"}):
+            raise ValueError(f"{name}: {field} requires {required_anchor} and any, terminal or lowest_z")
     if "connection_fallback" in placement and (not isinstance(placement["connection_fallback"],str) or placement["connection_fallback"] not in {"none", "flow_endpoint"} or
             not (name == "PV" and anchor == "portal_branch" or name in {"SMV", "SV"} and anchor == "label_reference_branch")):
         raise ValueError(f"{name}: connection_fallback applies only to PV portal_branch or SMV/SV label_reference_branch")

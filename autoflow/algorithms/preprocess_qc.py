@@ -43,18 +43,25 @@ def build_segmentation_preprocess_qc(raw, vote_input, voted, retained, processed
                 for value, count in zip(values, counts)]
 
     records = []
-    values = sorted(set(int(value) for value in np.unique(raw) if int(value) > 0)
-                    | set(int(value) for value in np.unique(source) if int(value) > 0))
+    boxed = _label_support_boxes(raw, source, voted, retained)
+    if boxed is None:
+        values = sorted(set(int(value) for value in np.unique(raw) if int(value) > 0)
+                        | set(int(value) for value in np.unique(source) if int(value) > 0))
+        boxes = None
+    else:
+        values, boxes = boxed
     for value in values:
-        raw_presence, presence = raw == value, source == value
-        # All label-dependent output counts are supported by raw/source input,
-        # voted winners or retained labels. Include all four to keep this helper
-        # correct even when callers supply retained labels beyond source support.
-        support = np.any(raw_presence, axis=3) | np.any(presence, axis=3)
-        support |= (voted == value) | (retained == value)
-        region = find_objects(support, max_label=1)[0]
-        raw_presence = raw_presence[region].copy()
-        presence = presence[region].copy()
+        if boxes is None:
+            raw_presence, presence = raw == value, source == value
+            support = np.any(raw_presence, axis=3) | np.any(presence, axis=3)
+            support |= (voted == value) | (retained == value)
+            region = find_objects(support, max_label=1)[0]
+            raw_presence = raw_presence[region].copy()
+            presence = presence[region].copy()
+        else:
+            region = boxes[value]
+            raw_presence = raw[region] == value
+            presence = source[region] == value
         voted_local, retained_local, processed_local = voted[region], retained[region], processed[region]
         raw_counts = np.count_nonzero(raw_presence, axis=(0, 1, 2))
         counts = np.count_nonzero(presence, axis=(0, 1, 2))
@@ -165,3 +172,34 @@ def build_segmentation_preprocess_qc(raw, vote_input, voted, retained, processed
         },
         "labels": records,
     }
+
+
+def _label_support_boxes(raw, source, voted, retained):
+    """Find each positive label's exact support with a fixed number of scans."""
+    arrays = (raw, source, voted, retained)
+    if any(array.dtype.kind not in "iub" for array in arrays):
+        return None
+    largest = max(int(raw.max(initial=0)), int(source.max(initial=0)))
+    if largest > 4096:
+        return None
+    if largest <= 0:
+        return [], {}
+    raw_boxes = find_objects(raw, max_label=largest)
+    source_boxes = find_objects(source, max_label=largest)
+    voted_boxes = find_objects(voted, max_label=largest)
+    retained_boxes = find_objects(retained, max_label=largest)
+    values, boxes = [], {}
+    for index in range(largest):
+        if raw_boxes[index] is None and source_boxes[index] is None:
+            continue
+        regions = [region[:3] for region in (
+            raw_boxes[index], source_boxes[index], voted_boxes[index], retained_boxes[index]
+        ) if region is not None]
+        value = index + 1
+        values.append(value)
+        boxes[value] = tuple(
+            slice(min(region[axis].start for region in regions),
+                  max(region[axis].stop for region in regions))
+            for axis in range(3)
+        )
+    return values, boxes

@@ -31,6 +31,38 @@ def _report_json_value(value):
     return _json_value(value)
 
 
+def _processing_steps(workspace):
+    """Export stage-local segment identities and the geometry acted upon."""
+    steps = {}
+    for group, state in workspace.multilabel_groups.items():
+        junction = state.get("junction_cluster_cleanup") or {}
+        flow = state.get("cycle_cleanup") or {}
+        opening = flow.get("lumen_cycle_opening") or {}
+        clip = flow.get("mask_clip") or {}
+        for name, rows, reason in (
+            ("Triangle contraction", junction.get("triangle_records"), "contracted triangle"),
+            ("Junction routing", junction.get("removed_edges"), "outside required junction routes"),
+            ("Mask clipping", clip.get("records"), "outside mask"),
+            ("Flow-C filtering", flow.get("removed_paths"), "low flow agreement"),
+            ("Terminal pruning", flow.get("terminal_records"), "short terminal"),
+            ("Loop opening", opening.get("decisions"), "filled disk inside lumen"),
+        ):
+            step = steps.setdefault(name, {"name": name, "records": [], "missing": []})
+            if rows is None:
+                step["missing"].append(group)
+                continue
+            if name == "Flow-C filtering" and flow.get("status") == "skipped":
+                step["missing"].append(f"{group} ({flow.get('reason', 'skipped')})")
+            for index, record in enumerate(rows):
+                if name == "Loop opening" and record.get("decision") != "opened":
+                    continue
+                points = record.get("removed_edge_points_mm", record.get("points_mm", []))
+                step["records"].append({"group": group, "id": record.get("audit_id") or f"{index + 1}",
+                    "action": record.get("decision", "removed"),
+                    "reason": str(record.get("reason", reason)).replace("_", " "), "points": points})
+    return list(steps.values())
+
+
 def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, quality_report=None,
                           include_spatial=True, spatial_limits=None):
     """Copy bounded evidence from one revision without recomputing analysis."""
@@ -56,8 +88,13 @@ def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, qual
             continue
         state = metric_validity(plane, selected_metric(workspace, index, current_only=False))
         metric = selected_metric(workspace, index) if state == "current" else None
+        slices = []
         if metric:
             metric = copy.deepcopy(metric)
+            cut_cells = metric.pop("review_cut_cells_t", None)
+            if include_spatial and cut_cells:
+                from .report_plane_slices import plane_review_slices
+                slices = plane_review_slices(workspace, plane, cut_cells)
             raw_valid = metric.get("sample_valid_t")
             valid = np.asarray(raw_valid, dtype=bool).reshape(-1) if raw_valid is not None else np.array([], dtype=bool)
             if valid.size and not np.all(valid):
@@ -70,7 +107,7 @@ def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, qual
         planes.append({"index": index, **plane.identity_dict(), "center_mm": np.asarray(plane.center).tolist(),
                        "normal": np.asarray(plane.normal).tolist(), "path_index": plane.path_index,
                        "segmentation_label": int(getattr(plane, "segmentation_label", 0) or 0),
-                       "group": plane.group_name, "validity": state, "metrics": metric,
+                       "group": plane.group_name, "validity": state, "metrics": metric, "review_slices": slices,
                        "roi_operations": copy.deepcopy(plane.roi_edit_operations)})
     payload = {"schema": "autoflow.report.v1", "template_version": 2,
         "created_at": datetime.now(timezone.utc).isoformat(), "dependency_signature": signature,
@@ -84,6 +121,9 @@ def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, qual
         "spacing_mm": np.asarray(workspace.resolution).tolist(), "origin_mm": np.asarray(workspace.origin).tolist(),
         "rr_ms": float(workspace.rr), "phase_count": workspace.time_count(),
         "artifact_signatures": dict(workspace.derived.artifact_signatures),
+        "processing_steps": _processing_steps(workspace) if include_spatial else [],
+        "graph_review_outputs": {group: state.get("graph_review_outputs", {})
+                                 for group, state in workspace.multilabel_groups.items()} if include_spatial else {},
         "planes": planes, "quality": quality, "pwv": copy.deepcopy(workspace.derived.pwv_results),
         "images": copy.deepcopy(list(images))}
     from .report_media import metric_family_status, report_video_records

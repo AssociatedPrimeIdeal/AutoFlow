@@ -57,7 +57,7 @@ class PlaneSamplingContext:
         self.branch_grid = _build_branch_grid(branch_labels_3d, self.spacing, self.grid_origin)
         self.phase_lookup = _build_mask_phase_lookup(self.mask)
         self.support_mesh_cache = _build_plane_support_mesh_cache(
-            self.mask, self.phase_lookup, self.spacing, self.grid_origin)
+            self.mask, self.phase_lookup, self.spacing, self.grid_origin, planes=planes)
         _add_labeled_plane_support_meshes(
             self.support_mesh_cache, self.mask,
             segmentation_labels_4d if segmentation_labels_4d is not None else segmentation_labels_3d,
@@ -153,7 +153,9 @@ def _build_plane_support_mesh(mask_xyz, spacing, origin):
     return mesh
 
 
-def _build_plane_support_mesh_cache(mask4d, mask_phase_lookup, spacing, origin):
+def _build_plane_support_mesh_cache(mask4d, mask_phase_lookup, spacing, origin, *, planes=None):
+    if planes is not None and all(int(getattr(p, "segmentation_label", 0) or 0) > 0 for p in planes):
+        return {}
     mask4d = _ensure_mask4d(mask4d)
     cache = {}
     for rep_t in sorted({int(x) for x in mask_phase_lookup}):

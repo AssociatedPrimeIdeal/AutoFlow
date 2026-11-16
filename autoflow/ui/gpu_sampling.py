@@ -52,9 +52,11 @@ def _sampling_kernel(dtype):
 
 
 class CudaSliceSampler:
-    def __init__(self, max_bytes=128 * 1024**2, min_source_size=131_072, min_samples=16_384):
+    def __init__(self, max_bytes=128 * 1024**2, min_source_size=131_072, min_samples=131_072):
         self.max_bytes = int(max_bytes)
         self.min_source_size = int(min_source_size)
+        # Ordinary 129–257 pixel slices are faster on the CPU than a cold
+        # full-volume upload/context/kernel initialization for each phase.
         self.min_samples = int(min_samples)
         self._volumes = OrderedDict()
         self.bytes_used = 0

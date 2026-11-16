@@ -1,4 +1,4 @@
-"""Optional, bounded CUDA workspaces for velocity reconstruction and display."""
+"""Optional, bounded CUDA workspaces for dual-VENC velocity reconstruction."""
 
 from functools import lru_cache
 import sys
@@ -104,51 +104,3 @@ def reconstruct_dual_venc_cuda(low, high, venc, ratio1, ratio2, *, chunk_bytes=6
                              "message": "Reconstructing dual-VENC velocity"})
     samples = np.where(observed, candidates, np.float32(np.nan)).reshape(3, 1, 1, 1, 5)
     return result, samples
-
-
-def coherence_score_cuda(magnitude, velocity, *, workspace_bytes=512 * 1024**2):
-    """Return the temporal 90th-percentile score with a one-voxel slab halo.
-
-    Temporal filtering remains cyclic, spatial filtering reflective. Smoothing
-    and the display ramp use the shared CPU path after this small XYZ result.
-    """
-    cp = _cuda()
-    from cupyx.scipy.ndimage import uniform_filter
-    free, _ = cp.cuda.runtime.memGetInfo()
-    budget = min(int(workspace_bytes), int(free) // 3)
-    # Covers input conversion, filters, norms and percentile scratch, including
-    # float64 caller inputs. Slabs keep the complete cardiac cycle together.
-    row_bytes = int(np.prod(velocity.shape[1:4], dtype=np.int64)) * 128
-    rows = budget // max(row_bytes, 1) - 2
-    if rows < 1 or budget < 1024:
-        raise RuntimeError("Insufficient free CUDA memory for coherence filtering")
-    rows = min(rows, velocity.shape[0])
-    score = np.empty(velocity.shape[:3], np.float32)
-    modes = ("reflect", "reflect", "reflect", "wrap")
-    with cp.cuda.Stream(non_blocking=True):
-        for first in range(0, velocity.shape[0], rows):
-            check_cancelled()
-            last = min(first + rows, velocity.shape[0])
-            start, stop = max(0, first - 1), min(velocity.shape[0], last + 1)
-            v = cp.nan_to_num(cp.asarray(np.ascontiguousarray(velocity[start:stop])),
-                              nan=0., posinf=0., neginf=0.).astype(cp.float32, copy=False)
-            m = cp.maximum(cp.nan_to_num(cp.asarray(np.ascontiguousarray(magnitude[start:stop])),
-                                         nan=0., posinf=0., neginf=0.), 0).astype(cp.float32, copy=False)
-            denominator = uniform_filter(m * cp.linalg.norm(v, axis=-1), size=(3, 3, 3, 3), mode=modes)
-            numerator = cp.zeros_like(denominator)
-            for component in range(3):
-                check_cancelled()
-                moment = uniform_filter(m * v[..., component], size=(3, 3, 3, 3), mode=modes)
-                numerator += moment * moment
-            cp.sqrt(numerator, out=numerator)
-            valid = denominator > 1e-12
-            denominator[~valid] = 1
-            numerator /= denominator
-            numerator[~valid] = 0
-            cp.clip(numerator, 0, 1, out=numerator)
-            slab = cp.percentile(numerator[first - start:last - start], 90, axis=3).astype(cp.float32)
-            score[first:last] = cp.asnumpy(slab)
-            del v, m, denominator, numerator, moment, valid, slab
-            report_progress({"stage": "noise_coherence", "current": last, "total": velocity.shape[0],
-                             "message": "Calculating PC-MRA display coherence"})
-    return score

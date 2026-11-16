@@ -38,6 +38,13 @@ class LabelerExchangeSession:
 LABELER_FEATURES = ("mag", "flow_x", "flow_y", "flow_z", "pcmra")
 
 
+def labeler_sidecar_path(source):
+    path = Path(source) if source else None
+    if path is None or path.suffix.lower() not in {'.h5', '.hdf5'}:
+        return None
+    return path.with_name(path.stem + '_segmentation.seq.nrrd')
+
+
 def labeler_features(additional=()):
     """PC-MRA is always available; only explicitly requested extras are cached."""
     if not isinstance(additional, (list, tuple)) or any(key not in LABELER_FEATURES for key in additional):

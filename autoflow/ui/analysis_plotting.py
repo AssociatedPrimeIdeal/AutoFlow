@@ -1,5 +1,7 @@
 """Reuse plane curve artists; phase changes only move the current sample."""
 
+from ..display_units import pressure_gradient_display
+
 import hashlib
 from functools import lru_cache
 import numpy as np
@@ -81,8 +83,10 @@ def style_analysis_figure(window):
 def update_plane_curve(window, index, metric, key, label, smooth):
     colors = analysis_palette(window)
     values = np.asarray(metric.get(key, []), dtype=float).reshape(-1).copy()
+    if str(key).startswith("pressure_gradient_"):
+        values = pressure_gradient_display(values)
     valid = metric.get("sample_valid_t", [])
-    if len(valid) == len(values):
+    if key not in {'area_mm2', 'roi_area_mm2', 'effective_area_mm2'} and len(valid) == len(values):
         values[~np.asarray(valid, dtype=bool)] = np.nan
     token = (window.workspace.planes[index].plane_id, key, hashlib.sha256(values.tobytes()).digest(),
              int(window._flowrate_spline_order()))
@@ -95,7 +99,7 @@ def update_plane_curve(window, index, metric, key, label, smooth):
         window.fig_pwv.clear()
         axes = window.fig_pwv.add_subplot(111)
         phases = np.arange(len(values), dtype=float)
-        if str(key).startswith("flowrate_") and np.all(np.isfinite(values)):
+        if len(values) > 1:
             x, y = smooth(values, order=window._flowrate_spline_order())
             axes.plot(x, y, color=colors["curve"], linewidth=1.65)
             axes.plot(phases, values, color=colors["curve"], marker="o", linestyle="none", markersize=2.5,

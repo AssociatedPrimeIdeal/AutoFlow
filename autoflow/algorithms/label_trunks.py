@@ -23,8 +23,8 @@ REFERENCE_LABELS = {
     'SSS': ('LTS', 'RTS', 'StrS', 'LVenousOutflow', 'RVenousOutflow'),
     'StrS': ('LTS', 'RTS', 'SSS', 'LVenousOutflow', 'RVenousOutflow'),
     'LMCA': ('LICA', 'LCarotid'), 'RMCA': ('RICA',),
-    'LPCA': ('BA', 'LICA', 'LCarotid'), 'RPCA': ('BA', 'RICA'), 'ACA': ('LICA', 'RICA', 'LCarotid'),
-    **{name: ('AAO', 'ARCH', 'DAO') for name in ('RBCT', 'CCA', 'LBCT', 'BCT', 'LSA', 'LRA', 'RRA', 'HA', 'SMA')},
+    'LPCA': ('BA', 'LICA', 'LCarotid'), 'RPCA': ('BA', 'RICA'), 'ACA': ('LMCA', 'RMCA', 'LICA', 'RICA', 'LCarotid'),
+    **{name: ('AAO', 'ARCH', 'DAO') for name in ('RBCT', 'CCA', 'LBCT', 'BCT', 'LCarotid', 'LSA', 'LRA', 'RRA', 'HA', 'SMA')},
     'ARCH': ('AAO', 'DAO'),
 }
 

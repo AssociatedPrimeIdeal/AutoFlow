@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "method": "magnitude_local_velocity",
+  "magnitude_fraction": 0.025,
+  "velocity_std_max": 0.8,
+  "local_magnitude_ratio": 0.75,
+  "local_sigma_mm": 2.0,
+  "velocity_gate_enabled": true,
+  "velocity_percentile": 90.0,
+  "velocity_threshold": 0.1
+}

@@ -21,6 +21,23 @@ def _context(workspace):
             parameters.integration_backend)
 
 
+def streamline_arguments(workspace, phase):
+    parameters = workspace.streamline_params
+    binary = None if workspace.segmask_binary is None else np.asarray(workspace.segmask_binary)
+    mask = (binary[..., min(phase, binary.shape[3] - 1)] if binary.ndim == 4 else binary) if binary is not None else None
+    seeds = workspace.streamline_seeds if parameters.seed_distribution == "random" and parameters.seed_region == "segmentation" else None
+    return ((workspace.flow_raw, phase, None if seeds is None else np.array(seeds, copy=True),
+                np.array(workspace.resolution, copy=True), np.array(workspace.origin, copy=True)),
+               dict(mask_3d=None if mask is None else np.array(mask, dtype=bool, copy=True), max_steps=parameters.max_steps,
+                    terminal_speed=parameters.terminal_speed, seed_ratio=parameters.seed_ratio,
+                    min_seeds=parameters.min_seeds, rng_seed=parameters.rng_seed,
+                    seed_region=parameters.seed_region, noise_keep=workspace.pcmra_render_mask,
+                    seed_distribution=parameters.seed_distribution, grid_spacing_mm=parameters.grid_spacing_mm,
+                    seed_mode=parameters.seed_mode, seed_count=parameters.seed_count,
+                    integration_step_mm=parameters.integration_step_mm,
+                    integration_backend=parameters.integration_backend))
+
+
 class _MeshTask(QtCore.QRunnable):
     def __init__(self, owner, request):
         super().__init__()
@@ -89,21 +106,8 @@ class StreamlineRequests(QtCore.QObject):
             return None
         if self.queued is not None and self.queued[:2] == (context, phase):
             return None
-        parameters = workspace.streamline_params
-        binary = None if workspace.segmask_binary is None else np.asarray(workspace.segmask_binary)
-        mask = (binary[..., min(phase, binary.shape[3] - 1)] if binary.ndim == 4 else binary) if binary is not None else None
-        seeds = workspace.streamline_seeds if parameters.seed_distribution == "random" and parameters.seed_region == "segmentation" else None
-        request = (context, phase,
-                   (workspace.flow_raw, phase, None if seeds is None else np.array(seeds, copy=True),
-                    np.array(workspace.resolution, copy=True), np.array(workspace.origin, copy=True)),
-                   dict(mask_3d=None if mask is None else np.array(mask, dtype=bool, copy=True), max_steps=parameters.max_steps,
-                        terminal_speed=parameters.terminal_speed, seed_ratio=parameters.seed_ratio,
-                        min_seeds=parameters.min_seeds, rng_seed=parameters.rng_seed,
-                        seed_region=parameters.seed_region, noise_keep=workspace.pcmra_render_mask,
-                        seed_distribution=parameters.seed_distribution, grid_spacing_mm=parameters.grid_spacing_mm,
-                        seed_mode=parameters.seed_mode, seed_count=parameters.seed_count,
-                        integration_step_mm=parameters.integration_step_mm,
-                        integration_backend=parameters.integration_backend))
+        args, kwargs = streamline_arguments(workspace, phase)
+        request = (context, phase, args, kwargs)
         if QtCore.QCoreApplication.instance() is None:
             mesh, count = generate_streamlines_at_t(*request[2], **request[3], return_seed_count=True)
             workspace.streamline_cache[phase] = mesh

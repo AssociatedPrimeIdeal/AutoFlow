@@ -29,12 +29,17 @@ def _transposed_image(image, plans):
 
 
 def common_4d_crop_metadata(arrays):
-    union = np.zeros(next(iter(arrays.values())).shape, dtype=bool)
-    global_union = np.zeros_like(union)
+    global_union = np.zeros(next(iter(arrays.values())).shape, dtype=bool)
     for key, value in arrays.items():
-        union |= value != 0
         if key[0] == "global":
             global_union |= value != 0
+    if global_union.size and global_union.all():
+        shape = global_union.shape
+        return tuple(slice(0, n) for n in shape), [[0, n] for n in shape], global_union
+    union = global_union.copy()
+    for key, value in arrays.items():
+        if key[0] != "global":
+            union |= value != 0
     # All frames contain these global channels. Otherwise a shared crop could
     # change a standard per-frame crop: reject and use the standard backend.
     if not np.array_equal(union, global_union) or not np.any(union):
@@ -48,10 +53,24 @@ def common_4d_crop_metadata(arrays):
 
 def normalize_case_source_maps(arrays, slices, segmentation, preprocessor, configuration, properties):
     _require_grouped_temporal_normalization(configuration)
-    result = []
-    for source in arrays.values():
+    def normalize(source):
         value = source[slices].astype(np.float32, copy=True)
-        result.append(preprocessor._normalize(value[None], segmentation, configuration, properties)[0])
+        return preprocessor._normalize(value[None], segmentation, configuration, properties)[0]
+
+    sources = list(arrays.values())
+    workers = 1
+    if (len(sources) >= 4 and sources[0][slices].size >= 65536 and
+            type(preprocessor).__module__ == 'nnunetv2.preprocessing.preprocessors.default_preprocessor'):
+        from .ram_budget import ram_snapshot
+        size = sources[0][slices].nbytes
+        headroom = ram_snapshot()['available_bytes'] - size * len(sources)
+        workers = min(4, max(1, headroom // (4 * size)))
+    if workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            result = list(pool.map(normalize, sources))
+    else:
+        result = [normalize(source) for source in sources]
     return result, {"mode": "standard_per_source_independent_ZScore", "version": GROUPED_TEMPORAL_PREPROCESS_VERSION}
 
 

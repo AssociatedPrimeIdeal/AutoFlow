@@ -78,7 +78,7 @@ class PlaneEditingMixin:
         self._plane_undo_stack = QtGui.QUndoStack(self)
         self._plane_jobs = PlaneCalculationQueue(self)
         self._plane_jobs.ready.connect(self._plane_result_ready)
-        self._plane_jobs.failed.connect(self.log)
+        self._plane_jobs.failed.connect(self._show_blocking_error)
         self._plane_jobs.idle.connect(self._refresh_plane_edit_controls)
         self._plane_preview_timer = QtCore.QTimer(self)
         self._plane_preview_timer.setSingleShot(True)
@@ -628,7 +628,7 @@ class PlaneEditingMixin:
             self.ortho_viewer._contour_display_override = None
             self.ortho_viewer.refresh()
         if calculate and (changed or selected_metric(self.workspace, session["index"]) is None):
-            self._schedule_plane_calculation(session["index"])
+            self._schedule_plane_calculation(session["index"], auto_contour=changed and not bool(plane.roi_polygon_uv_mm or plane.roi_edit_operations))
         self._refresh_plane_edit_controls()
         self._refresh_selection_info()
         self.scene.request_render()
@@ -738,7 +738,7 @@ class PlaneEditingMixin:
         self._plane_jobs.cancel()
         return True
 
-    def _schedule_plane_calculation(self, index):
+    def _schedule_plane_calculation(self, index, *, auto_contour=False):
         ws = self.workspace
         if getattr(self, "_suspend_plane_calculation", False):
             return
@@ -746,16 +746,27 @@ class PlaneEditingMixin:
             return
         plane = ws.planes[int(index)]
         from ..algorithms.geometry_grid import measurement_segmentation
+        from ..algorithms.noise_removal import measurement_noise_signature
+        noise_signature = measurement_noise_signature(ws.mag_raw, ws.flow_raw, ws.measurement_noise_params,
+            spacing=ws.resolution, venc=ws.venc)
         geometry = measurement_segmentation(ws, manual_planes=[plane])
         from ..core.plane_state import requires_manual_contour, has_manual_contour
-        if geometry.binary is None or (requires_manual_contour(plane) and not has_manual_contour(plane)):
+        if auto_contour and geometry.binary is None:
+            from ..algorithms.geometry_grid import MeasurementSegmentation
+            geometry = MeasurementSegmentation(np.broadcast_to(False, ws.flow_raw.shape[:4]),
+                None, None, None, np.asarray(ws.resolution), 'manual_contours')
+        if geometry.binary is None or (not auto_contour and requires_manual_contour(plane) and not has_manual_contour(plane)):
             message = f"Plane {index}: draw a contour and Apply ROI to calculate measurements."
             self.log(message)
             self.statusBar().showMessage(message, 8000)
             return
-        payload = {"plane": copy.deepcopy(plane), "signature": plane_signature(plane),
+        payload = {"plane": copy.deepcopy(plane), "signature": plane_signature(plane), "auto_contour": auto_contour,
             "input_signature": workspace_signature(ws, include_analysis=False),
-            "data": {"flow": ws.flow_raw, "mask": geometry.binary, "spacing": geometry.spacing.copy(),
+            "data": {"flow": ws.flow_raw, "mag": ws.mag_raw, "pcmra": ws.pcmra_array, "mask": geometry.binary, "spacing": geometry.spacing.copy(),
+                "measurement_noise_config": ws.measurement_noise_params.to_dict(), "venc": np.asarray(ws.venc).copy(),
+                "measurement_noise_result": copy.deepcopy(ws.measurement_noise_result),
+                "noise_signature": noise_signature,
+                "noise_keep_mask": ws.measurement_noise_mask if noise_signature is not None and noise_signature == getattr(ws, "_measurement_noise_signature", None) else None,
                 "source": geometry.source, "field_spacing": np.asarray(ws.resolution).copy(),
                 "origin": np.asarray(ws.origin).copy(), "rr": float(ws.rr), "branches": geometry.branches,
                 "labels3": geometry.labels_3d, "labels4": geometry.labels,
@@ -783,7 +794,23 @@ class PlaneEditingMixin:
         index = next((i for i, p in enumerate(ws.planes) if p.plane_id == request["plane"].plane_id), None)
         if index is None or plane_signature(ws.planes[index]) != request["signature"]:
             return
-        ws.planes[index].metrics = stamp_metric(ws.planes[index], result["metric"], index)
+        if any(ws.planes[index].placement.get(key) for key in ('_draft', '_roi_draft')):
+            return
+        if "measurement_noise_mask" in result:
+            ws.measurement_noise_mask = result["measurement_noise_mask"]
+            ws.measurement_noise_result = result["measurement_noise_result"]
+            ws._measurement_noise_signature = request["data"].get("noise_signature")
+        if request.get('auto_contour') and result['metric']:
+            before = mutation_snapshot(ws)
+            ws.planes[index].roi_edit_operations = copy.deepcopy(request['plane'].roi_edit_operations)
+            ws.planes[index].placement['contour_source'] = 'automatic_lumen'
+            invalidate_planes(ws, [ws.planes[index].plane_id], 'Automatic lumen contour', roi=True)
+            ws.planes[index].metrics = stamp_metric(ws.planes[index], result['metric'], index)
+            self._plane_undo_stack.push(_PlaneCommand(self, before, mutation_snapshot(ws), 'Automatic lumen contour'))
+        else:
+            ws.planes[index].metrics = stamp_metric(ws.planes[index], result['metric'], index)
+        if result.get('contour_note'):
+            self.log(result['contour_note'])
         refresh_plane_consistency(ws)
         self._last_quality_report = None
         self._persist_plane_outputs(include_pixelwise=False)

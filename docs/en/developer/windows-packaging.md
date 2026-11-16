@@ -62,6 +62,8 @@ Attach a changed model ZIP to a new numbered release, update the tag/URL/SHA-256
 
 ## GitHub CI and manual builds
 
+The retained joiner phantom exercises Windows PowerShell 5.1 and PowerShell 7 with default/explicit destination folders, an unavailable `Get-FileHash`, and corrupt part/final archive hashes. `Join-Portable.ps1` hashes streams through .NET SHA-256 so command/module discovery differences do not bypass or prevent verification. These phantoms remain in the retained Linux regression suite; local package qualification should also run them.
+
 Automatic Windows builds and Releases are disabled. Pushes and pull requests to `main` or `dev` run Linux regression tests only. `.github/workflows/ci.yml` no longer calls `windows-portable.yml`, and its OS matrix contains only `ubuntu-latest`. The Windows portable workflow is also disabled in GitHub Actions (`disabled_manually`). Existing releases are retained. Use the local build commands above when a Windows package is needed; a manual CI run does not create a Windows package or release.
 
 `packaging/windows/release.py` selects `vMAJOR.MINOR.PATCH` before packaging. `project.version` in `pyproject.toml` is the minimum version; if it is not greater than the highest numbered tag or release, the next patch number is selected. When explicitly running the publisher, the next version after `v2.0.0` is `v2.0.1`, followed by `v2.0.2`; branch pushes no longer invoke it. Set a higher `project.version` to start a new minor or major version. Package names and `portable.json` use the selected release version. Publication does not commit version bumps back to the branch.

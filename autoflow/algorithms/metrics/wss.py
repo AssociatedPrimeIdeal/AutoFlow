@@ -118,21 +118,8 @@ def _inside_wss_lumen(points, support_grid):
             & (np.asarray(probe["wss_lumen"], dtype=float) > 0.5))
 
 
-def cal_wss_from_surf(surf, velocity, viscosity=4.0, inward_distance=0.6,
-                      parabolic_fitting=True, no_slip_condition=True, support_grid=None):
-    """Compute tangential WSS vectors (Pa) using inward-normal derivatives.
-
-    Cell-centred velocity is first interpolated to points for continuous probing.
-    Invalid probes or wall-normal segments leaving the lumen produce NaNs.
-    """
-    distance = float(inward_distance)
-    if not np.isfinite(distance) or distance <= 0:
-        raise ValueError("WSS inward distance must be finite and positive (mm)")
-    viscosity = float(viscosity)
-    if not np.isfinite(viscosity) or viscosity < 0:
-        raise ValueError("WSS viscosity must be finite and nonnegative (mPa s)")
-    if not all(key in velocity.point_data for key in ("u", "v", "w")):
-        velocity = velocity.cell_data_to_point_data(pass_cell_data=False)
+def _prepare_wss_probes(surf, distance, parabolic_fitting, support_grid):
+    """Resolve the inward direction and test the sampled segment once per wall."""
     surf.compute_normals(point_normals=True, cell_normals=True, inplace=True,
                          consistent_normals=True, auto_orient_normals=(surf.n_open_edges == 0),
                          flip_normals=True)
@@ -150,6 +137,33 @@ def cal_wss_from_surf(surf, velocity, viscosity=4.0, inward_distance=0.6,
         flipped = ~forward & backward
         normals[flipped] *= -1.0
     surf.point_data["Normals"] = normals
+    valid = np.all(np.isfinite(normals), axis=1) & (np.linalg.norm(normals, axis=1) > 0.5)
+    if support_grid is not None:
+        fractions = (0.25, 0.5, 1.0, 1.5, 2.0) if parabolic_fitting else (0.25, 0.5, 1.0)
+        for fraction in fractions:
+            valid &= _inside_wss_lumen(surf.points + fraction * distance * normals, support_grid)
+    return normals, flipped, valid
+
+
+def cal_wss_from_surf(surf, velocity, viscosity=4.0, inward_distance=0.6,
+                      parabolic_fitting=True, no_slip_condition=True, support_grid=None,
+                      *, _prepared_probes=None):
+    """Compute tangential WSS vectors (Pa) using inward-normal derivatives.
+
+    Cell-centred velocity is first interpolated to points for continuous probing.
+    Invalid probes or wall-normal segments leaving the lumen produce NaNs.
+    """
+    distance = float(inward_distance)
+    if not np.isfinite(distance) or distance <= 0:
+        raise ValueError("WSS inward distance must be finite and positive (mm)")
+    viscosity = float(viscosity)
+    if not np.isfinite(viscosity) or viscosity < 0:
+        raise ValueError("WSS viscosity must be finite and nonnegative (mPa s)")
+    if not all(key in velocity.point_data for key in ("u", "v", "w")):
+        velocity = velocity.cell_data_to_point_data(pass_cell_data=False)
+    if _prepared_probes is None:
+        _prepared_probes = _prepare_wss_probes(surf, distance, parabolic_fitting, support_grid)
+    normals, flipped, valid_geometry = _prepared_probes
     pc0 = pv.PolyData(surf.points)
     if not no_slip_condition:
         pc0 = pc0.sample(velocity)
@@ -167,16 +181,10 @@ def cal_wss_from_surf(surf, velocity, viscosity=4.0, inward_distance=0.6,
     required = [pc1] + ([pc2] if parabolic_fitting else [])
     if not no_slip_condition:
         required.append(pc0)
-    valid = np.all(np.isfinite(normals), axis=1) & (np.linalg.norm(normals, axis=1) > 0.5)
+    valid = valid_geometry.copy()
     for probe in required:
         valid &= np.asarray(probe["vtkValidPointMask"], dtype=bool)
         valid &= np.all(np.isfinite(extract_vectors(probe)), axis=1)
-    if support_grid is not None:
-        # Check intermediate locations too: endpoints alone can miss a crossing
-        # through background into another branch or the opposite vessel wall.
-        fractions = (0.25, 0.5, 1.0, 1.5, 2.0) if parabolic_fitting else (0.25, 0.5, 1.0)
-        for fraction in fractions:
-            valid &= _inside_wss_lumen(pc0.points + fraction * distance * normals, support_grid)
     # mPa s * (m/s)/mm is numerically Pa; keep signed vector components.
     vectors = calculate_gradient(tang0, tang1, tang2, distance,
                                  use_parabolic=parabolic_fitting) * viscosity
@@ -209,16 +217,19 @@ def _compute_wss_serial(mask4d, flow, spacing, origin=(0, 0, 0),
     wss_volume = np.zeros(flow.shape[:4], dtype=np.float32)
     mask_phase_lookup = _build_mask_phase_lookup(mask4d)
     surface_cache = {}
-    support_cache = {}
+    probe_cache = {}
     surfs = []
     for showt in range(int(mask4d.shape[-1])):
         report_progress({"stage": "wss", "current": showt, "total": mask4d.shape[3],
                          "message": f"Computing WSS phase {showt + 1}/{mask4d.shape[3]}"})
         rep_t = int(mask_phase_lookup[showt])
         if rep_t not in surface_cache:
-            surface_cache[rep_t], support_cache[rep_t] = _prepare_wss_wall(
+            wall, support = _prepare_wss_wall(
                 mask4d[..., rep_t] > 0, spacing, origin, smoothing_iteration,
                 voxel_centered=flow_spacing is not None)
+            surface_cache[rep_t] = wall
+            if wall is not None:
+                probe_cache[rep_t] = _prepare_wss_probes(wall, inward_distance, parabolic_fitting, support)
         base_surface = surface_cache[rep_t]
         if base_surface is None:
             surfs.append(None)
@@ -246,7 +257,7 @@ def _compute_wss_serial(mask4d, flow, spacing, origin=(0, 0, 0),
                                  inward_distance=inward_distance,
                                   parabolic_fitting=parabolic_fitting,
                                   no_slip_condition=no_slip_condition,
-                                  support_grid=support_cache[rep_t])
+                                 _prepared_probes=probe_cache[rep_t])
         surfs.append(surf)
         if surf.n_points > 0 and "wss" in surf.point_data:
             pts = np.asarray(surf.points, dtype=float)

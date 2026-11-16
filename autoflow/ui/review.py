@@ -47,7 +47,7 @@ class ReviewMixin:
             qimage = QtGui.QImage(image.data, image.shape[1], image.shape[0], image.strides[0], QtGui.QImage.Format.Format_RGB888).copy()
             images.append({"mime": "image/png", "data_base64": encoded(qimage), "plane_id": None,
                 "phase": ws.current_t, "camera": str(self.plotter.camera_position),
-                "caption": "3D QC context at displayed phase; red=execution Error, yellow=QC Warning, gray=Stale. Path-level markers represent the whole path / whole cycle. "+
+                "caption": "3D QC context at displayed phase; red dots mark warnings and errors, gray marks stale findings. Path-level markers represent the whole path / whole cycle. "+
                     "; ".join(f"QC {i+1}: {record['issue_id']}" for i, record in enumerate(anchors)),
                 "issues": [record["issue_id"] for record in anchors], "anchors": anchors,
                 "dependency_signature": signature})

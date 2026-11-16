@@ -11,6 +11,12 @@ from scipy.ndimage import (
 )
 
 from ..core.models import SkeletonParams
+from ..task_control import check_cancelled
+
+
+# Component helpers use 3/26 for all neighbours; 1/6 is face-only.
+# Legacy 2 remains a 26-neighbour alias for saved diagnostic callers.
+SKELETON_CC_CONNECTIVITY = 3
 
 
 def _normalize_label_selection(labels):
@@ -88,6 +94,10 @@ def _majority_vote_labels_cpu(segmask_labels):
         return seg.copy()
     if seg.ndim != 4:
         raise ValueError(f'segmentation labels must be 3D or 4D, got {seg.shape}')
+    from .temporal_voting_cpu import vote_labels_histogram_cpu
+    histogram = vote_labels_histogram_cpu(seg)
+    if histogram is not None:
+        return histogram
     labels = np.unique(seg)
     if not len(labels):
         raise ValueError('need at least one array to stack')
@@ -101,20 +111,20 @@ def _majority_vote_labels_cpu(segmask_labels):
     return out
 
 
-def _label_components(mask, connectivity=1):
+def _label_components(mask, connectivity=3):
     m = np.asarray(mask, dtype=bool)
     if not np.any(m):
         return np.zeros(m.shape, dtype=np.int32), 0
-    struct = np.ones((3, 3, 3), dtype=bool) if connectivity == 2 else None
+    struct = np.ones((3, 3, 3), dtype=bool) if connectivity in (2, 3, 26) else None
     return label(m, structure=struct)
 
 
-def _connected_components(mask, connectivity=1):
+def _connected_components(mask, connectivity=3):
     lab, n = _label_components(mask, connectivity=connectivity)
     return [(int(i), lab == int(i)) for i in range(1, int(n) + 1)]
 
 
-def _component_counts(mask, connectivity=1):
+def _component_counts(mask, connectivity=3):
     lab, n = _label_components(mask, connectivity=connectivity)
     counts = np.bincount(lab.ravel(), minlength=int(n) + 1)
     if counts.size:
@@ -122,7 +132,7 @@ def _component_counts(mask, connectivity=1):
     return lab, counts
 
 
-def _component_volumes_mm3(mask_3d, resolution, connectivity=1):
+def _component_volumes_mm3(mask_3d, resolution, connectivity=3):
     resolution = np.asarray(resolution, dtype=float).reshape(3)
     voxel_volume = float(np.prod(resolution))
     items = []
@@ -132,7 +142,7 @@ def _component_volumes_mm3(mask_3d, resolution, connectivity=1):
     return items
 
 
-def component_volume_threshold_mm3(mask_3d, resolution, mode="absolute", min_volume_mm3=50.0, rel_min_ratio=0.01, connectivity=1):
+def component_volume_threshold_mm3(mask_3d, resolution, mode="absolute", min_volume_mm3=50.0, rel_min_ratio=0.01, connectivity=3):
     _lab, counts = _component_counts(mask_3d, connectivity=connectivity)
     if counts.size <= 1 or not np.any(counts[1:] > 0):
         return 0.0
@@ -172,7 +182,7 @@ def _component_keep_mask(counts, resolution, mode="absolute", min_volume_mm3=50.
     return keep
 
 
-def filter_connected_components(mask_3d, resolution, mode="absolute", min_volume_mm3=50.0, rel_min_ratio=0.01, connectivity=1):
+def filter_connected_components(mask_3d, resolution, mode="absolute", min_volume_mm3=50.0, rel_min_ratio=0.01, connectivity=3):
     m = np.asarray(mask_3d, dtype=bool)
     if m.ndim != 3:
         raise ValueError(f"connected-component filtering expects a 3D mask, got {m.shape}")
@@ -245,7 +255,7 @@ def filter_labeled_components(segmask_labels_3d, resolution, mode="absolute", mi
     return labels
 
 
-def filter_4d_labeled_components(segmask_labels_4d, resolution, mode="absolute", min_volume_mm3=50.0, connectivity=1):
+def filter_4d_labeled_components(segmask_labels_4d, resolution, mode="absolute", min_volume_mm3=50.0, connectivity=3):
     """Clean connected components independently for every label and time frame.
 
     ``absolute`` removes components below ``min_volume_mm3`` and ``largest`` keeps
@@ -259,14 +269,25 @@ def filter_4d_labeled_components(segmask_labels_4d, resolution, mode="absolute",
     if mode_name not in {"absolute", "largest"}:
         raise ValueError(f"unsupported 4D component cleanup mode: {mode!r}")
     for t in range(labels.shape[3]):
-        frame = labels[..., t]
-        for label_value in sorted(int(x) for x in np.unique(frame) if int(x) != 0):
-            mask = frame == int(label_value)
+        check_cancelled()
+        frame = np.ascontiguousarray(labels[..., t])
+        # find_objects indexes positive IDs. Map signed labels only when
+        # needed, keeping zero reserved for the original background.
+        minimum = int(frame.min(initial=0))
+        indexed = frame
+        if minimum < 0:
+            indexed = np.where(frame != 0, frame.astype(np.int32) - minimum + 1, 0)
+        for index, region in enumerate(find_objects(indexed) if frame.size else (), 1):
+            if region is None:
+                continue
+            check_cancelled()
+            label_value = index + minimum - 1 if minimum < 0 else index
+            mask = frame[region] == label_value
             cleaned = filter_connected_components(
                 mask, resolution, mode=mode_name,
                 min_volume_mm3=float(min_volume_mm3), connectivity=connectivity,
             )
-            out[..., t][mask & ~np.asarray(cleaned, dtype=bool)] = 0
+            out[region + (t,)][mask & ~cleaned] = 0
     return out
 
 
@@ -340,11 +361,12 @@ def preprocess_mask_for_skeleton(mask_3d, params=None, resolution=None, *, retur
             mode=getattr(params, "cc_filter_mode", "hybrid"),
             min_volume_mm3=getattr(params, "min_cc_volume_mm3", 50.0),
             rel_min_ratio=getattr(params, "cc_rel_min_ratio", 0.10),
+            connectivity=SKELETON_CC_CONNECTIVITY,
         )
     if not return_details:
         return out.astype(bool)
     retained_source = np.zeros_like(m)
-    source_labels, _ = _label_components(m)
+    source_labels, _ = _label_components(m, connectivity=SKELETON_CC_CONNECTIVITY)
     for component_id, region in enumerate(find_objects(source_labels), start=1):
         if region is None:
             continue
@@ -461,11 +483,11 @@ def separate_special_label_contacts(mask_3d, label_mask_3d, special_label_values
     )
 
 
-def largest_connected_component(mask, connectivity=1):
+def largest_connected_component(mask, connectivity=3):
     m = np.asarray(mask).astype(bool)
     if not m.any():
         return m
-    struct = np.ones((3, 3, 3), dtype=bool) if connectivity == 2 else None
+    struct = np.ones((3, 3, 3), dtype=bool) if connectivity in (2, 3, 26) else None
     lab, n = label(m, structure=struct)
     if n <= 1:
         return m

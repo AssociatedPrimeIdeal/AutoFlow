@@ -24,8 +24,9 @@
 
 AutoFlow brings correction, segmentation, plane metrics, hemodynamics, and quality control into one workflow.
 It supports cardiopulmonary, cerebrovascular, carotid, portal venous, and renal artery analysis.
+4D automatic segmentation uses grouped preprocessing and an isolated persistent model worker; see [segmentation](docs/en/features/segmentation.md#shared-temporal-preprocessing).
 For dual-VENC input, the [reconstruction workflow](docs/en/features/dual-venc.md) keeps loading, HV unwrapping and DV synthesis as separate steps.
-PC-MRA [noise removal](docs/en/features/noise-removal.md) defaults to the **Strong** display coherence filter. Right-click **Correction → Noise Removal** to select Medium or turn coherence off. Display filtering preserves acquired data, measurement ROI and quantitative results.
+[Noise removal](docs/en/features/noise-removal.md) offers `magnitude_temporal` and `magnitude_local_velocity`. Basic plane measurements default to the local magnitude/velocity mask at **2.5% global magnitude, 75% local ratio, 2 mm Gaussian sigma and normalized-speed P90 > 0.1**. Right-click **Correction → Noise Removal** to adjust rendering and measurement settings independently; acquired fields and anatomical ROI are preserved.
 
 ## Quick start
 

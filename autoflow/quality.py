@@ -721,6 +721,27 @@ def build_quality_report(workspace, source_path="", run_context=None):
         ))
 
     checks.append(build_cycle_check(ws, _check))
+    for group, state in ws.multilabel_groups.items():
+        cleanup = state.get("cycle_cleanup") or {}
+        for record in cleanup.get("rejected_paths", []):
+            reason = record.get("reason")
+            if reason not in {"preserve_component", "preserve_positive_label_coverage"}:
+                continue
+            score, cutoff = record.get("direction_confidence"), record.get("flow_threshold")
+            if score is None or cutoff is None or not np.isfinite(score) or not score < cutoff:
+                continue
+            points = record.get("points_mm", [])
+            audit_id = record.get("audit_id")
+            if not audit_id:
+                continue
+            guard = "connectivity" if reason == "preserve_component" else "label coverage"
+            checks.append(_check(f"centerline.flow_guard:{group}:{audit_id}", "Centerline & Planes", "warn",
+                f"Low flow agreement · {group} · {audit_id}",
+                f"Flow-C retained the segment to preserve {guard}. C = {score:.3f}, threshold {cutoff:g}.",
+                value={"C": score, "group": group, "segment_id": audit_id, "reason": reason,
+                       "label_ids": record.get("source_labels", []),
+                       "center_local_mm": points[len(points) // 2] if len(points) else None},
+                threshold=cutoff, action="Review the recorded segment against the vessel and flow."))
     checks.extend(build_plane_placement_checks(ws, _check))
 
     hierarchy = dict(getattr(ws, "graph_hierarchy", {}) or {})

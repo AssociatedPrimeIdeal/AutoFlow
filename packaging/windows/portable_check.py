@@ -36,7 +36,7 @@ def _verify_gui_qc(window, *, timeout_s=30):
     while time.monotonic() < deadline:
         answer = []
         pane.view.page().runJavaScript(
-            "document.body && document.body.innerText.includes('Measurement')",
+            "Boolean(window.__autoflowReport && document.getElementById('report-pre-tab') && document.getElementById('report-plane-tab'))",
             lambda value, result=answer: result.append(value))
         while not answer and time.monotonic() < deadline:
             QtTest.QTest.qWait(20)

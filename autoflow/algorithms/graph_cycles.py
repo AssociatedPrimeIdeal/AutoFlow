@@ -85,20 +85,20 @@ def _chain_trial_preserves_connectivity(chain, remaining, required_nodes, interf
 
 def remove_intralabel_cycles(graph, segmentation_labels, spacing=(1, 1, 1), *,
                             support_mask=None, flow=None, temporal_mask=None, origin=(0, 0, 0),
-                            flow_threshold=0.3, preserve_connectivity=True, flow_spacing=None):
+                            flow_threshold=0.25, preserve_connectivity=True, flow_spacing=None,
+                            native_labels=None, boundary_nodes=()):
     """Filter low-alignment physical chains, including positive cross-label edges.
 
     The historical function name is retained for callers. Unknown-label edges
-    remain outside filtering. The default guard preserves physical components,
-    original endpoints and positive-label presence, rather than every label
-    interface. Radius routing is a separate subsequent stage.
+    remain outside filtering. The default guard preserves each physical component
+    and positive-label presence. Terminal chains may be removed.
     """
     threshold, preserve_connectivity = validate_cycle_cleanup_parameters(flow_threshold, preserve_connectivity)
     network = graph_to_networkx(graph)
     report = {"schema": "autoflow.flow_cycle_cleanup.v3", "status": "unchanged",
-        "algorithm": "flow_alignment_filter", "flow_threshold": threshold,
+        "algorithm": "flow_alignment_filter", "sampling": "native_uniform_same_label", "flow_threshold": threshold,
         "preserve_connectivity": preserve_connectivity, "stage": "before_terminal_pruning",
-        "policy": "all_positive_labels", "cross_label_protection": False,
+        "policy": "all_positive_labels", "protect_original_endpoints": False, "cross_label_protection": False,
         "cycle_rank_before": int(_rank(network)), "cycle_rank_after": int(_rank(network)),
         "protected_edge_count": 0, "unknown_node_count": 0, "labels": [],
         "removed_paths": [], "rejected_paths": [], "path_evaluations": [], "protected_edges": [],
@@ -118,6 +118,15 @@ def remove_intralabel_cycles(graph, segmentation_labels, spacing=(1, 1, 1), *,
     if not len(points) or not network.number_of_edges():
         return graph, report
     node_labels = _sample_graph_labels(points, labels, spacing, origin)
+    # Only newly created mask-face endpoints may need attribution from the retained side.
+    for node in boundary_nodes:
+        if node_labels[node] == 0:
+            for neighbor in network[node]:
+                interior = points[node] + 1e-6 * (points[neighbor] - points[node])
+                value = _sample_graph_labels([interior], labels, spacing, origin)[0]
+                if value:
+                    node_labels[node] = value
+                    break
     report["unknown_node_count"] = int(np.count_nonzero(node_labels <= 0))
     local, protected, ports, label_ports = nx.Graph(), set(), set(), set()
     for left, right in sorted(tuple(sorted(edge)) for edge in network.edges()):
@@ -132,10 +141,13 @@ def remove_intralabel_cycles(graph, segmentation_labels, spacing=(1, 1, 1), *,
             report["protected_edges"].append({"points_mm": points[[left, right]].tolist(),
                 "node_labels": [a, b], "decision": "retained", "reason": "unknown_label_edge"})
     report["protected_edge_count"] = len(protected)
-    from .label_planes import _flow_direction
-    from .paths import inter_points
+    from .graph_mask_flow import weighted_flow_direction
+    sample_spacing = spacing if flow_spacing is None else np.asarray(flow_spacing, float)
+    if (native_labels is None and flow is not None and labels.shape == flow.shape[:3]
+            and np.allclose(sample_spacing, spacing)):
+        native_labels = labels
     components = list(nx.connected_components(local))
-    required = (ports & set(local)) | {n for n, degree in network.degree() if degree == 1 and n in local}
+    required = ports.intersection(local)
     values = {int(node_labels[n]) for n in local}
     current, candidates, removed_edges = local.copy(), [], set()
     local_report = {"label": next(iter(values)) if len(values) == 1 else 0, "source_labels": sorted(values),
@@ -144,8 +156,7 @@ def remove_intralabel_cycles(graph, segmentation_labels, spacing=(1, 1, 1), *,
     for chain in _chains(local, ports):
         report["evaluated_path_count"] += 1
         curve = points[np.asarray(chain, dtype=int)]
-        direction = _flow_direction(inter_points(curve, time=3), flow, temporal_mask,
-            spacing if flow_spacing is None else flow_spacing, origin)
+        direction = weighted_flow_direction(curve, flow, native_labels, temporal_mask, sample_spacing, origin)
         confidence = direction["flow_confidence"]
         geometry = tuple(map(tuple, np.round(curve, 9)));geometry = min(geometry, tuple(reversed(geometry)))
         chain_labels = sorted({int(node_labels[n]) for n in chain})
@@ -157,7 +168,7 @@ def remove_intralabel_cycles(graph, segmentation_labels, spacing=(1, 1, 1), *,
             "direction_status": direction["flow_direction_status"],
             "direction_confidence": float(confidence) if confidence is not None and np.isfinite(confidence) else None,
             "flow_alignment": float(direction["flow_alignment"]) if direction["flow_alignment"] is not None else None,
-            "flow_threshold": threshold, "decision": "retained"}
+            "flow_threshold": threshold, "decision": "retained", "flow_evidence": direction}
         report["path_evaluations"].append(record)
         if not direction["flow_signal_available"] or confidence is None or not np.isfinite(confidence):
             report["flow_unavailable_path_count"] += 1;record["reason"] = "flow_signal_unavailable";continue
@@ -169,12 +180,11 @@ def remove_intralabel_cycles(graph, segmentation_labels, spacing=(1, 1, 1), *,
         edges = [tuple(sorted(edge)) for edge in zip(chain, chain[1:])]
         edge_data = [(a,b,dict(current[a][b])) for a,b in edges if current.has_edge(a,b)]
         current.remove_edges_from(edges)
-        retain = required if preserve_connectivity else ports
-        isolated = [n for n in set(chain) if n in current and current.degree(n)==0 and n not in retain]
+        isolated = [n for n in set(chain) if n in current and current.degree(n)==0 and n not in required]
         node_data = [(n,dict(current.nodes[n])) for n in isolated];current.remove_nodes_from(isolated)
         connected = _chain_trial_preserves_connectivity(chain,current,required,ports,components)
         labels_retained = {int(node_labels[n]) for n in current}
-        reason = ("preserve_component_or_endpoint" if not connected else
+        reason = ("preserve_component" if not connected else
                   "preserve_positive_label_coverage" if values-labels_retained else "")
         if preserve_connectivity and reason:
             current.add_nodes_from(node_data);current.add_edges_from(edge_data)
@@ -202,8 +212,8 @@ def remove_intralabel_cycles(graph, segmentation_labels, spacing=(1, 1, 1), *,
         for v in values for part in nx.connected_components(local.subgraph([n for n in local if node_labels[n] == v])))
     if not protected.issubset(retained) or not ports.issubset(used):
         raise RuntimeError("Flow filtering changed an unknown-label edge")
-    if preserve_connectivity and (not terminals.issubset(used) or not report["component_connectivity_preserved"] or not report["label_presence_preserved"]):
-        raise RuntimeError("Flow filtering violated a component, endpoint or label-coverage guard")
+    if preserve_connectivity and (not report["component_connectivity_preserved"] or not report["label_presence_preserved"]):
+        raise RuntimeError("Flow filtering violated a component or label-coverage guard")
     report.update(status="applied",removed_edge_count=len(removed_edges),
         cross_label_removed_edge_count=int(sum(node_labels[a]!=node_labels[b] for a,b in removed_edges)),
         cycle_rank_after=int(_rank(graph_to_networkx(cleaned))),input_point_count=len(points),output_point_count=len(used))

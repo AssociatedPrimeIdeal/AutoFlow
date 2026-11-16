@@ -232,13 +232,16 @@ def _run_cli_auto_segmentation(
     folds,
     device,
     auto_label_map,
+    prediction_mode='all',
+    gpu_memory_limit_gb=24,
+    ram_memory_limit_gb=64,
     write_cache=True,
 ):
     if ws.mag_raw is None or ws.flow_raw is None:
         raise ValueError("auto segmentation requires loaded mag and flow data")
     is_4d = str(backend or "").strip().lower() in {"nnunet4d", "nnunet_4d", "4d"}
     resolved_model = resolve_nnunet_4d_model_folder(model_folder) if is_4d else resolve_nnunet_model_folder(model_folder)
-    resolved_device = resolve_auto_segmentation_device(device)
+    resolved_device = str(device or 'auto') if is_4d else resolve_auto_segmentation_device(device)
     artifact_prefix = os.path.splitext(_default_segmentation_sidecar_path(ws, out_dir, source="auto"))[0]
     print(f"  [autoseg] backend={backend} model={resolved_model} checkpoint={checkpoint_name} device={resolved_device}")
     t_start = time.perf_counter()
@@ -253,6 +256,9 @@ def _run_cli_auto_segmentation(
         checkpoint_name=checkpoint_name,
         folds=folds,
         device=resolved_device,
+        prediction_mode=prediction_mode,
+        gpu_memory_limit_gb=gpu_memory_limit_gb,
+        ram_memory_limit_gb=ram_memory_limit_gb,
         auto_label_map=auto_label_map,
         artifact_prefix=artifact_prefix,
         progress_callback=_make_cli_autoseg_progress_handler(),
@@ -310,6 +316,9 @@ def process_single(
     autoseg_checkpoint="auto",
     autoseg_folds="single",
     autoseg_device="auto",
+    autoseg_prediction_mode='all',
+    autoseg_gpu_memory_limit_gb=24,
+    autoseg_ram_memory_limit_gb=64,
     autoseg_label_map="",
     segmentation_only=False,
     phase_unwrap_enabled=False,
@@ -363,8 +372,11 @@ def process_single(
     noise_removal_method="magnitude_temporal",
     noise_magnitude_fraction=0.05,
     noise_velocity_std_max=0.80,
-    noise_coherence_enabled=True,
-    noise_coherence_strength="strong",
+    noise_local_magnitude_ratio=0.75,
+    noise_local_sigma_mm=2.0,
+    noise_velocity_gate_enabled=True,
+    noise_velocity_percentile=90.0,
+    noise_velocity_threshold=0.1,
     generate_pcmra=False,
     render_background_color=None,
     manual_planes=(),
@@ -424,7 +436,11 @@ def process_single(
     from .algorithms.phase_unwrapping import resolve_mask_source
     ws.noise_removal_params = NoiseRemovalConfig(enabled=noise_removal, method=noise_removal_method,
         magnitude_fraction=noise_magnitude_fraction, velocity_std_max=noise_velocity_std_max,
-        coherence_enabled=noise_coherence_enabled, coherence_strength=noise_coherence_strength)
+        local_magnitude_ratio=noise_local_magnitude_ratio,
+        local_sigma_mm=noise_local_sigma_mm,
+        velocity_gate_enabled=noise_velocity_gate_enabled,
+        velocity_percentile=noise_velocity_percentile,
+        velocity_threshold=noise_velocity_threshold)
     if correction_all and str(ws.phase_unwrap_params.method).lower() in {"", "none", "disabled"}:
         ws.phase_unwrap_params.method = "lap4D"
     ws.phase_unwrap_params.device = str(phase_unwrap_device or "auto")
@@ -487,6 +503,9 @@ def process_single(
             checkpoint_name=autoseg_checkpoint,
             folds=autoseg_folds,
             device=autoseg_device,
+            prediction_mode=autoseg_prediction_mode,
+            gpu_memory_limit_gb=autoseg_gpu_memory_limit_gb,
+            ram_memory_limit_gb=autoseg_ram_memory_limit_gb,
             auto_label_map=autoseg_label_map,
             write_cache=bool(getattr(ws.segmentation, "write_auto_cache", True)),
         )
@@ -507,11 +526,8 @@ def process_single(
     # Refresh only the display weights from the final working velocity.
     noise_removal_file = ""
     if ws.pcmra_render_mask is not None:
-        engine._refresh_noise_coherence(ws)
         noise_removal_file = os.path.join(out_dir, "pcmra_noise_mask.npz")
         noise_payload = dict(mask=ws.pcmra_render_mask, resolution=ws.resolution, origin=ws.origin)
-        if ws.pcmra_render_weight is not None:
-            noise_payload["display_weight"] = ws.pcmra_render_weight
         np.savez_compressed(noise_removal_file, **noise_payload)
 
     pcmra_file = ""
@@ -564,6 +580,7 @@ def process_single(
             "segmentation_only": True,
             "noise_removal": dict(ws.noise_removal_result),
             "noise_removal_file": noise_removal_file,
+            "measurement_noise": dict(ws.measurement_noise_result),
             "pcmra_file": pcmra_file,
             "phase_unwrap": {
                 "method": phase_info.get("method"),
@@ -1003,6 +1020,7 @@ def process_single(
         "phase_unwrap": phase_unwrap_summary,
         "noise_removal": dict(ws.noise_removal_result),
         "noise_removal_file": noise_removal_file,
+        "measurement_noise": dict(ws.measurement_noise_result),
         "pcmra_file": pcmra_file,
         "phase_unwrap_file": phase_unwrap_file,
         "requested_metrics": dict(metric_flags),

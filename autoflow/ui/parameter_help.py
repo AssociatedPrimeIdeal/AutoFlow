@@ -31,8 +31,13 @@ FLOW_HELP = {
 }
 
 SHARED_HELP = {
-    'coherence_enabled': 'Suppress clutter with a continuous PC-MRA display weight. Enabled by default. Acquired magnitude, velocity, segmentation, measurement ROI and all quantitative results are unchanged.',
-    'coherence_strength': 'Strong is the default (smooth transition 0.70–0.98); Medium retains more visible signal (0.55–0.92). These are coherence scores, not probabilities. Save and run Noise Removal to refresh the display.',
+    'magnitude_fraction': 'Global threshold as a fraction of maximum temporal-mean magnitude. The measurement default is 0.025 (2.5%). Lower values retain more signal.',
+    'velocity_std_max': 'magnitude_temporal only: upper temporal-speed SD as a fraction of maximum SD. Zero disables SD screening.',
+    'local_magnitude_ratio': 'Additional rejection requires temporal-mean magnitude at or below this fraction of its local Gaussian mean. Default 0.75; lowering retains more samples.',
+    'local_sigma_mm': 'Physical standard deviation of the 3D local-magnitude Gaussian in mm, with reflect boundaries. Default 2 mm; voxel spacing is accounted for.',
+    'velocity_gate_enabled': 'Require sufficient normalized speed for additional local rejection. The independent global low-magnitude threshold always applies.',
+    'velocity_percentile': 'Temporal percentile of norm(vx/VENCx, vy/VENCy, vz/VENCz). Default 90. Velocity sign does not enter the rule.',
+    'velocity_threshold': 'Additional local rejection also requires the normalized-speed percentile to exceed this value. Default 0.1. This is not a standalone blood/noise classifier.',
     'dual_venc_ratio1': 'DV reconstruction only. The +2 LV shift accepts HV-LV between LV*(1-ratio1) and LV*(3+ratio1); negative differences use symmetric limits. Zero uses those nominal limits.',
     'dual_venc_ratio2': 'DV reconstruction only. The +4 LV shift accepts HV-LV between LV*(3-ratio2) and LV*(5+ratio2); negative differences use symmetric limits. This branch takes priority in overlapping ranges.',
     'min_edge_points': 'Minimum retained terminal-branch length in graph edges, not millimetres or a point-deletion quota. Default 9 removes arms with 1 to 8 edges and retains 9-edge arms; junction-to-junction links stay. Set 0 or 1 to disable. Regenerate Graph and Planes after changing this value.',

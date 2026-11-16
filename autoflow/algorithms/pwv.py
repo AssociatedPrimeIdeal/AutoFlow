@@ -318,8 +318,13 @@ def compute_cross_correlation_delay_ms(reference_waveform, target_waveform, rr_m
         return None, {"window": str(window or "full")}
     ref = ref / ref_std
     tgt = tgt / tgt_std
-    corr = np.correlate(tgt, ref, mode="full")
-    lags = np.arange(-n + 1, n, dtype=float)
+    if allow_cycle_wrap and str(window or "full").lower() == "full" and ref_seg.size == tgt_seg.size:
+        corr = np.fft.irfft(np.fft.rfft(tgt) * np.fft.rfft(ref).conj(), n=n)
+        lags = np.arange(n)
+        lags[lags > n // 2] -= n
+    else:
+        corr = np.correlate(tgt, ref, mode="full")
+        lags = np.arange(-n + 1, n)
     best_idx = int(np.argmax(corr))
     best_lag = float(lags[best_idx])
     offset_lag = float(tgt_offset) - float(ref_offset)
@@ -752,6 +757,7 @@ def compute_pwv_groups(
             smoothing_polyorder=int(getattr(pwv_params, "smoothing_polyorder", 2) or 2),
             inter_time=int(getattr(pwv_params, "inter_time", 10) or 10),
             plane_mode="distance",
+            plane_count=-1,
         )
         if not pwv_planes:
             result.update({"status": "skipped", "message": "no PWV planes generated"})
@@ -790,7 +796,7 @@ def compute_pwv_groups(
         plane_rows: List[Dict[str, Any]] = []
         raw_arrival_times: List[Any] = []
         plane_positions_all: List[float] = []
-        flowrate_waveforms: List[np.ndarray] = []
+        selected_waveforms: List[np.ndarray] = []
         for plane, metric in zip(pwv_planes, metrics):
             waveform = metric.get(waveform_key, [])
             foot_ms, foot_meta = detect_waveform_foot_time_ms(
@@ -825,20 +831,21 @@ def compute_pwv_groups(
             )
             plane_positions_all.append(float(getattr(plane, "distance", 0.0)))
             raw_arrival_times.append(None if foot_ms is None else float(foot_ms))
-            flowrate_waveforms.append(flowrate_waveform)
+            selected_waveforms.append(np.asarray(waveform, dtype=float).reshape(-1))
 
         if transit_time_method == "cross_correlation":
             arrival_times = [None] * len(plane_rows)
-            valid_idxs = [idx for idx, wf in enumerate(flowrate_waveforms) if wf.size >= 3 and np.any(np.isfinite(wf))]
+            valid_idxs = [idx for idx, wf in enumerate(selected_waveforms)
+                          if np.count_nonzero(np.isfinite(wf)) >= 3 and np.nanstd(wf) > 1e-12]
             if valid_idxs:
                 anchor_idx = valid_idxs[0]
                 arrival_times[anchor_idx] = 0.0
                 plane_rows[anchor_idx]["arrival_time_ms"] = 0.0
-                ref_waveform = flowrate_waveforms[anchor_idx]
+                ref_waveform = selected_waveforms[anchor_idx]
                 for idx in valid_idxs[1:]:
                     delay_ms, cc_meta = compute_cross_correlation_delay_ms(
                         ref_waveform,
-                        flowrate_waveforms[idx],
+                        selected_waveforms[idx],
                         float(rr_ms),
                         window=xcorr_window,
                         allow_cycle_wrap=allow_cycle_wrap,
@@ -900,7 +907,7 @@ def compute_pwv_groups(
                 if len(valid_pairs) >= 2:
                     valid_indices = [i for i, row in enumerate(plane_rows) if row["arrival_time_ms"] is not None]
                     first, last = valid_indices[0], valid_indices[-1]
-                    delay, _ = compute_cross_correlation_delay_ms(flowrate_waveforms[first], flowrate_waveforms[last],
+                    delay, _ = compute_cross_correlation_delay_ms(selected_waveforms[first], selected_waveforms[last],
                         float(rr_ms), window=xcorr_window, allow_cycle_wrap=allow_cycle_wrap, interp_factor=xcorr_interp_factor)
                     feet = (raw_arrival_times[first], raw_arrival_times[last])
                     foot_delay = None if any(v is None for v in feet) else (

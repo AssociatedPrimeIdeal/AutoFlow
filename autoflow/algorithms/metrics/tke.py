@@ -21,7 +21,9 @@ def compute_tke_array_from_sigma(sigma, rho=1060.0):
     for start in range(0, len(flat), block_size):
         check_cancelled()
         block = slice(start, start+block_size)
-        result[block] = (0.5*float(rho)*np.sum((np.asarray(flat[block], dtype=float)/100.0)**2, axis=-1)).astype(np.float32)
+        values = flat[block]
+        squared_cm_s = np.einsum("ij,ij->i", values, values, dtype=np.float64)
+        result[block] = squared_cm_s * (0.5 * rho / 10000.0)
     return result.reshape(sigma.shape[:-1])
 
 
@@ -36,17 +38,15 @@ def _prepare_tke_array(mask4d, tke_array=None, sigma=None, rho=1060.0):
 
     tke_array = np.asarray(tke_array, dtype=np.float32)
     if tke_array.ndim == 3:
-        tke_array = np.repeat(tke_array[..., None], Nt, axis=3)
-    elif tke_array.ndim == 4 and tke_array.shape[3] == 1 and Nt > 1:
-        tke_array = np.repeat(tke_array, Nt, axis=3)
+        tke_array = tke_array[..., None]
     elif tke_array.ndim != 4:
         raise ValueError(f"tke_array must be XYZ or XYZT, got {tke_array.shape}")
-    if tke_array.shape[3] != Nt:
+    if tke_array.shape[3] not in (1, Nt):
         raise ValueError(f"tke_array time dimension {tke_array.shape[3]} does not match mask {Nt}")
 
     if tke_array.shape[:3] != mask4d.shape[:3]:
         raise ValueError('TKE spatial dimensions must match the mask')
-    tke_array = np.where(mask4d, tke_array, 0.0).astype(np.float32)
+    tke_array = np.where(mask4d, tke_array, np.float32(0))
     return tke_array
 
 

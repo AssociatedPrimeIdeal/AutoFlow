@@ -44,6 +44,8 @@ def plane_signature(plane):
         "roi": plane.roi_polygon_uv_mm, "operations": plane.roi_edit_operations,
         "geometry_revision": int(plane.geometry_revision), "roi_revision": int(plane.roi_revision),
     }
+    if (getattr(plane, "placement", {}) or {}).get("reverse_forward"):
+        payload["reverse_forward"] = True
     if requires_manual_contour(plane):
         payload["contour_source"] = "manual"
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
@@ -58,11 +60,15 @@ def workspace_signature(ws, include_analysis=True):
         return (id(value), array.shape, array.dtype.str)
 
     from ..algorithms.geometry_grid import QUANTITATIVE_POLICY
+    from ..algorithms.noise_removal import measurement_noise_parameters
+    noise = measurement_noise_parameters(ws.measurement_noise_params)
     payload = (QUANTITATIVE_POLICY, id(ws), int(getattr(ws, "analysis_revision", 0)) if include_analysis else None,
                int(ws.input_state.metadata.get("metric_parameter_revision", 0)),
                tuple((plane_signature(p), metric_validity(p)) for p in ws.planes) if include_analysis else None,
                int(ws.segmentation.revision), float(ws.rr),
                token(ws.flow_raw), token(ws.segmask_binary), token(ws.segmask_labels),
+               noise, token(ws.mag_raw) if noise is not None else None,
+               tuple(np.asarray(ws.venc).reshape(-1)) if noise is not None else None,
                token(ws.segmentation_analysis_binary), token(ws.segmentation_analysis_labels),
                tuple(np.asarray(ws.resolution).reshape(-1)), tuple(np.asarray(ws.origin).reshape(-1)),
                tuple(sorted((key, value) for key, value in ws.derived.artifact_signatures.items()
@@ -117,6 +123,19 @@ def selected_metric(ws, index, current_only=True):
             value = legacy
     if value and value.get("rr_ms") is not None and not np.isclose(float(value["rr_ms"]), float(ws.rr), rtol=0, atol=1e-9):
         value = dict(value, validity="stale", stale_reason="Cardiac-cycle timing changed")
+    if value:
+        from ..algorithms.noise_removal import measurement_noise_parameters, applied_measurement_noise_parameters
+        applied = value.get("measurement_noise", {})
+        previous = applied_measurement_noise_parameters(applied)
+        grid_changed = False
+        if ws.measurement_noise_params.enabled and ws.measurement_noise_params.method == "magnitude_local_velocity":
+            venc = np.asarray(ws.venc, dtype=float).reshape(-1)
+            if venc.size == 1:
+                venc = np.repeat(venc, 3)
+            grid_changed = (not np.array_equal(applied.get("spacing_mm", []), np.asarray(ws.resolution).reshape(-1))
+                            or not np.array_equal(applied.get("venc_cm_s", []), venc))
+        if previous != measurement_noise_parameters(ws.measurement_noise_params) or grid_changed:
+            value = dict(value, validity="stale", stale_reason="Measurement noise settings or grid changed")
     if not value or (current_only and metric_validity(plane, value) != "current"):
         return None
     result = dict(value)

@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from ..plane_rules import default_label_plane_rules, normalize_label_plane_rules, smoothing_options
 
-from ..case_types import BackgroundPhaseCorrectionConfig, PhaseUnwrappingConfig, NoiseRemovalConfig, InputState, LoadedCase, LoaderCapabilities, normalize_dicom_backend
+from ..case_types import BackgroundPhaseCorrectionConfig, PhaseUnwrappingConfig, NoiseRemovalConfig, MeasurementNoiseConfig, InputState, LoadedCase, LoaderCapabilities, normalize_dicom_backend
 
 
 PATHLINE_CATEGORICAL_COLORS = (
@@ -172,7 +172,7 @@ class SkeletonParams:
     # Short endpoint-to-junction spurs are removed during graph generation.
     min_edge_points: int = 9
     graph_connectivity: int = 26
-    cycle_flow_threshold: float = 0.3
+    cycle_flow_threshold: float = 0.25
     cycle_preserve_connectivity: bool = True
     junction_cluster_enabled: bool = True
     junction_cluster_max_extent_voxels: float = 0.0
@@ -286,7 +286,7 @@ class SkeletonParams:
                 "special_handling must be one of 'three_pass_merge' or 'contact_surface', "
                 f"got {raw_special_handling!r}"
             )
-        threshold, preserve = validate_cycle_cleanup_parameters(payload.get("cycle_flow_threshold", .3),
+        threshold, preserve = validate_cycle_cleanup_parameters(payload.get("cycle_flow_threshold", .25),
                                                                payload.get("cycle_preserve_connectivity", True))
         junction_enabled, junction_extent, junction_rank = validate_junction_cluster_parameters(
             payload.get("junction_cluster_enabled", True), payload.get("junction_cluster_max_extent_voxels", 0.0),
@@ -682,7 +682,7 @@ class DerivedMetricsParams:
     pressure_gradient_rho: float = 1060.0
     pressure_gradient_viscosity: float = 4.0
     pressure_gradient_smoothing_sigma: float = 0.0
-    pressure_gradient_support_erosion_iters: int = 1
+    pressure_gradient_support_erosion_iters: int = 0
     pressure_gradient_layer_opacity: float = 1.0
     relative_pressure_layer_opacity: float = 1.0
     pressure_gradient_use_convective_acceleration: bool = True
@@ -749,7 +749,7 @@ class DerivedMetricsParams:
             pressure_gradient_rho=float(payload.get("pressure_gradient_rho", legacy_rho)),
             pressure_gradient_viscosity=float(payload.get("pressure_gradient_viscosity", legacy_viscosity)),
             pressure_gradient_smoothing_sigma=float(payload.get("pressure_gradient_smoothing_sigma", 0.0)),
-            pressure_gradient_support_erosion_iters=int(payload.get("pressure_gradient_support_erosion_iters", 1)),
+            pressure_gradient_support_erosion_iters=int(payload.get("pressure_gradient_support_erosion_iters", 0)),
             pressure_gradient_layer_opacity=float(payload.get("pressure_gradient_layer_opacity", 1.0)),
             relative_pressure_layer_opacity=float(payload.get("relative_pressure_layer_opacity", 1.0)),
             pressure_gradient_use_convective_acceleration=bool(payload.get("pressure_gradient_use_convective_acceleration", True)),
@@ -1144,6 +1144,7 @@ class GraphData:
 @dataclass
 class DerivedResults:
     plane_metrics: List[Dict[str, Any]] = field(default_factory=list)
+    plane_pressure_comparisons: List[Dict[str, Any]] = field(default_factory=list)
     plane_qc: Dict[str, Any] = field(default_factory=dict)
     wss_surfaces: List[Any] = field(default_factory=list)
     wss_volume: Optional[np.ndarray] = None
@@ -1237,6 +1238,9 @@ class SegmentationState:
     auto_checkpoint: str = "auto"
     auto_folds: str = "single"
     auto_device: str = "auto"
+    auto_prediction_mode: str = "all"
+    auto_gpu_memory_limit_gb: float = 24.0
+    auto_ram_memory_limit_gb: float = 64.0
     auto_label_map: str = ""
     force_recompute_auto_cache: bool = False
     write_auto_cache: bool = True
@@ -1298,6 +1302,9 @@ class SegmentationState:
             "auto_checkpoint": self.auto_checkpoint,
             "auto_folds": str(self.auto_folds),
             "auto_device": self.auto_device,
+            "auto_prediction_mode": self.auto_prediction_mode,
+            "auto_gpu_memory_limit_gb": float(self.auto_gpu_memory_limit_gb),
+            "auto_ram_memory_limit_gb": float(self.auto_ram_memory_limit_gb),
             "auto_label_map": self.auto_label_map,
             "force_recompute_auto_cache": bool(self.force_recompute_auto_cache),
             "write_auto_cache": bool(self.write_auto_cache),
@@ -1312,6 +1319,7 @@ class SegmentationState:
         tool = str(payload.get("tool", "brush"))
         if tool not in ("brush", "erase", "relabel"):
             tool = "brush"
+        retired_static_model = str(payload.get('auto_backend', 'nnUNet4D')).strip().lower() in {'nnunet', '3d'}
         return SegmentationState(
             original=SegmentationVersion.from_dict(payload.get("original", {})),
             imported=SegmentationVersion.from_dict(payload.get("imported", {})),
@@ -1340,11 +1348,14 @@ class SegmentationState:
             threshold_min_component_volume_mm3=float(payload.get("threshold_min_component_volume_mm3", 0.0)),
             threshold_closing=bool(payload.get("threshold_closing", True)),
             threshold_opening=bool(payload.get("threshold_opening", False)),
-            auto_backend=str(payload.get("auto_backend", "nnUNet4D")),
-            auto_model=str(payload.get("auto_model", "auto")),
-            auto_checkpoint=str(payload.get("auto_checkpoint", "auto")),
+            auto_backend='nnUNet4D',
+            auto_model='auto' if retired_static_model else str(payload.get("auto_model", "auto")),
+            auto_checkpoint='auto' if retired_static_model else str(payload.get("auto_checkpoint", "auto")),
             auto_folds=str(payload.get("auto_folds", "single") or "single"),
             auto_device=str(payload.get("auto_device", "auto")),
+            auto_prediction_mode=str(payload.get('auto_prediction_mode', 'all')),
+            auto_gpu_memory_limit_gb=float(payload.get("auto_gpu_memory_limit_gb", 24.0)),
+            auto_ram_memory_limit_gb=float(payload.get("auto_ram_memory_limit_gb", 64.0)),
             auto_label_map=str(payload.get("auto_label_map", "")),
             force_recompute_auto_cache=bool(payload.get("force_recompute_auto_cache", False)),
             write_auto_cache=bool(payload.get("write_auto_cache", True)),
@@ -1362,6 +1373,9 @@ class Workspace:
     loader_params: LoaderParams = field(default_factory=LoaderParams)
     phase_unwrap_params: PhaseUnwrappingConfig = field(default_factory=PhaseUnwrappingConfig)
     noise_removal_params: NoiseRemovalConfig = field(default_factory=NoiseRemovalConfig)
+    measurement_noise_params: MeasurementNoiseConfig = field(default_factory=MeasurementNoiseConfig)
+    measurement_noise_mask: Optional[np.ndarray] = None
+    measurement_noise_result: Dict[str, Any] = field(default_factory=dict)
     pcmra_render_mask: Optional[np.ndarray] = None
     pcmra_render_weight: Optional[np.ndarray] = None
     pcmra_array: Optional[np.ndarray] = None
@@ -1801,10 +1815,14 @@ class Workspace:
         self._preprocess_signature = None
         self.phase_unwrap_result = {}
         self.noise_removal_params = NoiseRemovalConfig()
+        self.measurement_noise_params = MeasurementNoiseConfig()
+        self.measurement_noise_mask = None
+        self.measurement_noise_result = {}
+        self._measurement_noise_signature = None
         self.noise_removal_result = {}
         self.pcmra_render_mask = None
         self.pcmra_render_weight = None
-        self._noise_coherence_signature = None
+        self._noise_render_signature = None
         self.pcmra_array = None
         self._loaded_input_source = None
         self._loaded_input_kwargs = {}
@@ -1835,6 +1853,7 @@ class Workspace:
                 "path_info": copy.deepcopy(state.get("path_info", [])),
                 "cycle_cleanup": copy.deepcopy(state.get("cycle_cleanup", {})),
                 "junction_cluster_cleanup": copy.deepcopy(state.get("junction_cluster_cleanup", {})),
+                "graph_review_outputs": copy.deepcopy(state.get("graph_review_outputs", {})),
                 "forks": copy.deepcopy(state.get("forks", [])),
                 "planes": [{**p.identity_dict(), "center": arr(p.center), "normal": arr(p.normal), "label": int(p.label),
                             "segmentation_label": int(getattr(p, "segmentation_label", 0) or 0),
@@ -1855,6 +1874,9 @@ class Workspace:
             "loader_params": self.loader_params.to_dict(),
             "phase_unwrap_params": self.phase_unwrap_params.to_dict(),
             "noise_removal_params": self.noise_removal_params.to_dict(),
+            "measurement_noise_params": self.measurement_noise_params.to_dict(),
+            "measurement_noise_mask": arr(self.measurement_noise_mask),
+            "measurement_noise_result": copy.deepcopy(self.measurement_noise_result),
             "pcmra_render_mask": arr(self.pcmra_render_mask),
             "pcmra_render_weight": arr(self.pcmra_render_weight),
             "pcmra_array": arr(self.pcmra_array),
@@ -1926,6 +1948,7 @@ class Workspace:
             "pathline_colors": {str(int(k)): str(v) for k, v in self.pathline_colors.items()},
             "derived": {
                 "plane_metrics": copy.deepcopy(self.derived.plane_metrics),
+                "plane_pressure_comparisons": copy.deepcopy(self.derived.plane_pressure_comparisons),
                 "plane_qc": copy.deepcopy(self.derived.plane_qc),
                 "plane_pixelwise_file": str(self.derived.plane_pixelwise_file or ""),
                 "centerline_pressure_profiles": copy.deepcopy(self.derived.centerline_pressure_profiles),
@@ -1964,10 +1987,24 @@ class Workspace:
         self.loader_params = LoaderParams.from_dict(d.get("loader_params", {}))
         self.phase_unwrap_params = PhaseUnwrappingConfig.from_dict(d.get("phase_unwrap_params", {}))
         self.noise_removal_params = NoiseRemovalConfig.from_dict(d.get("noise_removal_params", {}))
+        self.measurement_noise_params = MeasurementNoiseConfig.from_dict(d.get("measurement_noise_params", {}))
+        self.measurement_noise_mask = None if d.get("measurement_noise_mask") is None else np.asarray(d["measurement_noise_mask"], dtype=bool)
+        self.measurement_noise_result = copy.deepcopy(d.get("measurement_noise_result", {}))
+        self._measurement_noise_signature = None
         self.noise_removal_result = copy.deepcopy(d.get("noise_removal_result", {}))
         self.pcmra_render_mask = None if d.get("pcmra_render_mask") is None else np.asarray(d["pcmra_render_mask"], dtype=bool)
-        self.pcmra_render_weight = None if d.get("pcmra_render_weight") is None else np.asarray(d["pcmra_render_weight"], dtype=np.float32)
-        self._noise_coherence_signature = None
+        self.pcmra_render_weight = None  # Retired coherence weights are not restored.
+        retired_noise_methods = {"magnitude", "magnitude_4d", "magnitude_max"}
+        if d.get("noise_removal_params", {}).get("method") in retired_noise_methods:
+            self.pcmra_render_mask = None
+            self.noise_removal_result = {}
+            self.pipeline.completed.pop(StepId.REMOVE_NOISE.value, None)
+        if ("measurement_noise_params" not in d or
+                d.get("measurement_noise_params", {}).get("method") in retired_noise_methods):
+            self.measurement_noise_mask = None
+            self.measurement_noise_result = {}
+            self.pipeline.completed.pop(StepId.COMPUTE_PLANE_METRICS.value, None)
+        self._noise_render_signature = None
         self.pcmra_array = None if d.get("pcmra_array") is None else np.asarray(d["pcmra_array"], dtype=np.float32)
         self.preprocess_params = PreprocessParams.from_dict(d.get("preprocess_params", {}))
         self.skeleton_params = SkeletonParams.from_dict(d.get("skeleton_params", {}))
@@ -2038,6 +2075,7 @@ class Workspace:
                 "path_info": copy.deepcopy(state.get("path_info", [])),
                 "cycle_cleanup": copy.deepcopy(state.get("cycle_cleanup", {})),
                 "junction_cluster_cleanup": copy.deepcopy(state.get("junction_cluster_cleanup", {})),
+                "graph_review_outputs": copy.deepcopy(state.get("graph_review_outputs", {})),
                 "forks": copy.deepcopy(state.get("forks", [])),
                 "planes": planes,
                 "path_index_offset": int(state.get("path_index_offset", 0)),
@@ -2125,6 +2163,7 @@ class Workspace:
         derived_state = d.get("derived", {}) if isinstance(d.get("derived", {}), dict) else {}
         self.derived = DerivedResults(
             plane_metrics=copy.deepcopy(derived_state.get("plane_metrics", [])),
+            plane_pressure_comparisons=copy.deepcopy(derived_state.get("plane_pressure_comparisons", [])),
             plane_qc=copy.deepcopy(derived_state.get("plane_qc", {})),
             plane_pixelwise_file=str(derived_state.get("plane_pixelwise_file", "") or ""),
             centerline_pressure_profiles=copy.deepcopy(derived_state.get("centerline_pressure_profiles", [])),

@@ -1,5 +1,7 @@
 """Scalar Content sources shared by the slice and live 3D viewers."""
 
+from ..display_units import pressure_gradient_display, pressure_gradient_display_limits
+
 import numpy as np
 from ..config import METRIC_CMAPS, METRIC_DATA_KEYS
 from .style import configured_metric_style
@@ -169,7 +171,7 @@ class ScalarContentSource:
             else:
                 vol = np.asarray(ws.derived.pressure_gradient_magnitude[..., tidx], dtype=np.float32)
             if support is not None:
-                key = (id(ws.derived.pressure_gradient_magnitude), support_id, int(tidx))
+                key = (id(ws.derived.pressure_gradient_array), id(ws.derived.pressure_gradient_magnitude), support_id, int(tidx))
                 vol = self._cached(
                     "scalar_volume",
                     ("pressure_gradient_magnitude",) + key,
@@ -178,7 +180,9 @@ class ScalarContentSource:
             cmap, clim = self._scene_style("pressure_gradient_volume", "magma", None)
             if clim is None and ws.derived.pressure_gradient_display_clim is not None:
                 clim = tuple(ws.derived.pressure_gradient_display_clim)
-            return np.asarray(vol, dtype=np.float32), "|Pressure Grad| (Pa/m)", {"cmap": cmap, "clim": clim}
+            display = self._cached('pg_display', (id(arr), id(ws.derived.pressure_gradient_magnitude), support_id, tidx, None),
+                                   lambda: pressure_gradient_display(vol), max_items=max(24, ws.time_count()))
+            return display, "|Pressure Grad| (kPa/m)", {"cmap": cmap, "clim": pressure_gradient_display_limits(clim)}
         vol = np.asarray(arr[..., tidx, int(component)], dtype=np.float32)
         if support is not None:
             key = (id(ws.derived.pressure_gradient_array), support_id, int(tidx), int(component))
@@ -193,7 +197,9 @@ class ScalarContentSource:
         vmax = float(np.percentile(np.abs(finite), 99.0)) if finite.size else 1e-6
         vmax = max(vmax, 1e-6)
         direction = ("LR", "AP", "FH")[int(component)]
-        return vol, f"Pressure Grad {direction} (Pa/m)", {"cmap": "RdBu_r", "clim": (-vmax, vmax)}
+        display = self._cached('pg_display', (id(arr), support_id, tidx, int(component)),
+                               lambda: pressure_gradient_display(vol), max_items=max(24, ws.time_count()))
+        return display, f"Pressure Grad {direction} (kPa/m)", {"cmap": "RdBu_r", "clim": pressure_gradient_display_limits((-vmax, vmax))}
 
     def _get_vortex_volume(self, t, field):
         ws = self.workspace

@@ -110,6 +110,13 @@ def _project_point_to_path(path_points, query_point):
 
 
 def _determine_plane_forward(plane, path_points, path_info, eps=0.1):
+    sign, source, tangent, cosine = _automatic_plane_forward(plane, path_points, path_info, eps)
+    if (getattr(plane, "placement", {}) or {}).get("reverse_forward"):
+        return -sign, "reversed_" + source, tangent, cosine
+    return sign, source, tangent, cosine
+
+
+def _automatic_plane_forward(plane, path_points, path_info, eps):
     center = np.asarray(getattr(plane, "center", [0.0, 0.0, 0.0]), dtype=float).reshape(3)
     normal = np.asarray(getattr(plane, "normal", [1.0, 0.0, 0.0]), dtype=float).reshape(3)
     n_mag = float(np.linalg.norm(normal))

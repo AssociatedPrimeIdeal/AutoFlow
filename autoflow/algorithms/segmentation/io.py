@@ -71,6 +71,19 @@ def load_segmentation_file(path, spatial_shape=None, time_count=1):
             raise ValueError(f"NIfTI segmentation must be 3D or 4D, got shape={arr.shape}")
         arr = np.rint(arr).astype(np.int16)
         dataset_name = "nifti"
+    elif ext == '.nrrd':
+        try:
+            import nrrd
+        except ImportError as exc:
+            raise ValueError('NRRD segmentation requires pynrrd (included with Labeler).') from exc
+        values, nrrd_header = nrrd.read(path, index_order='F')
+        directions = np.asarray(nrrd_header.get('space directions'), float)[:3]
+        if (directions.shape != (3, 3) or not np.allclose(directions, np.diag(np.diag(directions)))
+                or np.any(np.diag(directions) <= 0)
+                or nrrd_header.get('space') != 'right-anterior-superior'):
+            raise ValueError('NRRD segmentation must use an axis-aligned positive RAS grid.')
+        arr = np.rint(values).astype(np.int16)
+        dataset_name = 'nrrd'
     else:
         raise ValueError(f"unsupported segmentation file type: {path}")
 
@@ -85,6 +98,9 @@ def load_segmentation_file(path, spatial_shape=None, time_count=1):
     if ext in (".nii", ".nii.gz"):
         provenance.update(resolution=np.linalg.norm(image.affine[:3, :3], axis=0).tolist(),
                           origin=image.affine[:3, 3].tolist())
+    elif ext == '.nrrd':
+        provenance.update(resolution=np.diag(directions).tolist(),
+                          origin=np.asarray(nrrd_header.get('space origin', [0, 0, 0]), float).tolist())
     elif ext in (".h5", ".hdf5"):
         with h5py.File(path, "r") as handle:
             for key, dest in (("Resolution", "resolution"), ("Origin", "origin")):

@@ -1,3 +1,4 @@
+from ..display_units import pressure_gradient_legend_mapper
 import numpy as np
 from ..config import METRIC_DATA_KEYS
 from ..algorithms.noise_removal import pcmra_display_frame
@@ -6,6 +7,7 @@ from ..rendering.datasets import metric_display_mesh
 import hashlib
 import weakref
 from contextlib import contextmanager
+from typing import NamedTuple, Optional
 import pyvista as pv
 from pyvista import _vtk
 
@@ -103,6 +105,14 @@ def _pwv_planes_polydata(planes, origin, plane_size=25.0):
     return merged
 
 
+class _PreparedFrame(NamedTuple):
+    raw: object
+    display: object
+    control_range: Optional[tuple]
+    window: Optional[tuple]
+    preview: object
+
+
 class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLayersMixin, ScalarBarControlsMixin):
     def __init__(self, plotter, workspace, logger):
         self.plotter = plotter
@@ -111,6 +121,10 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         self._axes_shown = True
         self._orientation_marker = None
         self._mesh_cache = ByteLRUCache()
+        self.prepare_cycle_task = None
+        self._render_cycles = {}
+        self._preparing_cycles = False
+        self._building_cycle = False
         self._display_mesh_cache = ByteLRUCache(512 * 1024 ** 2)
         self._phase_lookup_cache = ByteLRUCache(4 * 1024 ** 2)
         self._render_depth = 0
@@ -216,11 +230,22 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
 
     def _volume_scalar_range(self, obj, data, respect_clim=True):
         """Resolve the PC-MRA window from the current frame foreground."""
-        if obj.data_key == 'tke_volume' and obj.clim is None:
+        if not respect_clim or getattr(obj, "clim", None) is None:
+            cycle = self._render_cycles.get(obj.data_key)
+            if cycle and cycle[1]:
+                frame = cycle[1][self.workspace.current_t]
+                if (data is frame.raw or data is frame.display) and frame.window is not None:
+                    return frame.window
+        if obj.data_key == 'tke_volume' and (not respect_clim or obj.clim is None):
             values = self.workspace.derived.tke_array
             values = np.asarray(data['TKE'] if values is None else values)
-            finite = values[np.isfinite(values)]
-            return 0.0, max(float(np.max(finite)) if finite.size else 1.0, 1e-6)
+            key = ("tke_volume_range", id(values))
+            cached = self._volume_scalar_range_cache.get(key)
+            if cached is None or cached[0]() is not values:
+                finite = values[np.isfinite(values)]
+                cached = (weakref.ref(values), (0.0, max(float(np.max(finite)) if finite.size else 1.0, 1e-6)))
+                self._volume_scalar_range_cache[key] = cached
+            return cached[1]
         range_cache_key = None
         range_cache_stamp = None
         if respect_clim and getattr(obj, "clim", None) is not None:
@@ -491,6 +516,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                     modifiers = event.modifiers()
                     ctrl = int(bool(modifiers & QtCore.Qt.KeyboardModifier.ControlModifier))
                     shift = int(bool(modifiers & QtCore.Qt.KeyboardModifier.ShiftModifier))
+                    previous_position = interactor.GetEventPosition()
+                    previous_last_position = interactor.GetLastEventPosition()
                     widget._setEventInformation(x, y, ctrl, shift, chr(0), 0, None)
                     interactor.SetAltKey(
                         int(bool(modifiers & QtCore.Qt.KeyboardModifier.AltModifier))
@@ -519,6 +546,11 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                         and event.button() == QtCore.Qt.MouseButton.LeftButton
                     )
                 if not shift_left:
+                    # QVTK will set this event's coordinates itself. Restore
+                    # the preceding state or its second SetEventInformation
+                    # makes the trackball see a zero mouse displacement.
+                    interactor.SetEventPosition(*previous_position)
+                    interactor.SetLastEventPosition(*previous_last_position)
                     return False
                 if mouse_move:
                     controller._dispatch_volume_window_level_event("move")
@@ -722,6 +754,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             self._display_center = self._current_scene_center()
         self._display_axis_directions = normalized
         self._display_axis_signs = signs
+        self._render_cycles.clear()
         self._display_transform_cache.clear()
         highlighted_plane = self._highlight_plane_uid
         highlighted_path = self._highlight_path_uid
@@ -871,6 +904,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             obj.actor = None
             obj.label_actor = None
         self._tracked_actors.clear()
+        self._render_cycles.clear()
         self._mesh_cache.clear()
         self._display_mesh_cache.clear()
         self._phase_lookup_cache.clear()
@@ -888,6 +922,9 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         self._display_transform_cache.clear()
 
     def invalidate_cache(self, prefix=None):
+        for key in list(self._render_cycles):
+            if prefix is None or key.startswith(prefix):
+                del self._render_cycles[key]
         manager = getattr(self, "_streamline_requests", None)
         if manager is not None and (prefix is None or str(prefix).startswith("streamlines")):
             manager.invalidate()
@@ -956,6 +993,10 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             self._display_center = self._workspace_scene_center()
         prefixes = None if rebuild_prefixes is None else tuple(str(x) for x in rebuild_prefixes)
         current_uids = set(self.workspace.scene_objects.keys())
+        live = {obj.data_key for obj in self.workspace.scene_objects.values() if obj.dynamic}
+        for key in self._render_cycles.keys() - live:
+            del self._render_cycles[key]
+        self.prepare_render_cycles(self.workspace.scene_objects.values())
         if self._highlight_plane_uid is not None and self._highlight_plane_uid not in current_uids:
             self._remove_plane_highlight()
         if self._highlight_path_uid is not None and self._highlight_path_uid not in current_uids:
@@ -987,6 +1028,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         if obj is not None:
             self._remove_actor(obj)
             del self.workspace.scene_objects[uid]
+            if not any(other.data_key == obj.data_key for other in self.workspace.scene_objects.values()):
+                self._render_cycles.pop(obj.data_key, None)
         actor = self._tracked_actors.pop(uid, None)
         self._detach_actor(actor)
         if self._highlight_plane_uid == uid:
@@ -1000,6 +1043,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             pass
 
     def render_all(self):
+        self.prepare_render_cycles(self.workspace.scene_objects.values())
         had_rendered_scene = bool(self._tracked_actors)
         for obj in self.workspace.scene_objects.values():
             if obj.actor is None:
@@ -1045,6 +1089,10 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 self._update_dynamic_object(obj)
 
     def _update_dynamic_object(self, obj):
+        if obj.dynamic and self.prepare_cycle_task and not self._content_widget_dragging:
+            cycle = self._render_cycles.get(obj.data_key)
+            if cycle is None or cycle[1] is None:
+                return
         data = self._build_dataset(obj.data_key)
         if data is None:
             self._remove_actor(obj)
@@ -1053,14 +1101,16 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             self._render_object(obj, refresh_scalar_bar=False)
             return
         try:
-            self._segmentation_category_metadata(obj, data)
-            data_show = self._display_dataset(obj, data)
-            data_show = self._transform_display_dataset(data_show)
+            data_show = self._prepared_display(obj, data)
             mapper = obj.actor.GetMapper()
             if self._is_volume_object(obj):
                 # Select the scalar explicitly on each cached volume. Meshes
                 # keep the PyVista mapper pipeline below for LUT colors.
                 data_show.set_active_scalars(str(obj.scalars or "PC-MRA"), preference="point")
+            elif obj.kind == ObjectKind.SEGMENTATION and obj.scalars:
+                name = f"__autoflow_category_{obj.scalars}"
+                if name in data_show.array_names:
+                    data_show.set_active_scalars(name)
             # Preserve PyVista's active-scalar pipeline when swapping phases.
             # Raw VTK SetInputData leaves the mapper's scalar texture connected
             # to the previous dataset and renders much of the new mesh black.
@@ -1085,7 +1135,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         data = self._build_dataset(obj.data_key)
         if data is None:
             return False
-        data = self._transform_display_dataset(data)
+        source = data
+        data = self._transform_display_dataset(source)
         actors = [obj.actor, self._selected_plane_actors.get(uid)]
         if self._highlight_plane_uid == uid:
             actors.append(self._highlight_plane_actor)
@@ -1095,7 +1146,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 continue
             try:
                 mapper = actor.GetMapper()
-                mapper.dataset = data
+                mapper.dataset = self._plane_highlight_geometry(uid, source) if actor is self._highlight_plane_actor else data
                 mapper.Update()
                 updated = True
             except Exception:
@@ -1242,6 +1293,29 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             actor.SetVisibility(bool(obj.visible))
             self._place_selected_prop(actor, uid, self._ensure_plane_overlay_renderer())
 
+    def _plane_highlight_geometry(self, uid, data):
+        from ..algorithms.paths import _determine_plane_forward
+        ws = self.workspace
+        index = _parse_indexed_data_key(ws.scene_objects[uid].data_key, "plane")
+        plane = ws.planes[index]
+        paths = ws.centerline_paths_smooth if len(ws.centerline_paths_smooth) else ws.centerline_paths
+        path = paths[plane.path_index] if 0 <= plane.path_index < len(paths) else None
+        sign, _, _, _ = _determine_plane_forward(plane, path, ws.path_info)
+        direction = np.asarray(plane.normal, dtype=float) * sign
+        direction /= max(np.linalg.norm(direction), 1e-12)
+        side = np.cross(direction, np.eye(3)[int(np.argmin(np.abs(direction)))])
+        side /= max(np.linalg.norm(side), 1e-12)
+        center = np.asarray(plane.center) + np.asarray(ws.origin)
+        length = self.plane_display_size() * 0.75
+        tip = center + length * direction * .5
+        head = tip - length * .22 * direction
+        other_side = np.cross(direction, side)
+        arrow = pv.PolyData(np.array([center - length * direction * .5, tip,
+            head + length * .10 * side, head - length * .10 * side,
+            head + length * .10 * other_side, head - length * .10 * other_side]))
+        arrow.lines = np.array([2,0,1,2,1,2,2,1,3,2,1,4,2,1,5])
+        return self._transform_display_dataset(data.extract_all_edges().merge(arrow))
+
     def highlight_plane(self, uid):
         self._remove_plane_highlight()
         self._highlight_plane_uid = uid
@@ -1260,7 +1334,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         data = self._build_dataset(obj.data_key)
         if data is None:
             return
-        data = self._transform_display_dataset(data)
+        data = self._plane_highlight_geometry(uid, data)
         try:
             self._highlight_plane_actor = self.plotter.add_mesh(
                 data, color="magenta", opacity=0.9, line_width=8,
@@ -1501,6 +1575,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         obj.label_actor = None
 
     def _render_object(self, obj, refresh_scalar_bar=True):
+        if obj.dynamic and self.prepare_cycle_task and not self.prepare_render_cycles([obj]):
+            return
         if not self._object_visible_in_view(obj):
             if obj.actor is not None:
                 try:
@@ -1520,8 +1596,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             self._remove_actor(obj)
         kwargs = self._mesh_kwargs(obj, data)
         try:
-            data_show = self._display_dataset(obj, data)
-            data_show = self._transform_display_dataset(data_show)
+            data_show = self._prepared_display(obj, data)
             if self._is_volume_object(obj):
                 obj.actor = self.plotter.add_volume(data_show, name=obj.uid, **kwargs)
                 try:
@@ -1632,6 +1707,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 label_colors = getattr(self.workspace.segmentation, "label_colors", {})
                 kw["categories"] = True
                 kw["n_colors"] = max(2, len(labels))
+                kw["clim"] = (0, max(1, len(labels) - 1))
                 kw["annotations"] = {
                     float(index): str(label_names.get(str(label), f"Label {label}"))
                     for index, label in enumerate(labels)
@@ -1684,6 +1760,156 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             self._automatic_clim_cache[key] = clim
         return clim
 
+    def layer_control_range(self, obj, data):
+        if obj.data_key == "pcmra_volume":
+            return self._volume_scalar_range(obj, data, respect_clim=False)
+        if data is None or not obj.scalars:
+            return None
+        values = None
+        if obj.scalars in getattr(data, "point_data", {}):
+            values = np.asarray(data.point_data[obj.scalars], dtype=float)
+        elif obj.scalars in getattr(data, "cell_data", {}):
+            values = np.asarray(data.cell_data[obj.scalars], dtype=float)
+        if values is None:
+            return None
+        finite = values[np.isfinite(values)]
+        if finite.size == 0:
+            return None
+        low = float(np.min(finite))
+        high = float(np.percentile(finite, 99.5))
+        if not np.isfinite(high) or high <= low:
+            high = float(np.max(finite))
+        return (low, high if high > low else low + 1.0)
+
+    def _prepared_display(self, obj, data):
+        cycle = self._render_cycles.get(obj.data_key)
+        if cycle is not None and cycle[1] is not None:
+            frame = cycle[1][self.workspace.current_t]
+            if frame.raw is data:
+                if frame.preview is not None and self._streamline_interaction_preview(obj, data):
+                    return frame.preview
+                return frame.display
+        if not self._building_cycle:
+            self._segmentation_category_metadata(obj, data)
+        return self._transform_display_dataset(self._display_dataset(obj, data))
+
+    def _cycle_key(self, obj):
+        ws = self.workspace
+        key = obj.data_key
+        source = ()
+        if self.is_content_render(obj):
+            cfg = self.content_render_settings(key)
+            source = (repr(cfg), id(ws.mag_raw), id(ws.flow_raw), id(ws.pcmra_array),
+                      id(ws.pcmra_render_mask), id(ws.pcmra_render_weight))
+            if cfg.get("content") == 27 and cfg.get("plane_index") is not None:
+                idx = cfg["plane_index"]
+                if 0 <= idx < len(ws.planes):
+                    source += (tuple(ws.planes[idx].normal),)
+        elif key == "streamlines_live":
+            from .streamline_jobs import _context
+            source = (repr(ws.streamline_params.to_dict()), _context(ws))
+        elif key.startswith("pathline_"):
+            from ..core.plane_state import plane_signature
+            idx = _parse_indexed_data_key(key, "pathline")
+            geometry = plane_signature(ws.planes[idx]) if idx is not None and 0 <= idx < len(ws.planes) else None
+            source = (repr(ws.streamline_params.to_dict()), geometry, ws.rr,
+                      tuple((t, id(mesh)) for t, mesh in ws.pathline_cache.get(idx, {}).items()))
+        elif key == "derived_streamlines_live":
+            source = tuple(id(mesh) for mesh in (ws.derived.streamlines or []))
+        elif key in {"phase_wrap_mask", "phase_wrap_count"}:
+            source = id(ws.phase_unwrap_result)
+        elif key in METRIC_DATA_KEYS:
+            source = (repr(configured_metric_style(ws, key)), tuple(sorted(ws.derived.artifact_signatures.items())))
+        dependencies = (id(ws.mag_raw), id(ws.flow_raw), id(ws.pcmra_array),
+                        id(ws.pcmra_render_mask), id(ws.segmask_raw), id(ws.segmask_binary),
+                        id(ws.derived.tke_array), id(ws.derived.relative_pressure_array),
+                        id(ws.derived.pressure_gradient_array), id(ws.derived.q_criterion_array),
+                        id(ws.derived.swirling_strength_array), id(ws.derived.vorticity_magnitude))
+        return (obj.uid, dependencies, ws.time_count(), ws.segmentation.revision, obj.scalars, obj.tube_radius,
+                tuple(ws.resolution), tuple(ws.origin), tuple(self._display_axis_signs), source)
+
+    def prepare_render_cycles(self, objects, *, retry=False):
+        if self.prepare_cycle_task is None or self._preparing_cycles:
+            return True
+        objects = tuple(objects)
+        targets = []
+        for obj in objects:
+            if not obj.dynamic:
+                continue
+            stamp = self._cycle_key(obj)
+            old = self._render_cycles.get(obj.data_key)
+            if old is None or old[0] != stamp or (retry and old[1] is None):
+                targets.append((obj, stamp))
+        if not targets:
+            return all(self._render_cycles[o.data_key][1] is not None for o in objects if o.dynamic)
+
+        from ..task_control import check_cancelled
+        ws = self.workspace
+        def prepare(progress, log):
+            snapshot = ws.copy_for_task()
+            worker = SceneController(None, snapshot, log)
+            worker._building_cycle = True
+            worker._display_axis_signs = self._display_axis_signs.copy()
+            worker._display_center = self._display_center
+            worker.adopt_segmentation_cache(self.segmentation_cache())
+            if any(obj.data_key == "streamlines_live" for obj, _ in targets):
+                from .streamline_jobs import _context
+                if getattr(self, "_prepared_streamline_context", None) != _context(ws):
+                    snapshot.streamline_cache.clear()
+            ready = {}
+            count = max(1, ws.time_count())
+            launch_phase = snapshot.current_t
+            for index, (obj, stamp) in enumerate(targets):
+                plane_index = _parse_indexed_data_key(obj.data_key, "pathline")
+                if (plane_index is not None and snapshot.streamline_params.pathline_seed_region == "contour"
+                        and not snapshot.pathline_cache.get(plane_index)):
+                    snapshot.current_t = launch_phase
+                    worker._get_pathline_mesh(plane_index, launch_phase)
+                frames = []
+                for phase in range(count):
+                    check_cancelled()
+                    snapshot.current_t = phase
+                    progress(dict(stage="prepare_3d", current=index*count+phase+1,
+                                  total=len(targets)*count, message=f"{obj.name}: phase {phase+1}/{count}"))
+                    raw = worker._build_dataset(obj.data_key)
+                    display = worker._prepared_display(snapshot.scene_objects[obj.uid], raw) if raw is not None else None
+                    limits = worker.layer_control_range(obj, raw) if raw is not None else None
+                    window = (worker._volume_scalar_range(obj, raw, respect_clim=False)
+                              if raw is not None and (worker._is_volume_object(obj) or worker.is_content_render(obj)) else None)
+                    preview = (worker._transform_display_dataset(raw) if raw is not None and obj.data_key == "streamlines_live"
+                               and display is not raw and obj.tube_radius > 0 else None)
+                    frames.append(_PreparedFrame(raw, display, limits, window, preview))
+                    if raw is not None and phase + 1 < count:
+                        from ..core.resources import memory_budget_bytes
+                        headroom = memory_budget_bytes(1.0)
+                        frame_bytes = raw.GetActualMemorySize() * 1024
+                        if headroom is not None and frame_bytes * 2 > headroom:
+                            raise MemoryError(f"Insufficient memory for the remaining {obj.name} phases")
+                categories = worker._prepare_cycle_categories(obj, frames)
+                ready[obj.data_key] = (stamp, frames, categories)
+            return ready, snapshot
+        self._preparing_cycles = True
+        try:
+            ready, snapshot = self.prepare_cycle_task("Prepare 3D View", "Preparing all cardiac phases…", prepare)
+            self._render_cycles.update(ready)
+            if "streamlines_live" in ready:
+                from .streamline_jobs import _context
+                self._prepared_streamline_context = _context(ws)
+                ws.streamline_cache.clear()
+                ws.streamline_cache.update(snapshot.streamline_cache)
+                ws.input_state.metadata.setdefault("flow_seed_counts", {}).update(
+                    snapshot.input_state.metadata.get("flow_seed_counts", {}))
+            return all(self._render_cycles[o.data_key][1] is not None for o in objects if o.dynamic)
+        except Exception as exc:
+            for obj, stamp in targets:
+                self._render_cycles[obj.data_key] = (stamp, None)
+                if obj.actor is not None:
+                    self._remove_actor(obj)
+            self.logger(f"3D frames were not prepared: {exc}. Regenerate the layer or retry Play.")
+            return False
+        finally:
+            self._preparing_cycles = False
+
     def _display_dataset(self, obj, data):
         if obj.data_key == "wss_surface_live":
             key = (obj.data_key, id(data), "wss_display")
@@ -1728,9 +1954,31 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             self._display_mesh_cache[key] = cached
         return cached
 
+    @staticmethod
+    def _prepare_cycle_categories(obj, frames):
+        if obj.kind != ObjectKind.SEGMENTATION or not obj.scalars:
+            return None
+        # A label may disappear for a phase. Use the same LUT indices for
+        # every phase, including display meshes transformed to the view axes.
+        meshes = {id(mesh): mesh for frame in frames
+                  for mesh in (frame.raw, frame.display) if mesh is not None}
+        attributes = [attrs for mesh in meshes.values() for attrs in (mesh.point_data, mesh.cell_data)
+                      if obj.scalars in attrs]
+        labels = sorted({int(i) for attrs in attributes for i in np.unique(attrs[obj.scalars]) if np.isfinite(i)})
+        if not labels:
+            return None
+        name = f"__autoflow_category_{obj.scalars}"
+        lut = np.asarray(labels)
+        for attrs in attributes:
+            attrs[name] = np.searchsorted(lut, attrs[obj.scalars]).astype(np.int32)
+        return name, labels
+
     def _segmentation_category_metadata(self, obj, data):
         if obj.kind != ObjectKind.SEGMENTATION or not obj.scalars:
             return None
+        cycle = self._render_cycles.get(obj.data_key)
+        if cycle and cycle[1] and cycle[2] is not None:
+            return cycle[2]
         association = None
         if hasattr(data, "point_data") and obj.scalars in data.point_data:
             association = data.point_data
@@ -1754,6 +2002,10 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             obj.scalar_bar_title, obj.scalar_bar_cfg,
             settings.get("shared_colorbar_bar_cfg"), self.plotter.background_color, workspace=self.workspace,
         )
+        if obj.data_key == "pressure_gradient_volume":
+            args["title"] = str(args["title"]).replace("(Pa/m)", "(kPa/m)")
+            if args.get("fmt") == "%.0f":
+                args["fmt"] = "%.3g"
         if obj.kind == ObjectKind.SEGMENTATION:
             args["n_labels"] = 0
         return args
@@ -1800,7 +2052,14 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             except Exception:
                 pass
 
+    def select_scalar_bar_object(self, uid):
+        self._selected_scalar_bar_uid = uid
+        self._refresh_shared_scalar_bar(render=False)
+
     def _select_scalar_bar_object(self, preferred_uid=None):
+        selected = self.workspace.scene_objects.get(getattr(self, '_selected_scalar_bar_uid', None))
+        if self._object_can_drive_scalar_bar(selected):
+            return selected
         if preferred_uid is not None:
             preferred = self.workspace.scene_objects.get(preferred_uid)
             if self._object_can_drive_scalar_bar(preferred):
@@ -1842,6 +2101,9 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 mapper.lookup_table = lut
                 mapper.scalar_range = limits
                 self._scalar_bar_mapper = mapper
+            if obj.data_key == "pressure_gradient_volume":
+                mapper = pressure_gradient_legend_mapper(mapper)
+                self._scalar_bar_mapper = mapper
             bar = self.plotter.add_scalar_bar(mapper=mapper, render=False, **self._scalar_bar_args_for_object(obj))
             style_scalar_bar(bar)
             self._place_hud_scalar_bar(bar)
@@ -1869,6 +2131,11 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
 
     def _build_dataset(self, data_key):
         ws = self.workspace
+        cycle = self._render_cycles.get(data_key)
+        if cycle is not None:
+            if cycle[1] is None:
+                return None
+            return cycle[1][min(max(int(ws.current_t), 0), len(cycle[1])-1)][0]
         t = ws.current_t
         sp = ws.resolution
         seg_sp = ws.segmentation_spacing
@@ -1894,8 +2161,9 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             return self._content_slice_dataset(data_key, grid)
 
         if data_key == 'noise_region':
-            return self._cached(f'noise_region_{id(ws.pcmra_render_mask)}_{id(ws.mag_raw)}', 0,
-                                lambda: noise_display_points(ws))
+            phase = int(t) if ws.pcmra_render_mask is not None and np.asarray(ws.pcmra_render_mask).ndim == 4 else 0
+            return self._cached(f'noise_region_{id(ws.pcmra_render_mask)}_{id(ws.mag_raw)}', phase,
+                                lambda: noise_display_points(ws, phase=phase))
 
         if data_key == "pcmra_volume":
             if ws.pcmra_array is None:
@@ -1928,7 +2196,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 return None
             if labels.ndim == 3:
                 labels = labels[..., None]
-            phase = min(int(t), labels.shape[3]-1)
+            phase = self._representative_phase(labels, t)
             return self._cached(data_key, phase, lambda: build_multilabel_surface_t(labels, phase, seg_sp, np.asarray(org)-0.5*seg_sp))
 
         if data_key == "segmask_3d_surface":
@@ -2238,6 +2506,15 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         )
 
     def _get_streamline_mesh(self, t):
+        if self._building_cycle:
+            from .streamline_jobs import streamline_arguments
+            ws = self.workspace
+            if t not in ws.streamline_cache:
+                args, kwargs = streamline_arguments(ws, t)
+                mesh, count = generate_streamlines_at_t(*args, **kwargs, return_seed_count=True)
+                ws.streamline_cache[t] = mesh
+                ws.input_state.metadata.setdefault("flow_seed_counts", {})["streamlines"] = f"Phase {t + 1}: {count:,}"
+            return ws.streamline_cache[t]
         from .streamline_jobs import streamline_requests
         ws = self.workspace
         manager = streamline_requests(ws)

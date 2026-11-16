@@ -101,6 +101,23 @@ def test_pressure_support_rejects_missing_temporal_and_nonfinite_spatial_samples
     assert np.isfinite(result["relative_pressure_array"]).all()
 
 
+def test_pressure_gradient_convective_stagnation_field():
+    # u = (kx, -ky, 0) is incompressible and has zero Laplacian.
+    # Its steady pressure gradient is -rho k^2 (x, y, 0).
+    x, y, z = (np.indices((9, 11, 7), dtype=float) - np.array([4, 5, 3])[:, None, None, None])
+    spacing = np.array([1., 2., 3.])
+    x, y = x * spacing[0] / 1000, y * spacing[1] / 1000
+    k, rho = 8., 1060.
+    field = np.stack([k*x, -k*y, np.zeros_like(z)], axis=-1)
+    flow = (100 * field[..., None, :]).astype(np.float32)
+    mask = np.ones(flow.shape[:-1], bool)
+    result = compute_pressure_gradient_metrics(mask, flow, spacing, rr=800, rho=rho)
+    support = result["pressure_gradient_support_mask"][..., 0].astype(bool)
+    expected = -rho * k**2 * np.stack([x, y, np.zeros_like(z)], axis=-1)
+    np.testing.assert_allclose(result["pressure_gradient_array"][..., 0, :][support],
+                               expected[support], rtol=2e-5, atol=2e-4)
+
+
 def test_pressure_gradient_matches_analytic_periodic_acceleration():
     nt = 32
     mask = np.zeros((9, 9, 9, nt), dtype=bool)
@@ -296,3 +313,60 @@ def test_analytic_poiseuille_pg_matches_prescribed_driving_gradient(shape_index,
     assert int(np.count_nonzero(support)) >= 8
     expected = np.broadcast_to(data['truth']['pressure_gradient_pa_m'], result['pressure_gradient_array'].shape)
     np.testing.assert_allclose(result['pressure_gradient_array'][support], expected[support], rtol=3e-3, atol=.15)
+
+
+def test_pressure_reference_phantom_narrow_connection_keeps_required_stencils_by_default():
+    from autoflow.core.models import PlaneData, DerivedMetricsParams
+    from autoflow.algorithms.metrics.pressure import compute_pressure_gradient_metrics
+    from autoflow.algorithms.metrics.plane_derived import augment_plane_metrics_with_derived
+    from autoflow.algorithms.metrics.plane_pressure import compute_plane_pressure_difference
+    mask = np.zeros((19, 19, 25, 4), bool)
+    mask[3:16, 3:16, 2:23] = True
+    mask[:, :, 12] = False
+    mask[7:12, 9, 12] = True
+    mask[9, 7:12, 12] = True
+    flow = np.zeros(mask.shape+(3,), np.float32)
+    flow[..., 2] = np.array([10., 20., 10., 0.])
+    spacing = np.array([1., 1.3, 2.5])
+    origin = (11., -7., 23.)
+    planes = [PlaneData(np.array([9., 9., z])*spacing, np.array([0., 0., 1.])) for z in (6., 18.)]
+    assert DerivedMetricsParams().pressure_gradient_support_erosion_iters == 0
+    for extra, available in ((None, True), (1, False)):
+        kwargs = {} if extra is None else {'support_erosion_iters': extra}
+        result = compute_pressure_gradient_metrics(mask, flow, spacing, rr=800., **kwargs)
+        support = result['pressure_gradient_support_mask']
+        assert bool(support[9, 9, 12, 0]) == available
+        metrics, _ = augment_plane_metrics_with_derived([{}, {}], planes, mask, spacing, origin,
+            relative_pressure_array=result['relative_pressure_array'],
+            pressure_gradient_support_mask=support, field_spacing=spacing)
+        comparison = compute_plane_pressure_difference(planes, metrics, mask, spacing, origin,
+            result['relative_pressure_array'], support, field_spacing=spacing)
+        assert comparison['valid_t'] == [available]*4
+        if available:
+            np.testing.assert_allclose(comparison['pressure_difference_Pa_t'], [15.9, 0., -15.9, 0.], atol=1e-4)
+        else:
+            assert all('connected pressure reference' in reason for reason in comparison['reason_t'])
+
+
+def test_ste_medium_irregular_phantom_exact_pressure_and_factor_reuse(monkeypatch):
+    import autoflow.algorithms.metrics.pressure as module
+    from autoflow.core.cache import cache_bytes
+    spacing = np.array([.8, 1.2, 1.7])
+    xyz = np.indices((20, 16, 16)).transpose(1, 2, 3, 0)*spacing/1000
+    x, y, z = np.moveaxis(xyz, -1, 0)
+    truth = 20000*x*x-10000*y*y+5000*z*z+3000*x*y
+    gradient = np.stack((40000*x+3000*y,-20000*y+3000*x,10000*z), axis=-1)
+    support = np.ones((20,16,16,2), bool)
+    support[7:10,5:8,5:8,:] = False
+    factors = []
+    factory = module._SparsePressureFactor
+    def counted(matrix):
+        factor = factory(matrix)
+        factors.append((matrix.shape[0], cache_bytes(factor)))
+        return factor
+    monkeypatch.setattr(module, '_SparsePressureFactor', counted)
+    actual = reconstruct_relative_pressure_map(np.repeat(gradient[...,None,:],2,axis=3), support, spacing, method='ste')
+    for phase in range(2):
+        np.testing.assert_allclose(actual['relative_pressure_array'][...,phase][support[...,phase]],
+                                   truth[support[...,phase]], rtol=3e-4, atol=3e-5)
+    assert len(factors) == 1 and factors[0][0] > 12000 and factors[0][1] > 1024*1024

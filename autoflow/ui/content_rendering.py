@@ -76,6 +76,7 @@ class ContentRenderingMixin:
         self.content_render_settings(obj.data_key).update(settings)
         if "cmap" in settings:
             obj.cmap = settings["cmap"]
+        self._render_cycles.pop(obj.data_key, None)
         self._clear_content_widgets()
         self.readd_object(obj, refresh_scalar_bar=False)
         self._sync_content_widgets()
@@ -242,6 +243,8 @@ class ContentRenderingMixin:
     def _content_interaction_state(self, active):
         self._content_widget_dragging = active
         self.set_interaction_preview(active)
+        if not active and self._content_selected_uid in self.workspace.scene_objects:
+            self.prepare_render_cycles([self.workspace.scene_objects[self._content_selected_uid]])
 
     def _dispatch_content_widget_event(self, event):
         """Forward handle gestures through the SSH QWidget without moving the camera."""
@@ -287,6 +290,9 @@ class ContentRenderingMixin:
             return
         cfg = self.content_render_settings(obj.data_key)
         cfg["positions"][axis] = float(np.clip(fraction, 0.0, 1.0))
+        self._render_cycles.pop(obj.data_key, None)
+        if not self._content_widget_dragging:
+            self.prepare_render_cycles([obj])
         self._update_dynamic_object(obj)
         self._position_content_widgets(obj)
         if self._content_position_callback is not None:

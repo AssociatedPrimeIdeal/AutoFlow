@@ -85,6 +85,7 @@ jobs:
 
       - name: Run retained regression suite
         env:
+          AUTOFLOW_FULL_PHANTOMS: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
           PYVISTA_OFF_SCREEN: "true"
           PYTHONUTF8: "1"
           QT_QPA_PLATFORM: "offscreen"

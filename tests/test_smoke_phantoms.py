@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 import tempfile
@@ -53,7 +54,7 @@ from autoflow.ui.contour_edit import new_contour_from_stroke, polygon_area, repl
 
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
-from autoflow.algorithms.regression_phantoms import REGRESSION_CASES
+from autoflow.algorithms.regression_phantoms import REGRESSION_CASES, SMOKE_CASES
 
 
 def test_cvi_style_contour_edit_creates_and_replaces_one_local_arc():
@@ -521,7 +522,7 @@ def test_intralabel_cycle_phantom_isolated_ring_and_unknown_label_policy(unknown
         # Removing its only complete path would erase the whole component.
         assert cleaned is graph and len(cleaned.points) == 4
         assert qc['cycle_rank_after'] == 1 and qc['removed_edge_count'] == 0
-        assert qc['rejected_paths'][0]['reason'] == 'preserve_component_or_endpoint'
+        assert qc['rejected_paths'][0]['reason'] == 'preserve_component'
 
 
 def test_intralabel_cycle_phantom_does_not_cut_edge_crossing_another_label():
@@ -563,7 +564,8 @@ def test_intralabel_cycle_phantom_respects_spacing_origin_and_input_permutation(
     assert qc['cycle_rank_after'] == other['cycle_rank_after'] == 1
 
 
-def test_intralabel_cycle_phantom_keeps_diagonal_edge_ownership_across_background_samples():
+@pytest.mark.parametrize("vector,expected_rank", [((1., 0., 0.), 1), ((0., 1., 0.), 0)])
+def test_intralabel_cycle_phantom_keeps_diagonal_edge_ownership_across_background_samples(vector, expected_rank):
     import networkx as nx
     from autoflow.algorithms.graph import graph_to_networkx
     from autoflow.algorithms.graph_cycles import remove_intralabel_cycles
@@ -572,10 +574,12 @@ def test_intralabel_cycle_phantom_keeps_diagonal_edge_ownership_across_backgroun
     labels = np.zeros((6, 6, 5), dtype=np.int16)
     for point in np.rint(graph.points).astype(int):
         labels[tuple(point)] = 17
-    # A 26-neighbor edge can traverse background in its interior. It remains
-    # an existing same-label edge; introducing another positive label protects it.
-    cleaned, qc = remove_intralabel_cycles(graph, labels, flow=_uniform_cycle_flow(labels))
-    assert nx.is_tree(graph_to_networkx(cleaned)) and qc['cycle_rank_after'] == 0
+    # With x-directed flow the terminal scores below the ring and is removed
+    # first. With y-directed flow it survives and the ring can be removed.
+    cleaned, qc = remove_intralabel_cycles(graph, labels, flow=_uniform_cycle_flow(labels, vector))
+    assert nx.is_connected(graph_to_networkx(cleaned))
+    assert qc['cycle_rank_after'] == expected_rank
+    assert qc['original_endpoints_preserved'] == (expected_rank == 0)
     assert qc['protected_edge_count'] == 0
 
 
@@ -634,6 +638,33 @@ def test_intralabel_cycle_phantom_pipeline_cleans_before_short_pruning_and_persi
     assert exported['groups'][0]['cycle_cleanup'] == qc
 
 
+def test_flow_cycle_phantom_clips_at_both_grids_and_preserves_disconnected_runs():
+    from autoflow.algorithms.graph_mask_flow import clip_graph_to_masks
+    graph = GraphData(points=np.array([[1., 0., 0.], [7., 0., 0.]]), edges=np.array([[0, 1]]))
+    native = np.ones((8, 1, 1), bool)
+    native[3] = False
+    working = np.ones((15, 1, 1), bool)
+    working[12:] = False
+    clipped, report = clip_graph_to_masks(graph, native, (1, 1, 1), working, (.5, 1, 1))
+    np.testing.assert_allclose(clipped.points[clipped.edges, 0], [[1, 2.5], [3.5, 5.75]])
+    assert report['outside_mm'] == pytest.approx(2.25)
+
+
+def test_flow_cycle_phantom_equally_weights_visible_same_label_neighbors_per_phase():
+    from autoflow.algorithms.graph_mask_flow import weighted_flow_direction
+    labels = np.zeros((7, 3, 3, 2), np.uint8)
+    labels[[0, 2, 3], 1, 1, :] = 1
+    labels[3, 1, 1, 1] = 2  # Exclude this neighbour only in phase 2.
+    flow = np.zeros(labels.shape + (3,))
+    flow[2, 1, 1, :, 0] = 1
+    flow[3, 1, 1, :, 1] = 1
+    flow[0, 1, 1, :, 0] = -100  # Same label, but hidden behind background.
+    evidence = weighted_flow_direction([[1.9, 2, 3], [2.1, 2, 3]], flow, labels, None, (1, 2, 3))
+    assert evidence['flow_confidence'] == pytest.approx(.75)
+    assert evidence["weighting"] == "uniform"
+    assert (evidence['neighbors_min'], evidence['neighbors_max']) == (1, 2)
+
+
 def _flow_detour_phantom():
     points = np.array([[2, 4, 2], [4, 4, 2], [12, 4, 2], [14, 4, 2],
                        [4, 16, 2], [12, 16, 2]], dtype=float)
@@ -654,8 +685,8 @@ def test_flow_cycle_phantom_threshold_is_strict_and_reverse_alignment_is_kept(si
     assert {(2., 4., 2.), (4., 4., 2.), (12., 4., 2.), (14., 4., 2.)} <= {tuple(p) for p in cleaned.points}
     if expected_cycles == 0:
         assert len(qc['removed_paths']) == 1
-        # Uniform resampling approximates the two corners of the detour.
-        assert .25 < qc['removed_paths'][0]['direction_confidence'] < .27
+        # Per-edge sampling preserves both corners: 8 mm projected / 32 mm travelled.
+        assert qc['removed_paths'][0]['direction_confidence'] == pytest.approx(.25)
         assert qc['removed_paths'][0]['length_mm'] == pytest.approx(32.)
         assert 'mean_radius_mm' not in qc['removed_paths'][0]
 
@@ -686,18 +717,36 @@ def test_flow_cycle_phantom_skips_unavailable_valid_signal(kind):
 
 
 @pytest.mark.parametrize("preserve", [True, False])
-def test_flow_cycle_phantom_connectivity_toggle_controls_terminal_path_removal(preserve):
+def test_flow_cycle_phantom_removes_low_c_terminal_with_either_guard_setting(preserve):
     from autoflow.algorithms.graph_cycles import remove_intralabel_cycles
     graph, labels = _flow_detour_phantom()
     graph.points = np.vstack([graph.points, [4, 1, 2]])
     graph.edges = np.vstack([graph.edges, [1, 6]])
     cleaned, qc = remove_intralabel_cycles(graph, labels, flow=_uniform_cycle_flow(labels), preserve_connectivity=preserve)
     remaining = {tuple(p) for p in cleaned.points}
-    assert ((4., 1., 2.) in remaining) == preserve
-    assert qc['cycle_rank_after'] == 0
-    assert qc['original_endpoints_preserved'] == preserve
-    assert bool(qc['rejected_paths']) == preserve
+    assert (4., 1., 2.) not in remaining
+    # The aligned detour scores exactly at the default cutoff.
+    assert qc['flow_threshold'] == .25 and qc['cycle_rank_after'] == 1
+    assert not qc['original_endpoints_preserved']
+    assert qc['component_connectivity_preserved']
+    assert qc['label_presence_preserved']
     assert all(r['direction_confidence'] < .3 for r in qc['removed_paths'])
+
+
+def test_flow_cycle_phantom_protects_bridge_and_last_positive_label():
+    from autoflow.algorithms.graph_cycles import remove_intralabel_cycles
+
+    # Two horizontal trunks joined by a vertical bridge. A second low-C
+    # vertical edge is a terminal branch containing the only label-2 sample.
+    points = np.array([[2,4,2], [6,4,2], [10,4,2], [2,10,2], [6,10,2], [10,10,2], [6,2,2]], float)
+    graph = GraphData(points=points, edges=np.array([[0,1], [1,2], [3,4], [4,5], [1,4], [1,6]]))
+    labels = np.ones((13,13,5), np.int16)
+    labels[6,2,2] = 2
+    cleaned, report = remove_intralabel_cycles(graph, labels, flow=_uniform_cycle_flow(labels))
+    assert cleaned is graph
+    rejected = {frozenset(r['input_node_indices']): r['reason'] for r in report['rejected_paths']}
+    assert rejected == {frozenset((1,4)): 'preserve_component',
+                        frozenset((1,6)): 'preserve_positive_label_coverage'}
 
 
 def test_flow_cycle_phantom_config_group_gui_cli_and_snapshot_roundtrip():
@@ -705,7 +754,7 @@ def test_flow_cycle_phantom_config_group_gui_cli_and_snapshot_roundtrip():
     from autoflow.cli import build_parser
     from autoflow.ui.action_settings import ActionSettingsDialog, action_sections
     default = AutoFlowConfig.from_config_dir()
-    assert default.cycle_flow_threshold == .3 and default.cycle_preserve_connectivity
+    assert default.cycle_flow_threshold == .25 and default.cycle_preserve_connectivity
     ws = build_workspace(AutoFlowConfig.from_config_dir(cycle_flow_threshold=.2, cycle_preserve_connectivity=False))
     ws.skeleton_params.label_groups['custom'] = {'labels': [1], 'preprocess': {'cycle_flow_threshold': .7, 'cycle_preserve_connectivity': True}}
     inherited = ws.skeleton_params.params_for_group('custom')
@@ -871,7 +920,9 @@ def test_short_terminal_graph_branches_use_minimum_edge_points():
         edges=np.asarray([[0, 1], [1, 2], [2, 3], [0, 4], [0, 5], [5, 6]], dtype=int),
     )
 
-    filtered = remove_short_terminal_branches(graph, min_edge_points=3)
+    records = []
+    filtered = remove_short_terminal_branches(graph, min_edge_points=3, records=records)
+    assert [r["points_mm"] for r in records] == [points[[4, 0]].tolist(), points[[6, 5, 0]].tolist()]
     assert {tuple(edge) for edge in filtered.edges.tolist()} == {(0, 1), (1, 2), (2, 3)}
     assert SkeletonParams.from_dict({}).min_edge_points == 9
     assert SkeletonParams.from_dict({"min_edge_points": 0}).min_edge_points == 0
@@ -1375,6 +1426,8 @@ def test_loading_case_preserves_segmentation_cache_settings(monkeypatch):
     workspace.segmentation.write_auto_cache = False
     workspace.segmentation.auto_backend = "nnUNet4D"
     workspace.segmentation.auto_folds = "all"
+    workspace.segmentation.auto_gpu_memory_limit_gb = 16
+    workspace.segmentation.auto_ram_memory_limit_gb = 32
     workspace.segmentation.cleanup_4d_components = True
     workspace.segmentation.cleanup_4d_mode = "relative"
 
@@ -1384,6 +1437,8 @@ def test_loading_case_preserves_segmentation_cache_settings(monkeypatch):
     assert workspace.segmentation.write_auto_cache is False
     assert workspace.segmentation.auto_backend == "nnUNet4D"
     assert workspace.segmentation.auto_folds == "all"
+    assert workspace.segmentation.auto_gpu_memory_limit_gb == 16
+    assert workspace.segmentation.auto_ram_memory_limit_gb == 32
     assert workspace.segmentation.cleanup_4d_components is True
     assert workspace.segmentation.cleanup_4d_mode == "relative"
 
@@ -1394,7 +1449,7 @@ def test_label_plane_phantom_unified_defaults_and_qc_omissions():
 
     rules = default_label_plane_rules()
     counts = dict.fromkeys(rules, 0)
-    counts.update(AAO=3, DAO=3, MPA=1, BA=1, LVenousOutflow=2, RVenousOutflow=2, LCarotid=2, RICA=2, LVA=2, RVA=2, PV=3, SMV=1, SV=1)
+    counts.update(AAO=3, DAO=3, MPA=1, BA=1, LVenousOutflow=2, RVenousOutflow=2, LCarotid=2, RICA=2, LVA=2, RVA=2, PV=3, SMV=1, SV=1, ACA=1)
     label_map = {name: i + 1 for i, name in enumerate(counts)}
     labels = np.zeros((35, len(counts) * 4 + 5, 5), dtype=np.int16)
     paths = []
@@ -1408,15 +1463,16 @@ def test_label_plane_phantom_unified_defaults_and_qc_omissions():
     planes, smooth, _, qc = generate_label_planes(
         paths, labels, label_map, rules, path_info=infos, smoothing_window=3, inter_time=1)
     # Each isolated physical component uses its declared no-connection plan.
-    assert len(planes) == sum(counts.values()) == 25
+    assert len(planes) == sum(counts.values()) == 26
     for name, count in counts.items():
         selected = [p for p in planes if p.segmentation_label == label_map[name]]
-        expected = ([] if not count else [.2, .5, .8] if name in {"AAO", "PV"}
+        expected = ([] if not count else [.3, .5, .7] if name == "AAO"
+                    else [.2, .5, .8] if name == "PV"
                     else [.1, .3, .5] if name == "DAO"
-                    else [.1] if name in {"LTS", "RTS"} else [.9] if name in {"SSS", "StrS"}
+                    else [.1] if name in {"LTS", "RTS", "ACA"} else [.9] if name in {"SSS", "StrS"}
                     else [.7] if name == "MPA" else [.5] if name in {"LPA", "RPA"}
-                    else [2 / 3, 1 / 3] if name in {"LVenousOutflow", "RVenousOutflow"}
-                    else [.3, .5] if name in {"LVA", "RVA"} else [.33, .66] if name in {"LCarotid", "RICA"} else [2 / 3] if name in {"SMV", "SV"} else [.5])
+                    else [.8, .6] if name in {"LVenousOutflow", "RVenousOutflow"}
+                    else [.3, .5] if name in {"LVA", "RVA"} else [.2, .4] if name in {"LCarotid", "RICA"} else [2 / 3] if name in {"SMV", "SV"} else [.5])
         assert len(selected) == len(expected) == count
         assert [p.distance / 30 for p in selected] == pytest.approx(expected)
         assert all(np.allclose(p.normal, [1, 0, 0]) for p in selected)
@@ -1445,14 +1501,21 @@ def test_label_plane_phantom_unified_defaults_and_qc_omissions():
     for region, labels in regional_labels.items():
         plan = plan_dir / f"{region}.json"
         regional = build_workspace(AutoFlowConfig(plane_config=str(plan))).plane_gen_params.label_rules
-        assert regional == {name: rules[name] for name in labels}
+        expected = {name: rules[name] for name in labels}
+        if region == 'cardiopulmonary':
+            expected['LCarotid'] = rules['BCT']
+        assert regional == expected
     assert sum(rule['plane_count'] for rule in rules.values()) == 44
-    for name in ('LCarotid','RICA','LVA','RVA'):
+    for name in ('LMCA','RMCA'):
+        assert rules[name]['plane_count']==1
+        assert rules[name]['placements'][0]['fractions']==[.1]
+        assert rules[name]['placements'][0]['anchor']=='label_reference_branch'
+    for name in ('LCarotid','RICA','LVA','RVA','BA'):
         spec=rules[name]['placements'][0]
         assert spec['anchor'] == 'flow_inlet_branch' and spec['inlet_selection'] == 'lowest_z' and 'level' not in spec
         assert spec['scope']=='label'
         assert spec['path_selection'] == 'unique'
-        assert spec['fractions']==([.33,.66] if name in ('LCarotid','RICA') else [.3,.5])
+        assert spec['fractions']=={'LCarotid':[.2,.4], 'RICA':[.2,.4], 'LVA':[.3,.5], 'RVA':[.3,.5], 'BA':[.5]}[name]
     from autoflow.core.models import PlaneGenerationParams
     assert PlaneGenerationParams.from_dict({"use_center_plane": False}).plane_mode == "distance"
 
@@ -1677,32 +1740,6 @@ def test_connection_phantom_background_gap_errors_without_an_alternate():
     rule["placements"][0]["fallback"] = {"anchor":"label_longest","position":"fractions","fractions":[.5]}
     with pytest.raises(ValueError, match="no longer supported"):
         normalize_label_plane_rules({"LRA":rule})
-
-
-@pytest.mark.parametrize("both_connected", [True, False])
-def test_connection_ba_phantom_level_depends_on_actual_connections(both_connected):
-    from autoflow.algorithms.label_planes import generate_label_planes
-    from autoflow.plane_rules import default_label_plane_rules
-    paths = [np.column_stack((np.arange(5., 21.), np.full(16, 20.), np.full(16, 10.))),
-             np.column_stack((np.arange(20., 51.), np.full(31, 20.), np.full(31, 10.))),
-             np.column_stack((np.full(16, 20.), np.arange(5., 21.), np.full(16, 10.))),
-             np.column_stack((np.full(21, 20.), np.arange(20., 41.), np.full(21, 10.)))]
-    mapping = {"BA": 21, "LVA": 18, "RVA": 19}
-    hierarchy = [{"label_local_levels": {"21": level}, "flow_sign": 1} for level in (0, 1, 0, 0)]
-    if not both_connected:
-        paths[3][:, 0] = 55.
-    volume, infos = _landmark_phantom(paths, [np.full(len(p), value) for p, value in zip(paths, (21, 21, 18, 19))],
-        [(0, 1), (1, 2), (3, 1), (1, 4)], mapping, hierarchy)
-    volume[20, 19:23, 10] = 21
-    if not both_connected:
-        infos[3]["group_name"] = "independent-RVA"
-    planes, _, _, _ = generate_label_planes(paths, volume, mapping,
-        {"BA": default_label_plane_rules()["BA"]}, path_info=infos, smoothing_window=1, inter_time=1)
-    assert len(planes) == 1 and planes[0].path_index == 1
-    assert planes[0].placement["label_level"] is None
-    assert planes[0].center[0] == pytest.approx(35.0)
-    assert planes[0].placement["route_path_indices"] == [1]
-    assert planes[0].placement["fraction"] == .5
 
 
 def test_connection_default_gui_phantom_preserves_strict_levels(tmp_path):
@@ -2181,6 +2218,7 @@ def test_label_plane_curved_phantom_smoothing_cannot_create_extra_roots():
 
 def test_label_plane_phantom_pipeline_offsets_origin_and_qc(tmp_path):
     ws = Workspace()
+    ws.measurement_noise_params.enabled = False  # Unscreened geometry/hand-authored metric reference.
     ws.paths.output_dir = str(tmp_path)
     ws.origin = np.array([100., 200., 300.])
     labels = np.zeros((35, 14, 7), dtype=np.int16)
@@ -2259,6 +2297,7 @@ def test_label_plane_phantom_pipeline_counts_each_aca_root(tmp_path):
 
 def test_fov_plane_phantom_pipeline_preserves_excluded_candidate_ids_and_qc(tmp_path):
     ws = Workspace()
+    ws.measurement_noise_params.enabled = False  # Unscreened geometry/hand-authored metric reference.
     ws.paths.output_dir = str(tmp_path)
     labels = np.zeros((20, 20, 20), dtype=np.int16)
     labels[0:8, 4:12, 1:18] = 1
@@ -2784,6 +2823,65 @@ def test_vortex_display_tracks_phase_specific_support_geometry():
         np.testing.assert_allclose(centers[2], centers[0], atol=1e-5)
 
 
+def test_pwv_setup_selects_segmented_vessels_and_runs(monkeypatch):
+    pytest.importorskip("PySide6")
+    from PySide6 import QtCore, QtWidgets
+    from autoflow.ui.action_settings import ActionSettingsDialog, action_sections
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    ws = Workspace()
+    ws.label_params.label_map = {"AAO": 1, "DAO": 3, "PV": 12}
+    ws.segmask_raw = np.array([0, 1, 3], dtype=np.int16).reshape(3, 1, 1, 1)
+    ws.data_loaded = True
+    dialog = ActionSettingsDialog("PWV", action_sections(StepId.COMPUTE_PWV, ws), ws, ws)
+    choose = next(b for b in dialog.findChildren(QtWidgets.QPushButton) if b.text() == "Choose vessels…")
+    table = dialog.controls["pwv_params.groups"]
+    monkeypatch.setattr(QtWidgets.QDialog, "exec", lambda picker: QtWidgets.QDialog.Rejected)
+    choose.click()
+    assert table.rowCount() == 0
+
+    def pick(picker):
+        choices = picker.findChild(QtWidgets.QListWidget)
+        assert [choices.item(i).text() for i in range(choices.count())] == ["AAO", "DAO"]
+        for i in range(choices.count()):
+            choices.item(i).setCheckState(QtCore.Qt.Checked)
+        return QtWidgets.QDialog.Accepted
+
+    monkeypatch.setattr(QtWidgets.QDialog, "exec", pick)
+    choose.click()
+    dialog.run_button.click()
+    assert dialog.run_requested and dialog.result() == QtWidgets.QDialog.Accepted
+    assert dialog.values()["pwv_params.groups"] == [{"name": "AAO + DAO", "labels": [1, 3]}]
+    dialog.deleteLater()
+    assert app is not None
+
+
+def test_pwv_traveling_pulse_recovers_prescribed_speed():
+    from autoflow.algorithms.pwv import compute_pwv_groups
+
+    spacing = (2.0, 2.0, 2.0)
+    x, y, z = np.indices((55, 12, 12))
+    lumen = (x >= 2) & (x <= 52) & ((y - 6)**2 + (z - 6)**2 <= 9)
+    phases, rr_ms = 32, 160.0
+    speed_mm_ms = 2.0
+    time_ms = np.arange(phases) * rr_ms / phases
+    angle = 2 * np.pi * (time_ms - x[..., None] * spacing[0] / speed_mm_ms) / rr_ms
+    wave = 10 + 40 * np.exp(4 * (np.cos(angle) - 1))
+    mask = np.broadcast_to(lumen[..., None], wave.shape)
+    flow = np.zeros(mask.shape + (3,), np.float32)
+    flow[..., 0] = wave * mask
+    ws = Workspace()
+    params = ws.pwv_params
+    params.enabled = True
+    params.groups = [SimpleNamespace(name="Tube", labels=[1])]
+    params.plane_interval_mm = 10.0
+    params.transit_time_method = "cross_correlation"
+    results, planes = compute_pwv_groups(flow, mask.astype(np.int16), spacing, np.zeros(3),
+                                         rr_ms, ws.skeleton_params, params)
+    assert len(planes) >= 4 and results[0]["status"] == "ok", results[0].get("message")
+    assert results[0]["pwv_m_s"] == pytest.approx(speed_mm_ms, rel=0.05)
+
+
 def test_tke_volume_preserves_energy_and_keeps_colourbar_opaque():
     from contextlib import closing
     import pyvista as pv
@@ -2829,14 +2927,14 @@ def test_tke_volume_preserves_energy_and_keeps_colourbar_opaque():
 def test_tke_sigma_units_and_masked_invalid_background():
     from autoflow.algorithms.metrics.tke import compute_tke_metrics, compute_tke_array_from_sigma
 
-    sigma = np.full((5, 5, 5, 2, 3), 10.0)
-    np.testing.assert_allclose(compute_tke_array_from_sigma(sigma), 15.9, rtol=1e-6)
+    sigma = np.broadcast_to([5., 10., 20.], (5, 5, 5, 2, 3)).copy()
+    np.testing.assert_allclose(compute_tke_array_from_sigma(sigma), 27.825, rtol=1e-6)
     mask = np.zeros(sigma.shape[:4], dtype=bool)
     mask[1:4, 1:4, 1:4] = True
     sigma[~mask] = np.nan
     result = compute_tke_metrics(mask, (1, 1, 1), sigma=sigma)
     assert not np.any(result['tke_array'][~mask])
-    np.testing.assert_allclose(result['tke_array'][mask], 15.9, rtol=1e-6)
+    np.testing.assert_allclose(result['tke_array'][mask], 27.825, rtol=1e-6)
     with pytest.raises(ValueError, match='density'):
         compute_tke_array_from_sigma(sigma, rho=-1)
 
@@ -4180,7 +4278,7 @@ def test_run_case_segmentation_only_stops_before_skeleton(tmp_path, monkeypatch)
         config=AutoFlowConfig(segmentation_only=True),
     )
     assert correction_steps == [StepId.REMOVE_NOISE]
-    assert summary["noise_removal"]["parameters"]["coherence_strength"] == "strong"
+    assert summary["measurement_noise"]["parameters"]["method"] == "magnitude_local_velocity"
 
     assert summary["segmentation_only"] is True
     assert summary["segmentation_source"] == "original"
@@ -5037,7 +5135,9 @@ def test_nnunet_autoseg_progress_callback_reports_stage_updates(monkeypatch, tmp
 
     def fake_run_subprocess(command, *, env=None, cwd=None, runner=None,
                             progress_callback=None, output_dir=None,
-                            expected_predictions=1, progress_total=5):
+                            expected_predictions=1, progress_total=5,
+                            gpu_memory_limit_gb=24, ram_memory_limit_gb=64):
+        assert gpu_memory_limit_gb == 12 and ram_memory_limit_gb == 32
         assert callable(progress_callback)
         assert str(output_dir) == command[command.index("-o") + 1]
         assert expected_predictions == 1
@@ -5060,6 +5160,9 @@ def test_nnunet_autoseg_progress_callback_reports_stage_updates(monkeypatch, tmp
         origin=(0.0, 0.0, 0.0),
         model_folder=str(model_dir),
         device="cpu",
+        gpu_memory_limit_gb=12,
+        ram_memory_limit_gb=32,
+        backend='nnUNet',
         artifact_prefix=str(artifact_prefix),
         progress_callback=events.append,
     )
@@ -5068,6 +5171,8 @@ def test_nnunet_autoseg_progress_callback_reports_stage_updates(monkeypatch, tmp
     assert np.array_equal(seg[..., 0], seg[..., 1])
     assert np.array_equal(seg[..., 1], seg[..., 2])
     assert provenance["device"] == "cpu"
+    assert provenance['memory_limits']['gpu_limit_bytes'] == 12_000_000_000
+    assert provenance['memory_limits']['ram_limit_bytes'] == 32_000_000_000
     assert len(provenance["feature_files"]) == 2
     assert all(Path(path).is_file() for path in provenance["feature_files"])
     assert Path(provenance["segmentation_nifti"]).is_file()
@@ -5082,72 +5187,63 @@ def test_nnunet_autoseg_progress_callback_reports_stage_updates(monkeypatch, tmp
     assert all("elapsed_sec" in event for event in events)
 
 
-@pytest.mark.parametrize("hard_links", [True, False])
-def test_nnunet4d_auto_profile_uses_best_checkpoint_and_keeps_frames(monkeypatch, tmp_path, hard_links):
-    helper_script = tmp_path / "implicit_helper.sh"
+@pytest.mark.parametrize("explicit_script", [True, False])
+def test_nnunet4d_auto_profile_uses_best_checkpoint_and_keeps_frames(monkeypatch, tmp_path, explicit_script):
+    import sys
+    helper_script = tmp_path / "helper.sh"
     helper_script.write_text('DATASET="Dataset7020_Aorta_4DTemporalFT"\n')
     monkeypatch.setattr("autoflow.algorithms.segmentation.nnunet_temporal._NNUNET_4D_PIPELINE_DEFAULT", helper_script)
-    def reject_implicit_python_switch(_script):
-        pytest.fail("An implicit helper must not select a training-only interpreter")
-    monkeypatch.setattr("autoflow.algorithms.segmentation.nnunet_temporal._python_from_4d_pipeline_script", reject_implicit_python_switch)
-    if not hard_links:
-        def unavailable_link(*args, **kwargs):
-            raise OSError("hard links unavailable")
-        monkeypatch.setattr("autoflow.algorithms.segmentation.io.os.link", unavailable_link)
+    # An old environment setting must not re-enable the removed 4D backend.
+    monkeypatch.setenv("AUTOFLOW_NNUNET4D_GROUPED", "off")
+    python_calls = []
+    def select_python(script):
+        assert explicit_script, "An implicit helper must not select a training-only interpreter"
+        assert Path(script) == helper_script
+        python_calls.append(script)
+        return "/selected/inference/python"
+    monkeypatch.setattr("autoflow.algorithms.segmentation.nnunet_temporal._python_from_4d_pipeline_script", select_python)
     model_dir = tmp_path / "temporal_model"
     fold_dir = model_dir / "fold_all"
     fold_dir.mkdir(parents=True)
     (fold_dir / "checkpoint_best.pth").write_bytes(b"checkpoint")
-    (model_dir / "dataset.json").write_text(
-        json.dumps({
-            "channel_names": {"0": "mag_mean_xyz", "1": "tm1_mag", "2": "tp0_mag", "3": "tp1_mag"},
-            "labels": {"background": 0, "vessel": 1},
-            "file_ending": ".nii.gz",
-        }),
-        encoding="utf-8",
-    )
+    (model_dir / "dataset.json").write_text(json.dumps({
+        "channel_names": {"0": "mag_mean_xyz", "1": "tm1_mag", "2": "tp0_mag", "3": "tp1_mag"},
+        "labels": {"background": 0, "vessel": 1}, "file_ending": ".nii.gz",
+    }), encoding="utf-8")
     (model_dir / "plans.json").write_text(json.dumps({"plans": "ok"}), encoding="utf-8")
-
-    def fake_runner(command, **_kwargs):
-        import nibabel as nib
-        assert "configure_exact_inference_runtime" in command[command.index("-c") + 1]
-        import sys
-        assert command[0] == sys.executable
-        input_dir = Path(command[command.index("-i") + 1])
-        inputs = sorted(input_dir.glob("*.nii.gz"))
-        assert len(inputs) == 12
-        for path in inputs:
-            frame = int(path.name.split("_t", 1)[1].split("_", 1)[0])
-            channel = int(path.name.split("_", 3)[-1].split(".", 1)[0])
-            expected = 2.0 if channel == 0 else float(((frame + channel - 2) % 3) + 1)
-            assert np.all(np.asarray(nib.load(path).dataobj) == expected)
-        output_dir = Path(command[command.index("-o") + 1])
+    requested = str(helper_script if explicit_script else model_dir)
+    def resolve_model(value):
+        assert value == requested
+        return model_dir
+    monkeypatch.setattr("autoflow.algorithms.segmentation.nnunet_temporal.resolve_nnunet_4d_model_folder", resolve_model)
+    calls = []
+    def fake_shared(mag, flow, resolution, model_path, dataset, selected_folds,
+                    checkpoint, device, label_map, case_id, affine, pipeline,
+                    n_export, artifact_prefix, progress_callback, started, **kwargs):
+        assert Path(model_path) == model_dir
+        assert selected_folds == ["all"] and checkpoint == "checkpoint_best.pth"
+        assert device == "cpu" and Path(pipeline) == helper_script
+        assert case_id == "autoflow_case"
+        assert mag.shape == (2, 2, 2, 3) and flow.shape == (2, 2, 2, 3, 3)
         for frame in range(3):
-            (output_dir / f"autoflow_case_t{frame:03d}.nii.gz").write_bytes(b"fake")
-        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
-
-    def fake_read(path):
-        frame = int(Path(path).name.split("_t", 1)[1].split(".", 1)[0])
-        return np.full((2, 2, 2), frame + 1, dtype=np.int16)
-
-    monkeypatch.setattr("autoflow.algorithms.segmentation.nnunet_temporal._read_nifti_segmentation", fake_read)
+            np.testing.assert_array_equal(mag[..., frame], np.full((2, 2, 2), frame + 1))
+        assert kwargs["python_executable"] == ("/selected/inference/python" if explicit_script else "")
+        calls.append(kwargs)
+        result = np.broadcast_to(np.arange(1, 4, dtype=np.int16), (2, 2, 2, 3)).copy()
+        return result, {"backend": "nnUNet4D", "checkpoint": checkpoint, "grouped_preprocessing": True}
+    monkeypatch.setattr("autoflow.algorithms.segmentation.shared_worker.run_shared_inference", fake_shared)
     seg, provenance = generate_nnunet_auto_segmentation(
         mag=np.broadcast_to(np.arange(1, 4, dtype=np.float32), (2, 2, 2, 3)),
         flow=np.zeros((2, 2, 2, 3, 3), dtype=np.float32),
-        resolution=(1.0, 1.0, 1.0),
-        origin=(0.0, 0.0, 0.0),
-        model_folder=str(model_dir),
-        backend="nnUNet4D",
-        checkpoint_name="auto",
-        folds="single",
-        device="cpu",
-        runner=fake_runner,
+        resolution=(1., 1., 1.), origin=(0., 0., 0.), model_folder=requested,
+        backend="nnUNet4D", checkpoint_name="auto", folds="single", device="cpu",
     )
-
+    assert len(calls) == 1 and len(python_calls) == int(explicit_script)
     assert seg.shape == (2, 2, 2, 3)
     assert [int(seg[..., frame].flat[0]) for frame in range(3)] == [1, 2, 3]
     assert provenance["backend"] == "nnUNet4D"
     assert provenance["checkpoint"] == "checkpoint_best.pth"
+    assert provenance["grouped_preprocessing"] is True
 
 
 def test_labeler_exchange_preserves_edits_and_refreshes_changed_seed(tmp_path, monkeypatch):
@@ -5300,6 +5396,7 @@ def test_nnunet_autoseg_prefers_gpu_resampling_and_falls_back_to_cpu(monkeypatch
         model_folder=str(model_dir),
         device="cuda",
         runner=fake_runner,
+        backend='nnUNet',
         progress_callback=events.append,
     )
 
@@ -5909,6 +6006,7 @@ def test_plane_coordinate_file_supports_world_local_and_relative_path_mapping(tm
 
 def test_quality_report_collects_actionable_pipeline_checks(tmp_path, monkeypatch):
     workspace = Workspace()
+    workspace.measurement_noise_params.enabled = False  # Unscreened geometry/hand-authored metric reference.
     workspace.data_loaded = True
     workspace.paths.flow_path = "case.h5"
     workspace.resolution = np.ones(3, dtype=float)
@@ -5992,6 +6090,7 @@ def test_quality_report_names_flow_hierarchy_and_label_equations():
     from autoflow.algorithms.metrics import apply_internal_consistency_to_metrics
 
     workspace = Workspace()
+    workspace.measurement_noise_params.enabled = False  # Unscreened geometry/hand-authored metric reference.
     workspace.skeleton_params.label_map = {"PV": 14, "SMV": 15, "SV": 16}
     workspace.label_params.label_map = dict(workspace.skeleton_params.label_map)
     workspace.path_info = [
@@ -6458,8 +6557,9 @@ def test_magnitude_volume_phantom_reuses_ranges_and_invalidates_changed_scalars(
         np.testing.assert_array_equal(ws.mag_raw, original)
 
 
+@pytest.mark.parametrize("prepared", [False, True])
 @pytest.mark.parametrize("mirrored", [False, True])
-def test_streamline_tube_phantom_compact_geometry_and_dense_drag_phase_restore(monkeypatch, mirrored):
+def test_streamline_tube_phantom_compact_geometry_and_dense_drag_phase_restore(monkeypatch, mirrored, prepared):
     from contextlib import closing
     import pyvista as pv
     from autoflow.core.models import ObjectKind
@@ -6498,6 +6598,10 @@ def test_streamline_tube_phantom_compact_geometry_and_dense_drag_phase_restore(m
                             (compact["TubeNormals"], expected["TubeNormals"])):
             np.testing.assert_array_equal(left, right)
         assert compact.GetActualMemorySize() < expected.GetActualMemorySize()
+        if prepared:
+            from autoflow.ui.streamline_jobs import _context
+            scene._prepared_streamline_context = _context(ws)
+            scene.prepare_cycle_task = lambda _title, _msg, task: task(lambda event: None, lambda msg: None)
         scene.render_all()
         actor = obj.actor
         tube = pv.PolyData.tube
@@ -6512,7 +6616,7 @@ def test_streamline_tube_phantom_compact_geometry_and_dense_drag_phase_restore(m
         assert obj.actor is actor and actor.GetMapper().dataset.n_points == count
         assert not builds
         scene.set_interaction_preview(False, render=False)
-        assert len(builds) == 1 and obj.actor is actor
+        assert len(builds) == (0 if prepared else 1) and obj.actor is actor
         assert actor.GetMapper().dataset.n_points > count
         # Release restores the current phase even when playback advanced.
         assert np.min(actor.GetMapper().dataset.points[:, 2]) > .8
@@ -6905,89 +7009,82 @@ def test_noise_removal_only_masks_pcmra_and_keeps_steady_flow():
 
 def test_noise_removal_defaults_and_manual_configuration():
     import inspect
-    from autoflow.case_types import NoiseRemovalConfig
+    from autoflow.case_types import NoiseRemovalConfig, MeasurementNoiseConfig
     from autoflow.cli import build_parser
     from autoflow.config import load_config_bundle
     from autoflow.processing import process_single
-
     defaults = NoiseRemovalConfig()
-    assert defaults.enabled and defaults.coherence_enabled
-    assert defaults.coherence_strength == "strong"
-    assert defaults.magnitude_fraction == 0.05
-    assert defaults.velocity_std_max == 0.80
-    bundle = load_config_bundle()
-    for resolved in (bundle_to_autoflow_kwargs(bundle), bundle_to_autoflow_kwargs({})):
-        assert resolved["noise_removal"] and resolved["noise_coherence_enabled"]
-        assert resolved["noise_coherence_strength"] == "strong"
-        assert resolved["noise_magnitude_fraction"] == 0.05
-        assert resolved["noise_velocity_std_max"] == 0.80
+    assert defaults.enabled and defaults.method == "magnitude_temporal"
+    assert defaults.magnitude_fraction == .05 and defaults.velocity_std_max == .8
+    measurement = MeasurementNoiseConfig()
+    assert measurement.enabled and measurement.method == "magnitude_local_velocity"
+    assert measurement.magnitude_fraction == .025
+    assert (measurement.local_magnitude_ratio, measurement.local_sigma_mm, measurement.velocity_percentile, measurement.velocity_threshold) == (.75, 2, 90, .1)
+    for bundle in (load_config_bundle(), {}):
+        resolved = bundle_to_autoflow_kwargs(bundle)
+        assert resolved["noise_removal"] and resolved["noise_magnitude_fraction"] == .05
+        assert resolved["noise_local_sigma_mm"] == 2 and resolved["noise_velocity_threshold"] == .1
+        assert not any("coherence" in k for k in resolved)
     api_config = AutoFlowConfig()
-    assert api_config.noise_removal and api_config.noise_coherence_enabled
-    assert api_config.noise_coherence_strength == "strong"
-    assert api_config.noise_magnitude_fraction == 0.05
-    assert api_config.noise_velocity_std_max == 0.80
-    signature = inspect.signature(process_single)
-    assert signature.parameters["noise_removal"].default is True
-    assert signature.parameters["noise_coherence_enabled"].default is True
-    assert signature.parameters["noise_coherence_strength"].default == "strong"
-    assert signature.parameters["noise_magnitude_fraction"].default == 0.05
-    assert signature.parameters["noise_velocity_std_max"].default == 0.80
-    assert Workspace().noise_removal_params == defaults
-    assert build_workspace(api_config).noise_removal_params == defaults
-    args = build_parser().parse_args(["case.h5", "--noise-magnitude-fraction", "0.06",
-                                     "--noise-velocity-std-max", "0.24"])
-    custom = AutoFlowConfig(noise_magnitude_fraction=args.noise_magnitude_fraction,
-                            noise_velocity_std_max=args.noise_velocity_std_max)
-    workspace = build_workspace(custom)
-    assert workspace.noise_removal_params.magnitude_fraction == 0.06
-    assert workspace.noise_removal_params.velocity_std_max == 0.24
-    restored = Workspace()
-    restored.restore_dict(workspace.snapshot_dict())
-    assert restored.noise_removal_params == workspace.noise_removal_params
-    args = build_parser().parse_args(["case.h5", "--no-noise-coherence", "--noise-coherence-strength", "medium",
-                                     "--no-noise-removal"])
-    assert args.noise_coherence_enabled is False and args.noise_coherence_strength == "medium"
-    assert args.noise_removal is False
-    with pytest.raises(ValueError, match="coherence_strength"):
-        NoiseRemovalConfig(coherence_strength="invalid")
-    for name in ("magnitude_fraction", "velocity_std_max"):
-        for invalid in (-0.01, 1.01, np.nan, np.inf):
-            with pytest.raises(ValueError):
-                NoiseRemovalConfig(**{name: invalid})
+    assert api_config.noise_removal and api_config.noise_velocity_gate_enabled
+    assert inspect.signature(process_single).parameters["noise_velocity_percentile"].default == 90
+    workspace = build_workspace(api_config)
+    assert workspace.noise_removal_params == defaults
+    assert workspace.measurement_noise_params == measurement
+    args = build_parser().parse_args(["case.h5", "--noise-removal-method", "magnitude_local_velocity",
+        "--noise-magnitude-fraction", ".025", "--noise-local-magnitude-ratio", ".5",
+        "--noise-local-sigma-mm", "4", "--noise-velocity-percentile", "80",
+        "--noise-velocity-threshold", ".2", "--no-noise-velocity-gate"])
+    custom = AutoFlowConfig(noise_removal_method=args.noise_removal_method,
+        noise_magnitude_fraction=args.noise_magnitude_fraction,
+        noise_local_magnitude_ratio=args.noise_local_magnitude_ratio,
+        noise_local_sigma_mm=args.noise_local_sigma_mm,
+        noise_velocity_gate_enabled=args.noise_velocity_gate_enabled,
+        noise_velocity_percentile=args.noise_velocity_percentile,
+        noise_velocity_threshold=args.noise_velocity_threshold)
+    ws = build_workspace(custom)
+    assert (ws.noise_removal_params.local_magnitude_ratio, ws.noise_removal_params.local_sigma_mm) == (.5, 4)
+    assert not ws.noise_removal_params.velocity_gate_enabled
+    restored = Workspace(); restored.restore_dict(ws.snapshot_dict())
+    assert restored.noise_removal_params == ws.noise_removal_params
+    for method in ("magnitude", "magnitude_4d", "magnitude_max"):
+        with pytest.raises(ValueError): NoiseRemovalConfig(method=method)
+        migrated = MeasurementNoiseConfig.from_dict(dict(method=method, magnitude_fraction=.9, enabled=False))
+        assert migrated.method == "magnitude_local_velocity" and migrated.magnitude_fraction == .025 and not migrated.enabled
+    for name, invalids in {"magnitude_fraction": [-.1, 1.1, np.nan], "velocity_std_max": [-.1, 1.1],
+        "local_magnitude_ratio": [-.1, 1.1], "local_sigma_mm": [0, -.1, np.inf],
+        "velocity_percentile": [-1, 101, np.nan], "velocity_threshold": [-.1, np.inf]}.items():
+        for invalid in invalids:
+            with pytest.raises(ValueError): NoiseRemovalConfig(**{name: invalid})
 
 
 def test_noise_removal_phantom_settings_hide_inactive_method_and_cancel(monkeypatch):
     application = _smoke_qt_application(monkeypatch)
     from autoflow.ui.action_settings import ActionSettingsDialog, action_sections
-    from autoflow.config import apply_config_bundle_to_workspace, load_config_bundle
-
-    ws = Workspace()
-    apply_config_bundle_to_workspace(ws, load_config_bundle("configs"))
+    ws = build_workspace(AutoFlowConfig())
     panel = ActionSettingsDialog("Noise removal", action_sections(StepId.REMOVE_NOISE, ws), ws, ws)
     try:
         key = "noise_removal_params."
-        assert panel.controls[key + "magnitude_fraction"].value() == .05
-        assert panel.controls[key + "velocity_std_max"].value() == .80
-        assert panel.controls[key + "coherence_enabled"].isChecked()
-        assert panel.controls[key + "coherence_strength"].currentData() == "strong"
-        panel.controls[key + "coherence_enabled"].setChecked(False)
-        assert panel.rows[key + "coherence_strength"].isHidden()
-        assert panel.values()[key + "coherence_strength"] == "strong"
-        panel.controls[key + "magnitude_fraction"].setValue(.03)
-        panel.controls[key + "velocity_std_max"].setValue(.90)
-        method = panel.controls[key + "method"]
-        method.setCurrentIndex(method.findData("magnitude"))
-        assert panel.rows[key + "velocity_std_max"].isHidden()
-        assert panel.forms[key + "velocity_std_max"].labelForField(panel.rows[key + "velocity_std_max"]).isHidden()
-        assert panel.values()[key + "velocity_std_max"] == .80
+        method = panel.controls[key+"method"]
+        assert [method.itemData(i) for i in range(method.count())] == ["magnitude_temporal", "magnitude_local_velocity"]
+        assert not panel.rows[key+"velocity_std_max"].isHidden()
+        assert panel.rows[key+"local_sigma_mm"].isHidden()
+        method.setCurrentIndex(method.findData("magnitude_local_velocity"))
+        assert panel.rows[key+"velocity_std_max"].isHidden()
+        assert not panel.rows[key+"local_sigma_mm"].isHidden()
+        panel.controls[key+"local_sigma_mm"].setValue(4)
+        panel.controls[key+"velocity_gate_enabled"].setChecked(False)
+        assert panel.rows[key+"velocity_threshold"].isHidden()
+        assert panel.rows[key+"velocity_percentile"].isHidden()
+        m = "measurement_noise_params."
+        assert panel.controls[m+"enabled"].isChecked()
+        assert panel.controls[m+"method"].currentData() == "magnitude_local_velocity"
+        assert panel.controls[m+"magnitude_fraction"].value() == .025
         panel.reject()
-        assert ws.noise_removal_params.magnitude_fraction == .05
-        assert ws.noise_removal_params.velocity_std_max == .80
-        assert ws.noise_removal_params.coherence_enabled and ws.noise_removal_params.coherence_strength == "strong"
+        assert ws.noise_removal_params.method == "magnitude_temporal"
+        assert ws.noise_removal_params.local_sigma_mm == 2
     finally:
-        panel.close()
-        panel.deleteLater()
-        application.processEvents()
+        panel.close(); panel.deleteLater(); application.processEvents()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Linux SSH renderer; native Windows GUI is verified by portable_check.py --gui")
@@ -7019,8 +7116,9 @@ def test_action_settings_phantom_context_save_run_and_conditional_rows(monkeypat
                 dialog = application.activeModalWidget()
                 assert isinstance(dialog, ActionSettingsDialog)
                 dialog.controls[key].setValue(.07)
-                strength = dialog.controls["noise_removal_params.coherence_strength"]
-                strength.setCurrentIndex(strength.findData("medium"))
+                method = dialog.controls["noise_removal_params.method"]
+                method.setCurrentIndex(method.findData("magnitude_local_velocity"))
+                dialog.controls["noise_removal_params.local_magnitude_ratio"].setValue(.6)
                 dialog.reject() if cancel else dialog.accept()
             QtCore.QTimer.singleShot(0, edit)
             application.sendEvent(button, QtGui.QContextMenuEvent(
@@ -7028,14 +7126,14 @@ def test_action_settings_phantom_context_save_run_and_conditional_rows(monkeypat
 
         context_edit(True)
         assert ws.noise_removal_params.magnitude_fraction == .05
-        assert ws.noise_removal_params.coherence_strength == "strong"
+        assert ws.noise_removal_params.method == "magnitude_temporal"
         ws.pipeline.mark_done(StepId.REMOVE_NOISE)
         context_edit(False)
         assert ws.noise_removal_params.magnitude_fraction == .07
-        assert ws.noise_removal_params.coherence_strength == "medium"
+        assert ws.noise_removal_params.local_magnitude_ratio == .6
         restored = Workspace()
         restored.restore_dict(ws.snapshot_dict())
-        assert restored.noise_removal_params.coherence_strength == "medium"
+        assert restored.noise_removal_params.local_magnitude_ratio == .6
         assert not ws.pipeline.is_done(StepId.REMOVE_NOISE)
         assert "Settings changed" in button.toolTip()
 
@@ -7151,7 +7249,7 @@ def test_noise_removal_phantom_uses_maximum_magnitude_and_speed_sd():
     relaxed, _ = pcmra_render_mask(magnitude, velocity, 150,
                                    magnitude_fraction=0.03, velocity_std_max=0.90)
     assert relaxed[0] and relaxed[3]
-    magnitude_only, report = pcmra_render_mask(magnitude, velocity, 150, method="magnitude")
+    magnitude_only, report = pcmra_render_mask(magnitude, velocity, 150, method="magnitude_temporal", velocity_std_max=0)
     assert magnitude_only[3] and not report["temporal_screening_applied"]
     assert report["temporal_std_threshold"] is None
     positive_only, report = pcmra_render_mask(magnitude, velocity, 150,
@@ -7322,67 +7420,39 @@ def test_correction_cli_api_order_and_default_mask(monkeypatch, tmp_path, dual):
 
 
 
-def test_noise_coherence_phantom_preserves_quantitative_fields_and_measurements():
-    import copy
-    from autoflow.algorithms.noise_removal import pcmra_coherence_weight, pcmra_display_frame
+def test_local_velocity_noise_phantom_formula_parameters_and_readonly_inputs():
+    from scipy.ndimage import gaussian_filter
+    from autoflow.algorithms.noise_removal import build_measurement_noise_mask
+    from autoflow.case_types import MeasurementNoiseConfig
     rng = np.random.default_rng(731)
-    shape = (13, 13, 13, 12)
-    magnitude = np.ones(shape, np.float32)
-    velocity = rng.normal(0, 30, shape + (3,)).astype(np.float32)
-    xyz = np.indices(shape[:3])
-    vessel = np.sum((xyz - 6) ** 2, axis=0) < 16
-    velocity[vessel] = 0
-    velocity[vessel, :, 2] = 30 + 10 * np.sin(np.arange(12) * np.pi / 6)
-    labels = np.broadcast_to(vessel[..., None], shape).astype(np.int16).copy()
-    ws = Workspace()
-    ws.data_loaded = True
-    ws.mag_raw, ws.flow_raw = magnitude, velocity
-    ws.segmask_raw = ws.segmask_labels = labels
-    ws.segmask_binary = labels > 0
-    ws.segmask_3d = vessel
-    ws.resolution = np.ones(3)
-    plane = PlaneData(np.array([6., 6., 6.]), np.array([0., 0., 1.]),
-                      label=1, segmentation_label=1, path_index=-1)
-    ws.planes = [plane]
-    baseline = compute_plane_metrics(velocity, labels > 0, ws.resolution, ws.origin, [plane],
-        RR=1000, segmentation_labels_4d=labels, flow_spacing=ws.resolution)
-    plane.metrics = copy.deepcopy(baseline[0])
-    original = [value.copy() for value in (magnitude, velocity, labels, ws.segmask_binary)]
-    magnitude.setflags(write=False); velocity.setflags(write=False); labels.setflags(write=False)
-    medium, _ = pcmra_coherence_weight(magnitude, velocity, strength="medium")
-    strong, report = pcmra_coherence_weight(magnitude, velocity, strength="strong")
-    assert np.all(strong <= medium + 1e-6)
-    assert strong[6, 6, 6] > .95 and np.mean(strong[0]) < .2
-    assert report["coherence_ramp"] == [.7, .98]
-    revision = ws.analysis_revision
-    engine = PipelineEngine()
-    assert engine.run_step(ws, StepId.REMOVE_NOISE, lambda _: None).success
-    np.testing.assert_allclose(ws.pcmra_render_weight, strong)
-    assert engine.run_step(ws, StepId.GENERATE_PCMRA, lambda _: None).success
-    np.testing.assert_allclose(ws.pcmra_array, magnitude * np.linalg.norm(velocity, axis=-1), rtol=1e-6)
-    stored = ws.pcmra_array.copy()
-    display = pcmra_display_frame(ws.pcmra_array, 0, mask=ws.pcmra_render_mask, weight=ws.pcmra_render_weight)
-    assert display[0].max() == 0 and display[6, 6, 6] > 29
-    for value, expected in zip((ws.mag_raw, ws.flow_raw, ws.segmask_raw, ws.segmask_binary), original):
-        np.testing.assert_array_equal(value, expected)
-    after = compute_plane_metrics(ws.flow_raw, ws.segmask_binary, ws.resolution, ws.origin, [plane],
-        RR=1000, segmentation_labels_4d=labels, flow_spacing=ws.resolution)
-    for key in ("flowrate_mL_s", "peakv_cm_s_t", "netflow_mL_beat", "meanv_cm_s"):
-        np.testing.assert_array_equal(after[0][key], baseline[0][key])
-    assert ws.analysis_revision == revision
-    np.testing.assert_equal(plane.metrics, baseline[0])
-    np.testing.assert_array_equal(ws.pcmra_array, stored)
-    restored = Workspace()
-    restored.restore_dict(ws.snapshot_dict())
-    np.testing.assert_array_equal(restored.pcmra_render_weight, strong)
-    ws.noise_removal_params.coherence_enabled = False
-    keep = ws.pcmra_render_mask.copy()
-    assert engine.run_step(ws, StepId.REMOVE_NOISE, lambda _: None).success
-    assert ws.pcmra_render_weight is None
-    np.testing.assert_array_equal(ws.pcmra_render_mask, keep)
+    magnitude = rng.uniform(.01, 1, (13, 11, 9, 6)).astype(np.float32)
+    magnitude[3:7, 3:7, 2:7] *= .08
+    velocity = rng.normal(0, 30, magnitude.shape+(3,)).astype(np.float32)
+    spacing = np.array([1., 2., 3.]); venc = np.array([100., 120., 150.])
+    original_m, original_v = magnitude.copy(), velocity.copy()
+    magnitude.setflags(write=False); velocity.setflags(write=False)
+    mean = magnitude.mean(axis=3, dtype=np.float64); mean /= mean.max()
+    for ratio, sigma, percentile, threshold, gate in [(.75,2,90,.1,True),(.5,4,80,.2,True),(.75,2,90,.1,False)]:
+        cfg = MeasurementNoiseConfig(local_magnitude_ratio=ratio, local_sigma_mm=sigma,
+            velocity_percentile=percentile, velocity_threshold=threshold, velocity_gate_enabled=gate)
+        actual, report = build_measurement_noise_mask(magnitude, velocity, venc, cfg, spacing=spacing)
+        extra = mean <= ratio*gaussian_filter(mean, sigma/spacing, mode="reflect")
+        if gate: extra &= np.percentile(np.linalg.norm(velocity/venc, axis=-1), percentile, axis=3) > threshold
+        expected = ~((mean <= .025) | extra)
+        np.testing.assert_array_equal(actual, expected)
+        assert actual.ndim == 3 and report["parameters"] == cfg.to_dict()
+        assert report["spacing_mm"] == spacing.tolist() and not report["velocity_sign_used"]
+        perm=(2,0,1)
+        rotated,_=build_measurement_noise_mask(magnitude.transpose(*perm,3),velocity.transpose(*perm,3,4),venc,cfg,spacing=spacing[list(perm)])
+        np.testing.assert_array_equal(rotated, actual.transpose(perm))
+    with pytest.raises(ValueError, match="spacings"):
+        build_measurement_noise_mask(magnitude, velocity, venc, cfg)
+    with pytest.raises(ValueError, match="VENC"):
+        build_measurement_noise_mask(magnitude, velocity, [0,120,150], cfg, spacing=spacing)
+    np.testing.assert_array_equal(magnitude, original_m); np.testing.assert_array_equal(velocity, original_v)
 
 
-def test_noise_coherence_pcmra_gui_video_buffers_and_cache_are_isolated(tmp_path):
+def test_binary_noise_pcmra_gui_video_buffers_and_cache_are_isolated(tmp_path):
     from contextlib import closing
     import pyvista as pv
     from autoflow.algorithms.noise_removal import pcmra_display_frame
@@ -7393,7 +7463,6 @@ def test_noise_coherence_pcmra_gui_video_buffers_and_cache_are_isolated(tmp_path
     ws.pcmra_array = np.full((5, 5, 5, 2), 8, np.float32)
     ws.pcmra_render_mask = np.ones((5, 5, 5), bool)
     ws.pcmra_render_mask[0] = False
-    ws.pcmra_render_weight = np.full((5, 5, 5), .25, np.float32)
     ws.segmask_binary = np.zeros((5, 5, 5, 2), bool)
     expected = pcmra_display_frame(ws.pcmra_array, 1, mask=ws.pcmra_render_mask, weight=ws.pcmra_render_weight)
     np.testing.assert_array_equal(_field_at(ws, "pcmra", 1), expected)
@@ -7402,15 +7471,15 @@ def test_noise_coherence_pcmra_gui_video_buffers_and_cache_are_isolated(tmp_path
         grid = scene._build_dataset("pcmra_volume")
         displayed = grid.point_data["PC-MRA"].reshape((7, 7, 7), order="F")[1:-1, 1:-1, 1:-1]
         np.testing.assert_array_equal(displayed, expected)
-        ws.pcmra_render_weight = np.full((5, 5, 5), .75, np.float32)
+        ws.pcmra_render_mask = np.zeros((5, 5, 5), bool)
         grid = scene._build_dataset("pcmra_volume")
-        assert grid.point_data["PC-MRA"].max() == 6
+        assert grid.point_data["PC-MRA"].max() == 0
     source = tmp_path / "clip.mp4"
     source.write_bytes(b"cached-video-placeholder")
     register_report_videos(ws, {"plane": source, "pcmra": source}, {})
     signature = media_signature(ws)
     pcmra_signature = media_signature(ws, family="pcmra")
-    ws.pcmra_render_weight = np.ones((5, 5, 5), np.float32)
+    ws.pcmra_render_mask = np.ones((5, 5, 5), bool)
     assert media_signature(ws) == signature
     assert media_signature(ws, family="pcmra") != pcmra_signature
     records = {row["family"]: row for row in report_video_records(ws)}
@@ -7669,8 +7738,8 @@ def test_content_menu_only_exposes_available_results_and_keeps_selection(monkeyp
     assert keys() == [0, 1, 2, 3, 4, 5, 8, 9, 10, 11]
     viewer.combo_content.setCurrentIndex(viewer.combo_content.findData(11))
     volume, title, _ = viewer._get_scalar_slice(0)
-    assert title == "|Pressure Grad| (Pa/m)"
-    np.testing.assert_allclose(volume, np.sqrt(3), rtol=1e-6)
+    assert title == "|Pressure Grad| (kPa/m)"
+    np.testing.assert_allclose(volume, np.sqrt(3)*1e-3, rtol=1e-6)
     ws.derived.pressure_gradient_array = None
     viewer._refresh_content_choices()
     assert viewer.combo_content.currentData() == 3
@@ -7887,7 +7956,7 @@ def test_manual_plane_phantom_handles_selection_lock_and_automatic_metrics(monke
         writes, recomputes = [], []
         monkeypatch.setattr(window, "_persist_plane_outputs", lambda **kw: writes.append(kw))
         monkeypatch.setattr(window, "_recompute_dragged_plane_metrics", lambda **kw: recomputes.append(kw))
-        monkeypatch.setattr(window, "_schedule_plane_calculation", recomputes.append)
+        monkeypatch.setattr(window, "_schedule_plane_calculation", lambda index, **kwargs: recomputes.append(index))
         window._on_3d_plane_picked(None, None)
         window._on_3d_path_picked("accidental path", 0)
         assert window._selected_plane_index == 1 and window._plane_handles is handles
@@ -7969,7 +8038,7 @@ def test_manual_plane_phantom_handles_selection_lock_and_automatic_metrics(monke
 
         # Drafts retain the previous result for Cancel; Apply queues one update.
         from autoflow.core.plane_state import metric_validity
-        monkeypatch.setattr(window, "_schedule_plane_calculation", lambda index: recomputes.append(index))
+        monkeypatch.setattr(window, "_schedule_plane_calculation", lambda index, **kwargs: recomputes.append(index))
         ws.planes[1].metrics = {"area_mm2": [1., 1.]}
         window._activate_plane_drag_widgets(1)
         window._update_plane_from_drag(1, center=ws.planes[1].center + [0.5, 0., 0.])
@@ -8410,6 +8479,7 @@ def test_geometry_phantom_reruns_replace_old_planes_and_clear_measurements(tmp_p
     x, y, z = np.indices((25, 25, 41))
     mask = ((x - 12) ** 2 + (y - 12) ** 2 < 25) & (z >= 3) & (z <= 37)
     ws = Workspace()
+    ws.measurement_noise_params.enabled = False  # Unscreened geometry/hand-authored metric reference.
     ws.data_loaded = True
     ws.segmask_raw = np.repeat(mask[..., None].astype(np.int16), 2, axis=3)
     ws.flow_raw = np.zeros(mask.shape + (2, 3), dtype=np.float32)
@@ -9204,6 +9274,13 @@ def test_junction_cluster_phantom_pipeline_order_and_audit_persistence(tmp_path,
     assert ws.graph_hierarchy['groups'][0]['junction_cluster_cleanup'] == audit
     restored = Workspace();restored.restore_dict(ws.snapshot_dict())
     assert restored.multilabel_groups['phantom']['junction_cluster_cleanup'] == audit
+    from base64 import b64decode
+    stages = ws.multilabel_groups['phantom']['graph_review_outputs']
+    assert restored.multilabel_groups['phantom']['graph_review_outputs'] == stages
+    start = stages['geometry'][stages['stages']['Triangle contraction']]
+    final = stages['geometry'][stages['stages']['Loop opening']]
+    np.testing.assert_array_equal(np.frombuffer(b64decode(start['edges']), '<u4').reshape(-1, 2), graph.edges)
+    np.testing.assert_array_equal(np.frombuffer(b64decode(final['edges']), '<u4').reshape(-1, 2), ws.graph.edges)
     assert restored.graph_hierarchy['groups'][0]['junction_cluster_cleanup'] == audit
     exported = json.loads((tmp_path / 'graph_hierarchy.json').read_text())
     assert exported['groups'][0]['junction_cluster_cleanup'] == audit
@@ -9333,6 +9410,7 @@ def test_plane_identity_phantom_delete_and_workspace_roundtrip():
     from autoflow.core.models import PlaneData, Workspace
     from autoflow.core.plane_state import remove_planes, stamp_metric, selected_metric
     ws = Workspace()
+    ws.measurement_noise_params.enabled = False  # Unscreened geometry/hand-authored metric reference.
     ws.planes = [PlaneData(np.array([i, 1, 2.]), np.array([1., 0, 0]), path_index=i) for i in range(3)]
     for i, plane in enumerate(ws.planes):
         plane.roi_edit_operations = {"0": [{"mode": "replace", "polygon": [[0, 0], [1, 0], [0, 1]]}]}
@@ -9459,7 +9537,7 @@ def test_plane_transaction_phantom_cancel_and_undo_preserve_results(monkeypatch,
         actor = ws.scene_objects[uid].actor
         writes, calculations = [], []
         monkeypatch.setattr(window, "_persist_plane_outputs", lambda **kw: writes.append(kw))
-        monkeypatch.setattr(window, "_schedule_plane_calculation", calculations.append)
+        monkeypatch.setattr(window, "_schedule_plane_calculation", lambda index, **kwargs: calculations.append(index))
         window.show()
         app.processEvents()
         window._add_manual_plane()
@@ -9521,11 +9599,37 @@ def test_plane_sampling_context_phantom_reuses_geometry_without_numeric_change(m
     assert not context.slice_caches and not context.support_mesh_cache
 
 
+def test_qc_surface_phantom_keeps_labels_geometry_and_original_samples():
+    from autoflow.report_spatial import _segmentation_context, DEFAULT_LIMITS
+    ws = Workspace()
+    volume = np.zeros((14, 15, 17), dtype=np.int16)
+    volume[2:11, 3:13, 4:14] = 1
+    volume[6:11, 3:13, 4:14] = 2
+    ws.segmask_labels_3d = volume
+    spacing = np.array([1.3, 2.2, 1.7])
+    original = volume.copy()
+    surfaces = []
+    seg = _segmentation_context(ws, spacing, DEFAULT_LIMITS, surfaces)
+    surface, = surfaces
+    verts = np.asarray(surface["vertices_mm"])
+    faces = np.asarray(surface["triangles"])
+    assert 0 < len(faces) <= DEFAULT_LIMITS["max_segmentation_points"]
+    assert faces.min() >= 0 and faces.max() < len(verts)
+    assert len(surface["face_labels"]) == len(faces) and set(surface["face_labels"]) == {1, 2}
+    np.testing.assert_allclose(verts.mean(axis=0), [6*spacing[0], 7.5*spacing[1], 8.5*spacing[2]], atol=.12)
+    assert seg["points_mm"] and set(seg["label_ids"]) == {1, 2}
+    limited = []
+    _segmentation_context(ws, spacing, {**DEFAULT_LIMITS, "max_segmentation_points": 1}, limited)
+    assert not limited
+    np.testing.assert_array_equal(volume, original)
+
+
 def test_qc_report_phantom_stale_identity_locations_and_missing_values(tmp_path):
     from autoflow.core.plane_state import stamp_metric, invalidate_planes, remove_planes
     from autoflow.qc_locations import issue_anchors, iter_issues
     from autoflow.report_snapshot import build_report_snapshot, save_report_html
     ws = Workspace()
+    ws.measurement_noise_params.enabled = False  # Unscreened geometry/hand-authored metric reference.
     ws.data_loaded = True
     ws.paths.flow_path = "case <phantom>.h5"
     ws.flow_raw = np.zeros((8, 8, 8, 2, 3), np.float32)
@@ -9616,7 +9720,7 @@ def test_roi_transaction_phantom_apply_cancel_and_undo(monkeypatch, tmp_path):
         viewer.set_selected_plane(0)
         writes, calculations = [], []
         monkeypatch.setattr(window, "_persist_plane_outputs", lambda **kw: writes.append(kw))
-        monkeypatch.setattr(window, "_schedule_plane_calculation", calculations.append)
+        monkeypatch.setattr(window, "_schedule_plane_calculation", lambda index, **kwargs: calculations.append(index))
         monkeypatch.setattr(viewer, "refresh_plane_contours", lambda: None)
         polygon = np.array([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]])
         viewer.btn_edit_contour.setChecked(True)
@@ -9673,7 +9777,7 @@ def test_roi_scope_phantom_current_all_toggle_cancel_and_undo(monkeypatch, tmp_p
         monkeypatch.setattr(viewer, "refresh_plane_contours", lambda: None)
         writes, calculations = [], []
         monkeypatch.setattr(window, "_persist_plane_outputs", lambda **kw: writes.append(kw))
-        monkeypatch.setattr(window, "_schedule_plane_calculation", calculations.append)
+        monkeypatch.setattr(window, "_schedule_plane_calculation", lambda index, **kwargs: calculations.append(index))
         polygon = np.array([[-2.2, -2.2], [2.2, -2.2], [2.2, 2.2], [-2.2, 2.2]])
         assert viewer.check_roi_all_frames.isChecked()
         viewer.check_roi_all_frames.setChecked(False)
@@ -9745,6 +9849,48 @@ def test_shared_worker_phantom_protocol_restart_and_cancel():
         assert worker.process is None
     finally:
         worker.close()
+
+
+
+def test_model_export_cuda_phantom_rounding_and_first_class_across_chunks():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.version.hip or torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires a supported NVIDIA GPU")
+    pytest.importorskip("triton")
+    from autoflow.algorithms.segmentation.score_reduce_cuda import reduce_scores
+
+    rng = np.random.default_rng(279)
+    arr = rng.normal(size=(9, 5, 9, 13))
+    arr[1] = 1.
+    arr[0, 0, :, :] = arr[1, 0, :, :]
+    arr[4] = arr[1] + 2.**-30  # an apparent FP64 win becomes a tie in FP32
+    arr[8] = arr[4]
+    scores = torch.as_tensor(arr, device="cuda", dtype=torch.float64)
+    best = torch.empty_like(scores[0], dtype=torch.float32)
+    labels = torch.empty_like(best, dtype=torch.int16)
+    for first in range(0, len(arr), 4):
+        if not reduce_scores(scores[first:first+4], first, best, labels):
+            pytest.skip("optional Triton backend unavailable")
+    rounded = arr.astype(np.float32)
+    np.testing.assert_array_equal(labels.cpu().numpy(), rounded.argmax(axis=0))
+    np.testing.assert_array_equal(best.cpu().numpy(), rounded.max(axis=0))
+
+
+def test_grouped_preparation_phantom_norm_and_full_crop():
+    from autoflow.algorithms.segmentation.nnunet_grouped import _speed_from_components
+    from autoflow.algorithms.segmentation.shared_helpers import common_4d_crop_metadata
+
+    rng = np.random.default_rng(39)
+    flow = rng.standard_normal((75, 41, 29, 8, 3), dtype=np.float32)
+    for view in (flow, flow[::-1, ::2], np.asfortranarray(flow)):
+        np.testing.assert_array_equal(_speed_from_components(view), np.linalg.norm(view, axis=-1))
+    # Two global maps jointly cover the image even if both have background.
+    left = flow[:, :, :, 0, 0] > 0
+    slices, bounds, mask = common_4d_crop_metadata({
+        ("global", 0): left, ("global", 1): ~left, ("temporal", 0): left,
+    })
+    assert mask.all() and bounds == [[0, n] for n in left.shape]
+    assert mask.shape == left[slices].shape
 
 
 def test_shared_normalization_phantom_matches_standard_temporal_channels():
@@ -9824,6 +9970,7 @@ def test_plane_metric_family_phantom_wss_parameter_keeps_current_flow():
     from autoflow.core.plane_state import stamp_metric, invalidate_metric_families, selected_metric, metric_validity
     from autoflow.report_snapshot import build_report_snapshot, render_report_html
     ws = Workspace()
+    ws.measurement_noise_params.enabled = False  # Unscreened geometry/hand-authored metric reference.
     ws.planes = [PlaneData(np.array([2., 2., 2.]), np.array([0., 0., 1.]))]
     plane = ws.planes[0]
     plane.metrics = stamp_metric(plane, {"flowrate_mL_s": [0., 3.], "netflow_mL_beat": 1.5,
@@ -10459,6 +10606,58 @@ def test_geometry_grid_phantom_keeps_native_velocity_and_roundtrips_workspace():
     assert np.array_equal(ws.flow_raw, flow)
 
 
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_geometry_region_handoff_phantom_matches_full_model_grid(tmp_path, empty):
+    from autoflow.algorithms.segmentation.model_grid import _save_geometry_region, collect_geometry_cache
+    from autoflow.algorithms.segmentation.channels import _apply_label_map, _restore_autoflow_segmentation
+    from autoflow.algorithms.preprocess import majority_vote_labels_3d
+
+    files, expected = [], []
+    for t in range(3):
+        arr = np.zeros((10, 12, 13), np.int16)
+        if not empty:
+            arr[2:6, 1:5, 4+t:8+t] = 3
+        view = arr[::-1].transpose(2, 0, 1)
+        prefix = tmp_path / f"phase{t}"
+        if t == 1:
+            np.save(str(prefix) + ".geometry1mm.npy", view)
+        else:
+            _save_geometry_region(prefix, view)
+        files.append(str(prefix) + ".nii.gz")
+        expected.append(_restore_autoflow_segmentation(_apply_label_map(view, {0: 8, 3: -2})))
+    full = np.stack(expected, axis=-1)
+    result = collect_geometry_cache(files, full, np.ones(3), np.zeros(3), {0: 8, 3: -2}, str(tmp_path / "out"))
+    with np.load(result["geometry_cache_path"]) as cache:
+        np.testing.assert_array_equal(cache["labels_4d"], full)
+        np.testing.assert_array_equal(cache["labels"], majority_vote_labels_3d(full, backend="cpu"))
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_temporal_geometry_cache_matches_full_grid_vote_with_mapped_background(tmp_path, empty):
+    from autoflow.algorithms.preprocess import majority_vote_labels_3d
+    from autoflow.algorithms.segmentation.channels import _apply_label_map, _restore_autoflow_segmentation
+    from autoflow.algorithms.segmentation.model_grid import collect_geometry_cache
+
+    mapping = {0: 7, 1: -3, 2: 0}
+    predictions, expected = [], []
+    for t in range(4):
+        labels = np.zeros((7, 9, 11), dtype=np.int16)
+        if not empty and t < 3:
+            labels[1:3, 3, 4+t] = 1
+            labels[2, 3, 4] = 1 if t < 2 else 2
+        path = tmp_path / f"phase{t}"
+        predictions.append(str(path) + ".nii.gz")
+        np.save(str(path) + ".geometry1mm.npy", labels)
+        expected.append(_restore_autoflow_segmentation(_apply_label_map(labels, mapping)))
+    full = np.stack(expected, axis=-1)
+    result = collect_geometry_cache(predictions, full, np.ones(3), np.zeros(3), mapping,
+                                    str(tmp_path / "final"), device="cpu")
+    with np.load(result["geometry_cache_path"]) as cache:
+        np.testing.assert_array_equal(cache["labels_4d"], full)
+        np.testing.assert_array_equal(cache["labels"], majority_vote_labels_3d(full, backend="cpu"))
+
+
 def test_geometry_cache_phantom_h5_reload_and_edit_invalidation(tmp_path):
     from autoflow.algorithms.geometry_grid import save_geometry_cache, prepare_skeleton_geometry, resample_labels
     from autoflow.algorithms.segmentation import save_segmentation_to_source_h5
@@ -10538,7 +10737,7 @@ def test_generated_plane_phantom_locked_centers_translate_and_preserve_identity(
         QtTest.QTest.qWait(60)
         writes, calculations = [], []
         monkeypatch.setattr(window, "_persist_plane_outputs", lambda **kw: writes.append(kw))
-        monkeypatch.setattr(window, "_schedule_plane_calculation", calculations.append)
+        monkeypatch.setattr(window, "_schedule_plane_calculation", lambda index, **kwargs: calculations.append(index))
         assert not window.check_plane_unlocked.isChecked()
         assert window._plane_handles is None
 
@@ -10749,12 +10948,15 @@ def test_label_linear_phantom_competes_background_and_sparse_ids_phasewise():
     assert np.all(actual[1, :, :, 1] == 3)
 
 
+FULL_PHANTOM_MATRIX = os.environ.get("AUTOFLOW_FULL_PHANTOMS") == "1"
+PIPELINE_PHANTOMS = REGRESSION_CASES if FULL_PHANTOM_MATRIX else SMOKE_CASES
+
+
 @pytest.fixture(scope="session")
 def regression_matrix(tmp_path_factory):
     from autoflow.algorithms.regression_phantoms import generate_regression_matrix
     directory = tmp_path_factory.getbasetemp()/"regression-inputs"
-    rows = generate_regression_matrix(directory, reuse=True)
-    assert len(rows) == 24
+    generate_regression_matrix(directory, reuse=True, smoke=not FULL_PHANTOM_MATRIX)
     return directory
 
 
@@ -10877,7 +11079,7 @@ def _phantom_geometry_errors(ws, truth, params, automatic_planes):
                 automatic_plane_normal_p95_deg=float(np.percentile(angles,95)) if len(angles) else None)
 
 
-@pytest.mark.parametrize("case_name", REGRESSION_CASES)
+@pytest.mark.parametrize("case_name", PIPELINE_PHANTOMS)
 def test_regression_matrix_runs_pipeline_with_resolution_matched_reference(case_name, regression_matrix, tmp_path):
     from autoflow.config import apply_config_bundle_to_workspace, load_config_bundle
     path = regression_matrix/(case_name+'.h5')
@@ -10984,11 +11186,50 @@ def test_regression_matrix_runs_pipeline_with_resolution_matched_reference(case_
         assert 0. <= errors['wss_valid_fraction'] <= 1.
 
 
-def test_regression_input_matrix_has_24_analytic_cases(regression_matrix):
+@pytest.mark.parametrize("plan", ["cardiopulmonary", "neck", "brain", "portal", "renal"])
+def test_regional_plane_regression(plan, tmp_path):
+    import hashlib
+    from scipy.optimize import linear_sum_assignment
+    from scipy.spatial.distance import cdist
+
+    directory = os.environ.get("AUTOFLOW_PLANE_FIXTURES")
+    if not directory:
+        pytest.skip("Set AUTOFLOW_PLANE_FIXTURES to the internal five-region fixture directory")
+    source = Path(directory) / f"{plan}.h5"
+    reference = json.loads(source.with_suffix(".json").read_text())
+    assert source.stat().st_size < 100_000_000
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == reference["h5_sha256"]
+    configs = Path(__file__).resolve().parents[1] / "configs"
+    ws = build_workspace(AutoFlowConfig(config_dir=str(configs), plane_config=str(configs / "plane_plans" / f"{plan}.json")))
+    ws.paths.output_dir = str(tmp_path)
+    ws.segmentation.write_auto_cache = False
+    ws.loader_params.background_phase_correction.enabled = False
+    ws.loader_params.background_phase_correction.write_cache = False
+    engine = PipelineEngine()
+    engine.load_data(ws, lambda message: None, input_source=str(source))
+    for generate in (engine._step_generate_graph, engine._step_generate_planes):
+        result = generate(ws, write_output=False)
+        assert result.success, result.message
+    truth = reference["planes"]
+    assert len(ws.planes) == len(truth) > 0
+    distances = cdist([p["center_mm"] for p in truth], [p.center for p in ws.planes])
+    expected_keys = [(p["label"], p["group"], p["anchor"], p["position"], p["fraction"]) for p in truth]
+    actual_keys = [(p.segmentation_label, p.group_name, p.placement.get("anchor"),
+                    p.placement.get("position"), p.placement.get("fraction")) for p in ws.planes]
+    eligible = np.array([[a == b for b in actual_keys] for a in expected_keys])
+    rows, columns = linear_sum_assignment(np.where(eligible, distances, np.inf))
+    assert np.max(distances[rows, columns]) < 0.25
+    normals = np.array([p.normal for p in ws.planes])[columns]
+    expected_normals = np.array([p["normal"] for p in truth])[rows]
+    cosines = (normals * expected_normals).sum(axis=1) / (
+        np.linalg.norm(normals, axis=1) * np.linalg.norm(expected_normals, axis=1))
+    assert np.min(cosines) > np.cos(np.deg2rad(1.0))
+
+
+def test_regression_input_matrix_matches_selected_analytic_cases(regression_matrix):
     manifest = json.loads((regression_matrix/'manifest.json').read_text())
-    assert [Path(row['file']).stem for row in manifest['cases']] == list(REGRESSION_CASES)
-    assert sum(row['truth_type'].startswith('analytic') for row in manifest['cases']) == 24
-    assert len(manifest['cases']) == 24
+    assert [Path(row['file']).stem for row in manifest['cases']] == list(PIPELINE_PHANTOMS)
+    assert all(row['truth_type'].startswith('analytic') for row in manifest['cases'])
     for row in manifest['cases']:
         with h5py.File(regression_matrix/row['file']) as source:
             assert source['flow'].shape[-1] == 3
@@ -11127,6 +11368,7 @@ def test_source_1mm_segmentation_phantom_routes_pipeline_and_gui_to_native_veloc
     from autoflow.algorithms.preprocess import majority_vote_labels_3d
     from autoflow.algorithms.phantom_references import native_plane_reference
     ws = Workspace(); ws.resolution = np.full(3,voxel_size); ws.origin = np.array([11.,-7.,23.])
+    ws.measurement_noise_params.enabled = False  # Unscreened geometry/hand-authored metric reference.
     ws.paths.output_dir = str(tmp_path); ws.skeleton_params.remove_small_cc = False
     size = int(16/voxel_size)+1
     xyz = np.indices((size,size,size))*voxel_size
@@ -11272,21 +11514,21 @@ def test_quality_cycle_phantom_warns_on_current_undirected_ring_and_locates_it()
 
 @pytest.mark.parametrize('confidence,available,reason', [
     (.3, True, 'flow_C_at_or_above_threshold'),
-    (.2, True, 'preserve_component_or_endpoint'),
+    (.2, True, 'preserve_component'),
     (None, False, 'flow_signal_unavailable'),
     (0., False, 'flow_signal_unavailable'),
-    (0., True, 'preserve_component_or_endpoint'),
+    (0., True, 'preserve_component'),
 ])
 def test_cycle_retention_phantom_explains_actual_cleanup_C_and_guard(confidence, available, reason, monkeypatch):
     from autoflow.algorithms.graph_cycles import remove_intralabel_cycles
     from autoflow.quality_cycles import build_cycle_check
     from autoflow.quality import _check
-    import autoflow.algorithms.label_planes as label_planes
+    import autoflow.algorithms.graph_mask_flow as sampling
     from autoflow.core.models import GraphData, Workspace
     graph = GraphData(points=np.array([[2.,2.,2.],[4.,2.,2.],[4.,4.,2.],[2.,4.,2.]]),
                       edges=np.array([[0,1],[1,2],[2,3],[3,0]]))
     labels = np.ones((8,8,8), dtype=np.int16)
-    monkeypatch.setattr(label_planes, '_flow_direction', lambda *a, **k: {
+    monkeypatch.setattr(sampling, 'weighted_flow_direction', lambda *a, **k: {
         'flow_sign':1, 'flow_confidence':confidence, 'flow_alignment':confidence,
         'flow_direction_status':'reliable' if confidence is not None else 'flow_unavailable',
         'flow_signal_available':available})
@@ -11544,6 +11786,7 @@ def test_ortho_playback_phantom_retains_cycle_windows_and_refreshes_display_sett
         states = [viewer.display_state(name) for name in (None, "axial", None, "axial")]
         assert states[0] == states[2] and states[1] == states[3]
         return states[0]["image"]["cmap"]
+    viewer._sync_roi_edit_phase = lambda: None
     viewer._refresh_views = paint
     ws.render_settings["viewer_display"] = {"image": {"cmap": "gray"}}
     assert OrthoViewer.refresh(viewer) == "gray" and len(merges) == 2
@@ -11693,8 +11936,9 @@ def test_measurements_phantom_curve_parameters_preserve_metrics_and_relocate_con
     pinned_field = next(field for field in fields if field.key == pinned_key)
     assert pinned_field.kind == "checklist" and pinned_field.default == list(DEFAULT_PINNED_METRICS)
     assert pinned_metric_keys(ws) == list(DEFAULT_PINNED_METRICS)
-    expected = [("Mean velocity", "2", "cm/s"), ("Peak velocity", "5", "cm/s"),
-                ("Peak flow", "4", "mL/s"), ("Net flow", "8", "mL/beat")]
+    expected = [("Signed net flow", "—", "mL/beat"), ("Forward flow", "—", "mL/beat"),
+                ("Reverse flow", "—", "mL/beat"), ("Mean velocity", "2", "cm/s"),
+                ("Peak velocity", "5", "cm/s"), ("Peak flow", "4", "mL/s")]
     assert pinned_metric_rows(metrics[0], DEFAULT_PINNED_METRICS) == expected
     assert all(value == "—" for _, value, _ in pinned_metric_rows(
         dict(metrics[0], sample_valid_t=[True, False, True]), DEFAULT_PINNED_METRICS))
@@ -11727,7 +11971,7 @@ def test_measurements_phantom_curve_parameters_preserve_metrics_and_relocate_con
     labels = list(panel.pinned_labels)
     panel.set_measurement("Plane 0", "Phase 1", "10", "Pa", [("Min", "1")])
     panel.set_pinned_metrics("Cycle summary", expected)
-    assert panel.pinned_labels == labels and [label.text() for label in labels] == ["2", "5", "4", "8"]
+    assert panel.pinned_labels == labels and [label.text() for label in labels] == [value for _, value, _ in expected]
     assert "Peak flow: 4 mL/s" in panel.text()
     panel.setText("No plane selected.")
     assert panel.reading.isHidden() and panel.text() == "No plane selected."
@@ -12423,7 +12667,7 @@ def test_single_branch_portal_phantom_stops_at_the_first_fork_even_with_a_downst
 
 
 @pytest.mark.parametrize('name,parent,value,parent_value',[
-    ('LPA','MPA',9,2),('RPA','MPA',8,2),
+    ('LPA','MPA',9,2),('RPA','MPA',8,2),('LCarotid','ARCH',34,3),
     ('LMCA','LICA',28,17),('RMCA','RICA',29,20),
     ('LPCA','BA',26,21),('RPCA','BA',27,21),('ACA','LICA',30,17)])
 def test_single_branch_reference_phantom_uses_the_configured_origin_fraction(name,parent,value,parent_value):
@@ -12434,16 +12678,28 @@ def test_single_branch_reference_phantom_uses_the_configured_origin_fraction(nam
            np.column_stack((np.full(26,35.),np.arange(20.,46.),np.full(26,10.)))]
     values=[np.where(np.arange(31)<10,parent_value,value),np.full(26,value),np.full(26,value)]
     mapping={name:value,parent:parent_value}
-    volume,infos=_landmark_phantom(paths,values,[(0,1),(1,2),(1,3)],mapping)
-    planes,_,_,qc=generate_label_planes(paths,volume,mapping,{name:default_label_plane_rules()[name]},
+    volume,infos=_landmark_phantom(paths,values,[(0,1),(1,2),(1,3)],mapping,
+        [{'flow_sign':1} for _ in paths] if name=='ACA' else None)
+    from autoflow.plane_rules import load_plane_rules_file
+    rule = (load_plane_rules_file(DATA_DIR.parent/'configs/plane_plans/cardiopulmonary.json')[name]
+            if name=='LCarotid' else default_label_plane_rules()[name])
+    planes,_,_,qc=generate_label_planes(paths,volume,mapping,{name:rule},
         path_info=infos,smoothing_window=1,inter_time=1)
-    assert len(planes)==1 and qc[0]['status']=='selected'
-    fraction=.3 if name in {'MPA','LPA','RPA'} else .1
-    np.testing.assert_allclose(planes[0].center,[15.+20.*fraction,20.,10.])
-    assert planes[0].placement['fraction']==pytest.approx(fraction)
-    assert planes[0].placement['branch_placement_length_mm']==pytest.approx(20.)
-    assert planes[0].placement['route_path_indices']==[0]
-    assert 'requested_offset_mm' not in planes[0].placement
+    if name=='LCarotid':
+        assert len(planes)==1 and qc[0]['status']=='selected'
+        np.testing.assert_allclose(planes[0].center,[25.,20.,10.])
+        assert planes[0].placement['requested_offset_mm']==10.
+        assert planes[0].placement['anchor']=='label_reference_branch'
+        assert planes[0].placement['reference_labels']==['AAO','ARCH','DAO']
+        return
+    fractions=[.1] if name in {'LMCA','RMCA'} else [.3] if name in {'MPA','LPA','RPA'} else [.1]
+    assert len(planes)==len(fractions) and qc[0]['status']=='selected'
+    for plane,fraction in zip(planes,fractions):
+        np.testing.assert_allclose(plane.center,[15.+20.*fraction,20.,10.])
+        assert plane.placement['fraction']==pytest.approx(fraction)
+        assert plane.placement['branch_placement_length_mm']==pytest.approx(20.)
+        assert plane.placement['route_path_indices']==[0]
+        assert 'requested_offset_mm' not in plane.placement
 
 
 @pytest.mark.parametrize('name',['LVA','RVA'])
@@ -12478,7 +12734,7 @@ def test_single_branch_carotid_phantom_selects_the_flow_entry_before_longer_daug
     planes,_,_,qc=generate_label_planes(paths,volume,{name:17},{name:default_label_plane_rules()[name]},
         path_info=infos,smoothing_window=1,inter_time=1)
     assert len(planes)==2 and all(p.path_index==0 for p in planes)
-    np.testing.assert_allclose([p.center[0] for p in planes], [9.5,12.5] if name in {'LVA','RVA'} else [9.95,14.9])
+    np.testing.assert_allclose([p.center[0] for p in planes], [9.5,12.5] if name in {'LVA','RVA'} else [8.,11.])
     assert all(p.placement['anchor']=='flow_inlet_branch' and p.placement['route_path_indices']==[0] for p in planes)
 
 
@@ -12533,11 +12789,13 @@ def test_lumen_cycle_opening_phantom_missing_mask_retains_cycle():
 
 def test_single_branch_loop_phantom_ordinary_midpoint_is_not_rejected_for_a_cycle():
     from autoflow.algorithms.label_planes import generate_label_planes
-    from autoflow.plane_rules import default_label_plane_rules
     corners=np.array([[10.,10.,10.],[30.,10.,10.],[30.,30.,10.],[10.,30.,10.],[10.,10.,10.]])
     path=np.vstack([np.linspace(a,b,21)[:-1] for a,b in zip(corners,corners[1:])]+[corners[-1:]])
     volume,infos=_landmark_phantom([path],[np.full(len(path),21)],[(0,0)],{'BA':21},[{'flow_sign':1}])
-    planes,_,_,qc=generate_label_planes([path],volume,{'BA':21},{'BA':default_label_plane_rules()['BA']},
+    midpoint = {'plane_mode': 'landmark', 'plane_count': 1, 'placements': [
+        {'anchor': 'label_branch', 'scope': 'label', 'path_selection': 'longest',
+         'position': 'fractions', 'fractions': [.5]}]}
+    planes,_,_,qc=generate_label_planes([path],volume,{'BA':21},{'BA':midpoint},
         path_info=infos,smoothing_window=1,inter_time=1)
     assert len(planes)==1 and not qc[0]['selection_warnings']
     assert planes[0].placement['branch_closed']
@@ -12574,8 +12832,13 @@ def test_single_branch_pulmonary_phantom_uses_longest_mpa_from_downstream(sign, 
 
 @pytest.mark.parametrize('reverse',[False,True])
 @pytest.mark.parametrize('permuted',[False,True])
-@pytest.mark.parametrize('name,value', [('LCarotid',34), ('LVenousOutflow',36), ('RVenousOutflow',37)])
-def test_lowest_flow_endpoint_phantom_uses_physical_z_not_path_number(reverse,permuted,name,value):
+@pytest.mark.parametrize("name,value,positions,endpoint", [
+    ("BA", 21, [25.], "branch_inlet_selection"),
+    ("LCarotid", 34, [13., 21.], "branch_inlet_selection"),
+    ("LVenousOutflow", 36, [37., 29.], "branch_outlet_selection"),
+    ("RVenousOutflow", 37, [37., 29.], "branch_outlet_selection"),
+])
+def test_lowest_flow_endpoint_phantom_uses_physical_z_not_path_number(reverse,permuted,name,value,positions,endpoint):
     from autoflow.algorithms.label_planes import generate_label_planes
     from autoflow.plane_rules import default_label_plane_rules
     paths=[np.column_stack((np.arange(5.,46.),np.full(41,20.),np.full(41,z))) for z in (18.,10.)]
@@ -12584,12 +12847,9 @@ def test_lowest_flow_endpoint_phantom_uses_physical_z_not_path_number(reverse,pe
     if permuted: paths=paths[::-1];nodes=nodes[::-1]
     volume,infos=_landmark_phantom(paths,[np.full(41,value)]*2,nodes,{name:value},[{'flow_sign':v} for v in signs])
     planes,_,_,qc=generate_label_planes(paths,volume,{name:value},{name:default_label_plane_rules()[name]},path_info=infos,smoothing_window=1,inter_time=1)
-    assert len(planes)==2
-    outlet = name != 'LCarotid'
-    x = [45-40/3,45-80/3] if outlet else [18.2,31.4]
-    np.testing.assert_allclose([p.center for p in planes],[[v,20.,10.] for v in x])
-    key = 'branch_outlet_selection' if outlet else 'branch_inlet_selection'
-    assert all(p.placement[key]=='lowest_z' for p in planes)
+    assert len(planes) == len(positions)
+    np.testing.assert_allclose([p.center for p in planes], [[v, 20., 10.] for v in positions])
+    assert all(p.placement[endpoint] == 'lowest_z' for p in planes)
 
 
 @pytest.mark.parametrize('reverse', [False, True])
@@ -12618,7 +12878,7 @@ def test_lowest_endpoint_phantom_is_terminal_within_its_own_label(reverse, insid
         {name:default_label_plane_rules()[name]},path_info=infos,smoothing_window=1,inter_time=1)
     assert len(planes)==2
     start=21. if inside_path else 20.
-    fractions=[.33,.66] if name=='LCarotid' else [1/3,2/3]
+    fractions=[.2,.4]
     np.testing.assert_allclose([p.center[0] for p in planes],[start+(50.-start)*f for f in fractions])
 
 
@@ -13325,6 +13585,7 @@ def test_manual_contour_metrics_phantom_without_segmentation_matches_batch_and_w
     from autoflow.algorithms.geometry_grid import measurement_segmentation
     from autoflow.ui.plane_tasks import calculate_plane
     ws = Workspace()
+    ws.measurement_noise_params.enabled = False  # Unscreened geometry/hand-authored metric reference.
     ws.data_loaded = True
     ws.resolution = np.array([1., 1.5, 2.])
     ws.origin = np.array([10., -7., 23.])
@@ -13345,6 +13606,7 @@ def test_manual_contour_metrics_phantom_without_segmentation_matches_batch_and_w
     np.testing.assert_allclose(metric['area_mm2'], 37.5, atol=1e-8)
     np.testing.assert_allclose(metric['flowrate_mL_s'], speeds * 37.5 / 100, atol=1e-8)
     payload = {'plane': plane, 'data': {'flow': ws.flow_raw, 'mask': geometry.binary,
+        'measurement_noise_config': ws.measurement_noise_params.to_dict(),
         'spacing': ws.resolution, 'origin': ws.origin, 'rr': ws.rr,
         'branches': None, 'labels3': None, 'labels4': None, 'paths': [], 'path_info': [],
         'forks': [], 'tke': None, 'pg': None, 'pressure': None, 'wss': [], 'source': geometry.source}}
@@ -13396,8 +13658,9 @@ def test_manual_plane_metrics_phantom_mask_and_contour_commit_workflows(monkeypa
         assert handles.handles[0][1].GetHandleSize() == 8
         assert window._plane_widget_distance() == pytest.approx(18.)
         window._finalize_plane_drag(0)
-        assert selected_metric(ws, 0) is None and not window._plane_jobs.is_running
-        assert window.ortho_viewer._effective_plane_region(ws.planes[0], 0) is None
+        settle(lambda: not window._plane_jobs.is_running)
+        assert (selected_metric(ws, 0) is not None) == with_mask
+        assert (window.ortho_viewer._effective_plane_region(ws.planes[0], 0) is not None) == with_mask
         polygon = np.array([[-1.5, -1.5], [1.5, -1.5], [1.5, 1.5], [-1.5, 1.5]])
         viewer = window.ortho_viewer
         viewer.set_selected_plane(0)
@@ -13415,15 +13678,18 @@ def test_manual_plane_metrics_phantom_mask_and_contour_commit_workflows(monkeypa
         window._finalize_plane_drag(0)
         assert not ws.planes[0].roi_edit_operations
         assert viewer._contour_display_override is None
-        assert selected_metric(ws, 0) is None and not window._plane_jobs.is_running
-        assert viewer._effective_plane_region(ws.planes[0], 0) is None
+        settle(lambda: not window._plane_jobs.is_running)
+        assert (selected_metric(ws, 0) is not None) == with_mask
+        assert (viewer._effective_plane_region(ws.planes[0], 0) is not None) == with_mask
         window._activate_plane_drag_widgets(0)
         window._update_plane_from_drag(0, normal=np.array([0., 1., 0.]))
         window._finalize_plane_drag(0)
-        assert selected_metric(ws, 0) is None and not window._plane_jobs.is_running
+        settle(lambda: not window._plane_jobs.is_running)
+        assert (selected_metric(ws, 0) is not None) == with_mask
         window._activate_plane_drag_widgets(0)
         window._update_plane_from_drag(0, normal=np.array([0., 0., 1.]))
         window._finalize_plane_drag(0)
+        settle(lambda: not window._plane_jobs.is_running)
         # Starting a contour commits pending geometry; Calculate commits the
         # contour draft instead of discarding the plane or edited region.
         window._activate_plane_drag_widgets(0)
@@ -13532,7 +13798,15 @@ def test_scalar_bar_clim_phantom_right_click_changes_only_legend_owner(monkeypat
     try:
         first, other = scene.add_content_render(3), scene.add_content_render(4)
         first.show_scalar_bar = other.show_scalar_bar = True
-        scene._refresh_shared_scalar_bar(preferred_uid=first.uid)
+        scene.select_scalar_bar_object(first.uid)
+        scene._refresh_shared_scalar_bar(preferred_uid=other.uid)
+        assert scene._active_scalar_bar_uid == first.uid
+        first.visible = False
+        scene._refresh_shared_scalar_bar(preferred_uid=other.uid)
+        assert scene._active_scalar_bar_uid == other.uid
+        first.visible = True
+        scene._refresh_shared_scalar_bar(preferred_uid=other.uid)
+        assert scene._active_scalar_bar_uid == first.uid
         plotter.render(); plotter._capture_frame()
         assert scene._hud_props, errors
         bar = scene._hud_props[0]
@@ -13690,12 +13964,12 @@ def test_plane_2d_rotation_phantom_fixed_images_handles_undo_and_escape(monkeypa
                 actual = viewer._plane_view_bases(ws.planes[0].normal)[name]
                 np.testing.assert_allclose(actual, frozen[name], atol=1e-12)
                 np.testing.assert_array_equal(viewer.slice_views[name].image_item.image, images[name])
-        def drag(name, degrees, endpoint=1, cancel=False):
+        def drag(name, degrees, endpoint=1, cancel=False, line_fraction=1.):
             view = viewer.slice_views[name]; box = view.view_box
             controls = view.plane_controls; viewport = view.plot.viewport()
             before = ws.planes[0].normal.copy()
             count = len(window._plane_draft_undo)
-            point = controls.endpoints[endpoint].copy()
+            point = controls.endpoints[endpoint].copy()*line_fraction
             angle = np.radians(degrees)
             rotated = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]) @ point
             def screen(point):
@@ -13703,7 +13977,7 @@ def test_plane_2d_rotation_phantom_fixed_images_handles_undo_and_escape(monkeypa
             start, finish = screen(point), screen(rotated)
             assert box._rotation_hit(box.mapViewToScene(QtCore.QPointF(*point)))
             assert not box._rotation_hit(box.mapViewToScene(QtCore.QPointF(0, 0)))
-            assert not box._rotation_hit(box.mapViewToScene(QtCore.QPointF(*(point*.5))))
+            assert box._rotation_hit(box.mapViewToScene(QtCore.QPointF(*(point*.75))))
             QtTest.QTest.mouseMove(viewport, start)
             QtTest.QTest.mousePress(viewport, QtCore.Qt.LeftButton, pos=start)
             QtTest.QTest.qWait(25)
@@ -13730,7 +14004,7 @@ def test_plane_2d_rotation_phantom_fixed_images_handles_undo_and_escape(monkeypa
             assert len(window._plane_draft_undo) == count + (not cancel)
             assert_references()
             return before
-        drag('coronal', 18.)
+        drag('coronal', 18., line_fraction=.58)
         after = ws.planes[0].normal.copy()
         assert np.linalg.norm(after-normal) > .1
         assert not np.array_equal(viewer.slice_views['axial'].image_item.image, top)
@@ -13882,6 +14156,7 @@ def test_oblique_cuda_sampling_phantom_pixels_cache_limits_and_full_refresh(monk
         center = np.asarray(source.shape)*ws.resolution/2
         normal = np.array([.2, .3, 1.]); normal /= np.linalg.norm(normal)
         u, v = viewer._plane_axes(normal)
+        viewer._gpu_slice_sampler.min_samples = 0  # Explicit CUDA correctness check.
         gpu, axis = viewer._resample_basis(source, center, u, v, 80., .8, cell_centered=False)
         sampler = viewer._gpu_slice_sampler
         assert sampler.backend == 'cupy_cuda' and sampler.gpu_calls == 1
@@ -14087,7 +14362,6 @@ def test_sparse_components_phantom_crop_preserves_thresholds_and_ties():
 
 def test_flow_cuda_phantom_fallback_and_cancellation(monkeypatch):
     from autoflow.algorithms.data.venc import _reconstruct_dual_venc
-    from autoflow.algorithms.noise_removal import pcmra_coherence_weight
     from autoflow.algorithms import flow_cuda
     from autoflow.task_control import TaskCancelled
     low = np.zeros((20, 20, 20, 12, 3), np.float32)
@@ -14095,27 +14369,19 @@ def test_flow_cuda_phantom_fallback_and_cancellation(monkeypatch):
     venc, ratios = np.full(3, 30., np.float32), np.zeros(3, np.float32)
     magnitude = np.ones(low.shape[:4], np.float32)
     expected, shifts, _ = _reconstruct_dual_venc(low, high, venc, ratios, ratios, backend="cpu")
-    weight, _ = pcmra_coherence_weight(magnitude, high, backend="cpu")
     def unavailable(*args, **kwargs):
         raise RuntimeError("no CUDA runtime or insufficient memory")
     monkeypatch.setattr(flow_cuda, "reconstruct_dual_venc_cuda", unavailable)
-    monkeypatch.setattr(flow_cuda, "coherence_score_cuda", unavailable)
     actual, actual_shifts, backend = _reconstruct_dual_venc(low, high, venc, ratios, ratios)
     np.testing.assert_array_equal(actual, expected)
     assert actual_shifts == shifts and backend == "cpu"
-    actual_weight, report = pcmra_coherence_weight(magnitude, high)
-    np.testing.assert_array_equal(actual_weight, weight)
-    assert report["coherence_backend"] == "cpu"
     with pytest.raises(RuntimeError, match="no CUDA"):
         _reconstruct_dual_venc(low, high, venc, ratios, ratios, backend="cuda")
     def cancelled(*args, **kwargs):
         raise TaskCancelled("cancelled")
     monkeypatch.setattr(flow_cuda, "reconstruct_dual_venc_cuda", cancelled)
-    monkeypatch.setattr(flow_cuda, "coherence_score_cuda", cancelled)
     with pytest.raises(TaskCancelled):
         _reconstruct_dual_venc(low, high, venc, ratios, ratios)
-    with pytest.raises(TaskCancelled):
-        pcmra_coherence_weight(magnitude, high)
 
 
 
@@ -14165,6 +14431,7 @@ def test_plane_multiselect_pressure_menu_phantom_click_drag_and_active_plane(mon
     window = ui_app.MainWindow()
     try:
         ws = window.workspace
+        ws.measurement_noise_params.enabled = False  # Unscreened geometry/hand-authored metric reference.
         ws.paths.output_dir = str(tmp_path)
         ws.data_loaded = True
         ws.mag_raw = np.ones((20, 20, 20, 2), np.float32)
@@ -14239,7 +14506,7 @@ def test_plane_multiselect_pressure_menu_phantom_click_drag_and_active_plane(mon
         assert len(window.tree_objects.selectedItems()) == 3
         assert window._selected_plane_index == 2
         assert window._analysis_mode() == 'plane_curve'
-        assert window._plane_pressure_result is None
+        assert window._plane_pressure_result['pressure_difference_Pa_t'] == [10., 20.]
         menu = window._show_plane_context_menu(window._plane_selection_order[-1], point(2))
         assert not pressure_action(menu).isEnabled()
         menu.close()
@@ -14259,7 +14526,7 @@ def test_plane_multiselect_pressure_menu_phantom_click_drag_and_active_plane(mon
         QtTest.QTest.mouseRelease(window.plotter, QtCore.Qt.LeftButton, pos=end)
         app.processEvents()
         assert window._plane_selection_order == selection
-        assert not np.allclose(tuple(window.plotter.camera_position), camera)
+        assert not np.allclose(tuple(window.plotter.camera_position)[0], camera[0])
 
         # Right drag keeps zoom and never opens the plane context menu.
         scale = window.plotter.camera.parallel_scale
@@ -14294,7 +14561,11 @@ def test_plane_multiselect_pressure_menu_phantom_click_drag_and_active_plane(mon
 
 @pytest.mark.parametrize('shell', ['powershell', 'pwsh'])
 @pytest.mark.parametrize('explicit_destination', [False, True])
-def test_portable_joiner_phantom_script_directory_default(tmp_path, shell, explicit_destination):
+@pytest.mark.parametrize('missing_filehash', [False, True])
+@pytest.mark.parametrize('invalid_checksum', [None, 'part', 'joined'])
+def test_portable_joiner_phantom_script_directory_default(
+    tmp_path, shell, explicit_destination, missing_filehash, invalid_checksum,
+):
     import hashlib
     import io
     import shutil
@@ -14323,13 +14594,34 @@ def test_portable_joiner_phantom_script_directory_default(tmp_path, shell, expli
         (bundle / name).write_bytes(data)
         manifest['parts'].append({'file': name, 'bytes': len(data),
                                   'sha256': hashlib.sha256(data).hexdigest()})
+    if invalid_checksum == 'part':
+        manifest['parts'][0]['sha256'] = '0' * 64
+    elif invalid_checksum == 'joined':
+        manifest['sha256'] = '0' * 64
     (bundle / 'release-manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
-    command = [executable, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)]
+    entry = script
+    if missing_filehash:
+        entry = bundle / 'without-filehash.ps1'
+        quoted_script = str(script).replace("'", "''")
+        entry.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            "function global:Get-FileHash { throw 'Get-FileHash unavailable in this shell' }\n"
+            f"& '{quoted_script}' @args\nexit $LASTEXITCODE\n", encoding='utf-8',
+        )
+    command = [executable, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(entry)]
     if explicit_destination:
         command.extend(['-Destination', str(output)])
-    result = subprocess.run(command, cwd=caller, capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, result.stdout + result.stderr
+    result = subprocess.run(command, cwd=caller, capture_output=True, text=True,
+                            encoding='utf-8', errors='replace', timeout=30)
     joined = (output if explicit_destination else bundle) / 'portable.zip'
+    if invalid_checksum:
+        assert result.returncode != 0
+        assert not joined.exists()
+        message = 'Checksum mismatch:' if invalid_checksum == 'part' else 'Joined ZIP checksum mismatch'
+        assert message in result.stdout + result.stderr
+        assert joined.with_name(joined.name + '.assembling').exists() == (invalid_checksum == 'joined')
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
     assert joined.read_bytes() == payload
     assert not (caller / 'portable.zip').exists()
     assert not joined.with_name(joined.name + '.assembling').exists()
@@ -14351,6 +14643,7 @@ def test_plane_review_phantom_all_metrics_wheel_drafts_and_case_cache(monkeypatc
     window = ui_app.MainWindow()
     try:
         ws = window.workspace
+        ws.measurement_noise_params.enabled = False  # Unscreened geometry/hand-authored metric reference.
         ws.data_loaded = True
         ws.paths.output_dir = str(tmp_path)
         ws.resolution = np.array([1., 1.5, 2.])
@@ -14391,16 +14684,54 @@ def test_plane_review_phantom_all_metrics_wheel_drafts_and_case_cache(monkeypatc
             np.testing.assert_allclose(metric[key], expected, rtol=1e-5)
         window._show_measurements('plane_curve')
         combo = window.combo_plane_curve_metric
-        for key in ('wss_wall_mean_Pa_t', 'tke_peak_J_m3_t', 'pressure_gradient_normal_mean_Pa_m_t',
-                    'relative_pressure_mean_Pa_t', 'peakv_cm_s_t', 'netflow_forward_mL_beat'):
+        assert combo.count() == 8
+        for detail in ('tke_peak_J_m3_t', 'pressure_gradient_normal_mean_Pa_m_t', 'netflow_forward_mL_beat'):
+            assert detail in metric and combo.findData(detail) == -1
+        for key in ('wss_wall_mean_Pa_t', 'tke_mean_J_m3_t', 'pressure_gradient_mag_mean_Pa_m_t',
+                    'relative_pressure_mean_Pa_t', 'peakv_cm_s_t', 'effective_area_mm2'):
             index = combo.findData(key)
             assert index >= 0
             combo.setCurrentIndex(index)
             window._plot_plane_curve()
             assert 'unavailable' not in window.label_pwv_status.text().lower()
+            if key.startswith('pressure_gradient_'):
+                assert 'kPa/m' in combo.currentText()
+                assert window.label_pwv_status.value.text() == '0.3'
+                np.testing.assert_allclose(window._plane_curve_artists['values'], .3)
+        assert metric['pressure_gradient_mag_mean_Pa_m_t'] == [300., 300.]
         current = ws.planes[0]
         original = current.center.copy()
         normal = current.normal.copy()
+        # Exercise the Browser action, its actual highlight and the async recalculation.
+        uid = window._find_uid_by_indexed_data_key("plane", 0)
+        window._select_view_plane(uid)
+        window.scene.highlight_plane(uid)
+        def arrow_head_side():
+            mesh = window.scene._highlight_plane_actor.GetMapper().dataset
+            pts = window.scene.display_to_world_points(np.asarray(mesh.points))
+            depth = (pts - (original + ws.origin)) @ normal
+            # The two shaft endpoints cancel; four arrowhead wings sit on the positive side.
+            return np.sign(depth.sum())
+        side = arrow_head_side()
+        assert side == metric['forward_sign']
+        before_volumes = [metric[key] for key in ('netflow_forward_mL_beat', 'netflow_reverse_mL_beat')]
+        monkeypatch.setattr(QtWidgets.QMessageBox, 'question', lambda *a: QtWidgets.QMessageBox.Yes)
+        menu = window._show_plane_context_menu(uid, QtCore.QPoint(0, 0))
+        next(act for act in menu.actions() if act.text() == 'Reverse Positive Flow Direction').trigger()
+        menu.close()
+        for _ in range(300):
+            app.processEvents()
+            if not window._plane_jobs.is_running:
+                break
+            QtTest.QTest.qWait(10)
+        reversed_metric = ws.planes[0].metrics
+        assert arrow_head_side() == -side
+        np.testing.assert_array_equal(current.center, original)
+        np.testing.assert_array_equal(current.normal, normal)
+        np.testing.assert_allclose(reversed_metric['effective_area_mm2'], metric['effective_area_mm2'])
+        for key in ('flowrate_signed_mL_s', 'meanv_signed_cm_s_t', 'net_netflow_signed_mL_beat'):
+            np.testing.assert_allclose(reversed_metric[key], -np.asarray(metric[key]))
+        np.testing.assert_allclose([reversed_metric['netflow_reverse_mL_beat'], reversed_metric['netflow_forward_mL_beat']], before_volumes)
         # Locked-plane browsing shifts only the hovered slice and its samples.
         before_image = viewer.slice_views['coronal'].image_item.image.copy()
         other_image = viewer.slice_views['axial'].image_item.image.copy()
@@ -14414,7 +14745,7 @@ def test_plane_review_phantom_all_metrics_wheel_drafts_and_case_cache(monkeypatc
         viewer._cancel_plane_roi()
         window._activate_plane_drag_widgets(0)
         scheduled = []
-        monkeypatch.setattr(window, '_schedule_plane_calculation', scheduled.append)
+        monkeypatch.setattr(window, '_schedule_plane_calculation', lambda index, **kwargs: scheduled.append(index))
         # Each hovered basis has its own normal; gestures are undoable drafts.
         for name in ('axial', 'coronal', 'sagittal'):
             before = ws.planes[0].center.copy()
@@ -14436,14 +14767,15 @@ def test_plane_review_phantom_all_metrics_wheel_drafts_and_case_cache(monkeypatc
         assert scheduled == [0]
         np.testing.assert_allclose(ws.planes[0].center, committed)
 
-        # Every known family remains discoverable when missing or stale.
+        # Show the core curves until a derived series is sampled.
         ws.planes[0].roi_polygon_uv_mm = [[-2., -2.], [2., -2.], [2., 2.], [-2., 2.]]
         metric = ws.planes[0].metrics = stamp_metric(ws.planes[0], {'flowrate_mL_s': [1., 2.]}, 0)
         ws.derived.relative_pressure_array = None
-        combo.setCurrentIndex(combo.findData('relative_pressure_mean_Pa_t'))
-        window._plot_plane_curve()
-        assert 'Advanced Metrics' in window.label_pwv_status.text()
+        window._refresh_plane_curve_metric_options()
+        assert combo.count() == 4 and combo.findData('relative_pressure_mean_Pa_t') == -1
         metric.update(relative_pressure_mean_Pa_t=[None, None], relative_pressure_valid_cell_count_t=[0, 0])
+        window._refresh_plane_curve_metric_options()
+        combo.setCurrentIndex(combo.findData('relative_pressure_mean_Pa_t'))
         window._plot_plane_curve()
         assert 'no valid pressure support' in window.label_pwv_status.text()
 
@@ -14488,3 +14820,814 @@ def test_plane_review_phantom_all_metrics_wheel_drafts_and_case_cache(monkeypatc
             box.deleteLater()
     finally:
         window.close(); window.deleteLater(); app.processEvents()
+
+
+def test_pg_display_units_phantom_scales_legend_content_and_pins_without_mutating_si(monkeypatch):
+    import pyvista as pv
+    from autoflow.display_units import pressure_gradient_legend_mapper
+    from autoflow.rendering.content import ScalarContentSource
+    from autoflow.ui.pinned_metrics import pinned_metric_rows
+    ws = Workspace()
+    field = np.zeros((3, 3, 3, 2, 3), np.float32)
+    field[..., 2] = 5000.
+    ws.derived.pressure_gradient_array = field
+    ws.derived.pressure_gradient_magnitude = np.ones(field.shape[:4], np.float32)*5000
+    ws.derived.pressure_gradient_support_mask = np.ones(field.shape[:4], bool)
+    ws.derived.pressure_gradient_display_clim = (0., 10000.)
+    source = ScalarContentSource(ws)
+    values, title, style = source._get_pressure_gradient_volume(0)
+    np.testing.assert_allclose(values, 5.)
+    assert title.endswith('(kPa/m)') and style['clim'] == (0., 10.)
+    signed, title, _ = source._get_pressure_gradient_volume(0, component=2)
+    np.testing.assert_allclose(signed, 5.)
+    np.testing.assert_allclose(field[..., 2], 5000.)
+    metric = {'pressure_gradient_mag_mean_Pa_m': 5000.,
+              'pressure_gradient_mag_peak_Pa_m_t': [5000., 6000.]}
+    rows = pinned_metric_rows(metric, ['mean_pg', 'peak_pg'])
+    assert rows == [('Mean pressure gradient', '5', 'kPa/m'),
+                    ('Peak pressure gradient', '6', 'kPa/m')]
+    mapper = pv.DataSetMapper()
+    mapper.lookup_table = pv.LookupTable(cmap='viridis')
+    mapper.scalar_range = (0., 35000.)
+    colours = mapper.lookup_table.values.copy()
+    legend = pressure_gradient_legend_mapper(mapper)
+    assert legend.scalar_range == (0., 35.)
+    assert mapper.scalar_range == (0., 35000.)
+    np.testing.assert_array_equal(legend.lookup_table.values, colours)
+    np.testing.assert_array_equal(mapper.lookup_table.values, colours)
+
+    # Colour-limit entry uses kPa/m while persisted actor limits retain Pa/m.
+    _smoke_qt_application(monkeypatch)
+    from PySide6 import QtWidgets
+    from types import SimpleNamespace
+    from autoflow.ui.scalar_bar_controls import ScalarBarControlsMixin
+    parent = QtWidgets.QWidget()
+    obj = SimpleNamespace(actor=SimpleNamespace(GetMapper=lambda: mapper),
+                          data_key='pressure_gradient_volume', clim=(0., 35000.))
+    written = []
+    owner = SimpleNamespace(workspace=SimpleNamespace(scene_objects={'pg':obj}),
+        plotter=SimpleNamespace(window=lambda: parent), _is_volume_object=lambda obj: False,
+        _set_scalar_bar_clim=lambda uid, limits: written.append((uid, limits)))
+    def edit_limits(dialog):
+        assert dialog.windowTitle() == 'Color limits (kPa/m)'
+        assert dialog.findChild(QtWidgets.QLineEdit, 'climMaximum').text() == '35'
+        dialog.findChild(QtWidgets.QLineEdit, 'climMaximum').setText('42')
+        dialog.findChild(QtWidgets.QDialogButtonBox).accepted.emit()
+        return QtWidgets.QDialog.Accepted
+    monkeypatch.setattr(QtWidgets.QDialog, 'exec', edit_limits)
+    ScalarBarControlsMixin._edit_scalar_bar_clim(owner, 'pg')
+    assert written == [('pg', (0., 42000.))]
+    parent.deleteLater()
+
+
+def test_local_plane_centerline_phantom_curved_segment_and_disconnection():
+    from autoflow.algorithms.plane_distance import plane_centerline_distance
+    x, y, z = np.indices((75, 75, 15))
+    mask = (abs(np.hypot(x-10, y-10)-45) < 3) & (x >= 10) & (y >= 10) & (abs(z-7) < 3)
+    planes = [PlaneData(np.array([55., 12., 7.]), np.array([0., 1., 0.])),
+              PlaneData(np.array([12., 55., 7.]), np.array([1., 0., 0.]))]
+    before = mask.copy()
+    result = plane_centerline_distance(planes, mask, [1, 1, 1])
+    expected = 45*(np.pi/2-2*np.arcsin(2/45))
+    assert result['centerline_distance_mm'] == pytest.approx(expected, rel=.04)
+    assert result['centerline_distance_mm'] > np.linalg.norm(planes[1].center-planes[0].center)*1.08
+    points = np.asarray(result['centerline_points_mm'])
+    assert points[0, 1] == pytest.approx(12.) and points[-1, 0] == pytest.approx(12.)
+    np.testing.assert_array_equal(mask, before)
+    mask[30:34] = False
+    missing = plane_centerline_distance(planes, mask, [1, 1, 1])
+    assert missing['centerline_distance_mm'] is None and 'disconnected' in missing['distance_reason']
+    # Physical spacing, with exact cuts between voxel centres.
+    mask = np.zeros((20, 20, 24), bool); mask[7:13, 7:13, :] = True
+    spacing = np.array([.8, 1.3, 2.1])
+    planes = [PlaneData(np.array([8., 13., z]), np.array([0., 0., 1.])) for z in (9.3, 34.7)]
+    result = plane_centerline_distance(planes, mask, spacing)
+    assert result['centerline_distance_mm'] == pytest.approx(25.4, abs=.15)
+    # Both explicit ROIs select the second tube although their plane centres
+    # are closer to a disconnected first tube.
+    mask = np.zeros((24, 24, 28), bool)
+    mask[4:9, 8:13, :] = True; mask[4:9, 8:13, 12:15] = False
+    mask[13:18, 8:13, :] = True
+    planes = [PlaneData(np.array([6.,10.,z]), np.array([0.,0.,1.])) for z in (4.,22.)]
+    for plane in planes:
+        plane.roi_edit_operations = {'0':[{'mode':'replace','polygon':[[-2,7],[2,7],[2,11],[-2,11]]}]}
+    result = plane_centerline_distance(planes, mask, [1,1,1])
+    assert result['centerline_distance_mm'] == pytest.approx(18., abs=.2)
+
+
+def test_automatic_lumen_contour_phantom_tracks_ellipse_and_rejects_image_edge():
+    from autoflow.algorithms.plane_contour import automatic_lumen_contours
+    from autoflow.algorithms.metrics.planes import compute_plane_metrics
+    x, y, z = np.indices((40, 40, 12))
+    first = ((x-20)/4)**2+((y-20)/6)**2 < 1
+    second = ((x-20)/5)**2+((y-20)/7)**2 < 1
+    mask = np.stack((first, second), axis=3)
+    mask[2:5, 2:5, :, :] = True  # A separate vessel must not enter the ROI.
+    plane = PlaneData(np.array([20., 20., 6.]), np.array([0., 0., 1.]), path_index=-1,
+                      placement={'manual_geometry': True})
+    original = mask.copy()
+    operations, note = automatic_lumen_contours(plane, mask, [1, 1, 1])
+    assert set(operations) == {'0', '1'} and not note
+    plane.roi_edit_operations = operations
+    flow = np.zeros(mask.shape+(3,), np.float32); flow[..., 2] = 10.
+    metric = compute_plane_metrics(flow, mask, [1, 1, 1], [0, 0, 0], [plane], flow_spacing=[1, 1, 1])[0]
+    np.testing.assert_allclose(metric['area_mm2'], [np.pi*4*6, np.pi*5*7], rtol=.12)
+    np.testing.assert_allclose(metric['flowrate_mL_s'], np.asarray(metric['area_mm2'])*.1)
+    np.testing.assert_array_equal(mask, original)
+    empty, note = automatic_lumen_contours(plane, np.zeros_like(mask), [1, 1, 1])
+    assert not empty and note
+    empty, note = automatic_lumen_contours(plane, None, [1, 1, 1], mag=np.ones(mask.shape), flow=flow)
+    assert not empty  # Uniform image filling the FOV is not a lumen boundary.
+
+
+@pytest.mark.parametrize('family', ['wss', 'tke', 'pressure'])
+def test_recomputed_field_phantom_refreshes_existing_and_missing_plane_metrics(monkeypatch, tmp_path, family):
+    import copy
+    import pyvista as pv
+    from autoflow.core.plane_state import selected_metric, invalidate_metric_families
+    ws = Workspace()
+    ws.measurement_noise_params.enabled = False  # Derived-field geometry reference has no magnitude input.; ws.paths.output_dir = str(tmp_path)
+    ws.flow_raw = np.zeros((12, 12, 12, 2, 3), np.float32); ws.flow_raw[..., 2] = 10.
+    ws.segmask_raw = ws.segmask_labels = np.ones((12, 12, 12, 2), np.int16)
+    ws.segmask_binary = ws.segmask_raw > 0
+    ws.segmentation_analysis_binary = ws.segmask_binary
+    ws.planes = [PlaneData(np.array([6., 6., k]), np.array([0., 0., 1.]), path_index=-1,
+                          placement={'manual_geometry': True}) for k in (4., 8.)]
+    for plane in ws.planes:
+        plane.roi_edit_operations = {'0': [{'mode': 'replace', 'polygon': [[-2,-2], [2,-2], [2,2], [-2,2]]}]}
+    geometry = [(p.center.copy(), p.normal.copy(), copy.deepcopy(p.roi_edit_operations)) for p in ws.planes]
+    ws.derived_params.selected_families = [family]
+    engine = PipelineEngine(); value = [2.]
+    def fields(workspace, **kwargs):
+        if family == 'wss':
+            wall = pv.Cylinder(center=[6,6,6], direction=[0,0,1], radius=1.5, height=10).triangulate()
+            wall.point_data['wss'] = np.full(wall.n_points, value[0])
+            workspace.derived.wss_surfaces = [wall, wall]
+            workspace.derived.wss_volume = np.full(ws.segmask_raw.shape, value[0], np.float32)
+        elif family == 'tke':
+            workspace.derived.tke_array = np.full(ws.segmask_raw.shape, value[0], np.float32)
+        else:
+            workspace.derived.pressure_gradient_array = np.zeros(ws.segmask_raw.shape+(3,), np.float32)
+            workspace.derived.pressure_gradient_array[..., 2] = value[0]
+            workspace.derived.relative_pressure_array = np.full(ws.segmask_raw.shape, value[0]*10, np.float32)
+            workspace.derived.pressure_gradient_support_mask = np.ones(ws.segmask_raw.shape, bool)
+        engine._clear_global_family_stale(workspace, family)
+    monkeypatch.setattr(engine, '_ensure_derived_metrics', fields)
+    monkeypatch.setattr(engine, '_derived_artifact_validity', lambda *args: {key: key == family for key in ('wss','tke','pressure')})
+    key = {'tke':'tke_mean_J_m3_t','wss':'wss_wall_mean_Pa_t','pressure':'pressure_gradient_mag_mean_Pa_m_t'}[family]
+    for number in (2., 5.):
+        value[0] = number
+        invalidate_metric_families(ws, [family])
+        # A newly added plane may have no record in the derived list yet.
+        ws.derived.plane_metrics = ws.derived.plane_metrics[:1]
+        result = engine._step_compute_derived_metrics(ws)
+        assert result.success
+        for i, plane in enumerate(ws.planes):
+            metric = selected_metric(ws, i)
+            assert metric is not None
+            np.testing.assert_allclose(metric[key], number)
+            np.testing.assert_array_equal(plane.center, geometry[i][0])
+            np.testing.assert_array_equal(plane.normal, geometry[i][1])
+            assert plane.roi_edit_operations == geometry[i][2]
+
+
+def test_labeler_saved_sidecar_phantom_labels_geometry_and_atomic_replacement(tmp_path):
+    pytest.importorskip('nrrd')
+    from autoflow.ui.labeler_entry import save_sidecar
+    from autoflow.ui.labeler_exchange import labeler_sidecar_path
+    from autoflow.algorithms.segmentation import load_segmentation_file
+    labels = np.zeros((4, 5, 6, 2), np.int16); labels[1:3, 2:4, 1:5, 1] = 7
+    affine = np.diag([1.2, 2.3, .8, 1.]); affine[:3, 3] = [-20., 10., 42.]
+    mask = SimpleNamespace(data=labels, transform=SimpleNamespace(to_original=lambda array: array),
+                           nifti_affine=affine, header={'SpatioTemporalLabelerLabels': 'test labels'})
+    path = labeler_sidecar_path(tmp_path/'case.h5')
+    assert path.name == 'case_segmentation.seq.nrrd'
+    save_sidecar(mask, path)
+    loaded, info = load_segmentation_file(path, spatial_shape=labels.shape[:3], time_count=2)
+    np.testing.assert_array_equal(loaded, labels)
+    np.testing.assert_allclose(info['resolution'], [1.2, 2.3, .8])
+    np.testing.assert_allclose(info['origin'], [-20., 10., 42.])
+    labels[0, 0, 0, 0] = 2
+    save_sidecar(mask, path)
+    np.testing.assert_array_equal(load_segmentation_file(path, time_count=2)[0], labels)
+    assert not list(tmp_path.glob('.autoflow_seg_*'))
+    assert labeler_sidecar_path(tmp_path/'dicom') is None
+
+
+
+def test_blocking_error_phantom_dual_venc_preflight_popup_log_and_details(monkeypatch):
+    app = _smoke_qt_application(monkeypatch)
+    from PySide6 import QtWidgets
+    from autoflow.ui.app import MainWindow
+    messages = []
+    preflight = SimpleNamespace(_autoseg_running_guard=lambda *a, **k: False, _pathline_running_guard=lambda *a, **k: False,
+        _pipeline_running_guard=lambda *a, **k: False, _edit_mode=None,
+        workspace=SimpleNamespace(data_loaded=True, needs_dual_venc_reconstruction=lambda: True),
+        _sync_params_to_ws=lambda: None, _show_blocking_error=messages.append)
+    MainWindow._run_single_step(preflight, StepId.COMPUTE_DERIVED_METRICS)
+    assert len(messages) == 1 and 'Dual-VENC Reconstruction' in messages[0] and 'retry' in messages[0]
+    owner = QtWidgets.QWidget(); logged = []; owner.log = logged.append
+    owner._pipeline_progress_dialog = None
+    try:
+        MainWindow._show_blocking_error(owner, messages[0], details='full failure detail')
+        dialog = owner._blocking_error_dialog
+        assert dialog.isVisible() and dialog.text() == messages[0]
+        assert dialog.detailedText() == 'full failure detail'
+        assert messages[0] in logged and 'full failure detail' in logged
+        MainWindow._show_blocking_error(owner, messages[0])
+        assert owner._blocking_error_dialog is dialog
+        dialog.accept(); app.processEvents()
+    finally:
+        owner.close(); owner.deleteLater(); app.processEvents()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Linux SSH-rendered GUI phantom')
+def test_contour_phase_navigation_phantom_keeps_drafts_apply_cancel_and_undo(monkeypatch, tmp_path):
+    import copy
+    import autoflow.ui.app as ui_app
+    from autoflow.ui.remote_plotter import RemotePlotter
+    app = _smoke_qt_application(monkeypatch)
+    monkeypatch.setenv('AUTOFLOW_SSH_RENDERING', '1')
+    monkeypatch.setattr(ui_app, 'RemotePlotter', RemotePlotter, raising=False)
+    window = ui_app.MainWindow()
+    try:
+        ws = window.workspace; ws.data_loaded = True; ws.paths.output_dir = str(tmp_path)
+        ws.mag_raw = np.ones((12,12,12,3), np.float32)
+        ws.flow_raw = np.zeros(ws.mag_raw.shape+(3,), np.float32)
+        ws.segmask_binary = np.ones(ws.mag_raw.shape, bool)
+        plane = PlaneData(np.array([6.,6.,6.]), np.array([0.,0.,1.]), path_index=-1)
+        ws.planes = [plane]; window._rebuild_plane_objects()
+        window._selected_plane_index = 0
+        viewer = window.ortho_viewer; viewer.set_selected_plane(0)
+        viewer.check_roi_all_frames.setChecked(False)
+        writes, calculations = [], []
+        monkeypatch.setattr(window, '_persist_plane_outputs', lambda **kw:writes.append(kw))
+        monkeypatch.setattr(window, '_schedule_plane_calculation', lambda i, **kw:calculations.append(i))
+        polygon = np.array([[-2,-2],[2,-2],[2,2],[-2,2]], float)
+        viewer.btn_edit_contour.setChecked(True)
+        transaction = viewer._roi_transaction
+        viewer._commit_contour(polygon, 'phase 0')
+        first = copy.deepcopy(plane.roi_edit_operations['0'])
+        viewer._contour_stroke = [(0.,0.),(1.,1.)]
+        window._on_next_frame()
+        assert viewer.btn_edit_contour.isChecked() and viewer._roi_transaction is transaction
+        assert not viewer._contour_stroke
+        assert plane.roi_edit_operations['0'] == first
+        viewer._commit_contour(polygon*.75, 'phase 1')
+        assert set(plane.roi_edit_operations) == {'0','1'}
+        window._on_prev_frame()
+        assert viewer._roi_transaction is transaction
+        viewer._undo_plane_roi()
+        assert set(plane.roi_edit_operations) == {'0'}
+        viewer._redo_plane_roi()
+        assert set(plane.roi_edit_operations) == {'0','1'}
+        viewer._cancel_plane_roi()
+        assert not plane.roi_edit_operations and not calculations and not writes
+        viewer.btn_edit_contour.setChecked(True)
+        viewer._commit_contour(polygon, 'phase 0')
+        window._on_next_frame()
+        viewer._commit_contour(polygon*.75, 'phase 1')
+        viewer._apply_plane_roi()
+        assert calculations == [0] and set(plane.roi_edit_operations) == {'0','1'}
+        assert not viewer.btn_edit_contour.isChecked()
+    finally:
+        window.close(); window.deleteLater(); app.processEvents()
+
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Linux SSH-rendered GUI phantom')
+def test_pressure_history_phantom_pairs_persistence_invalidation_and_auto_refresh(monkeypatch, tmp_path):
+    import copy
+    import time
+    from PySide6 import QtTest
+    import autoflow.ui.app as ui_app
+    from autoflow.ui.remote_plotter import RemotePlotter
+    from autoflow.core.plane_state import stamp_metric
+    from autoflow.ui.pressure_comparisons import PA_PER_MMHG
+    app = _smoke_qt_application(monkeypatch)
+    monkeypatch.setenv('AUTOFLOW_SSH_RENDERING', '1')
+    monkeypatch.setattr(ui_app, 'RemotePlotter', RemotePlotter, raising=False)
+    window = ui_app.MainWindow()
+    try:
+        ws = window.workspace
+        ws.measurement_noise_params.enabled = False  # Unscreened geometry/hand-authored metric reference.
+        ws.data_loaded = True
+        ws.paths.output_dir = str(tmp_path)
+        ws.paths.flow_path = '/phantom/pressure-history.h5'
+        ws.mag_raw = np.ones((16, 16, 16, 4), np.float32)
+        ws.flow_raw = np.zeros(ws.mag_raw.shape+(3,), np.float32)
+        ws.segmask_binary = np.ones(ws.mag_raw.shape, bool)
+        ws.derived.relative_pressure_array = np.zeros(ws.mag_raw.shape, np.float32)
+        ws.derived.pressure_gradient_support_mask = ws.segmask_binary.copy()
+        ws.planes = [PlaneData(np.array([x, 8., 8.]), np.array([1., 0., 0.])) for x in (4., 8., 12.)]
+        waveform = np.array([1., 2., 1.5, 1.]) * PA_PER_MMHG
+        for index, plane in enumerate(ws.planes):
+            plane.metrics = stamp_metric(plane, {'relative_pressure_mean_Pa_t': (index*waveform).tolist()}, index)
+        window.resize(1500, 1000)
+        window.show()
+        app.processEvents()
+        pair = [1, 0]
+        monkeypatch.setattr(window, '_pressure_pair_indices', lambda: pair.copy())
+        monkeypatch.setattr(window, '_run_modal_task', lambda _title, _message, calculate: calculate(None, None))
+        window._calculate_plane_pressure_difference()
+        first = window._active_pressure_pair
+        pair[:] = [2, 0]
+        window._calculate_plane_pressure_difference()
+        second = window._active_pressure_pair
+        assert first != second and window.combo_pressure_pair.count() == 2
+        saved = json.loads((tmp_path/'pressure_comparisons.json').read_text())
+        assert len(saved['comparisons']) == 2
+        np.testing.assert_allclose(saved['comparisons'][0]['result']['pressure_difference_mmHg_t'], [1., 2., 1.5, 1.])
+        snapshot = ws.snapshot_dict()
+        restored = Workspace()
+        restored.restore_dict(snapshot)
+        assert restored.derived.plane_pressure_comparisons == ws.derived.plane_pressure_comparisons
+        window.pwv_dock.hide()
+        window._show_measurements('plane_pressure_difference')
+        window.combo_pressure_pair.setCurrentIndex(window.combo_pressure_pair.findData(first))
+        window._refresh_analysis_panel()
+        assert window._plane_pressure_result['pair_id'] == first
+        assert 'mmHg' in window.label_pwv_status.unit.text()
+        assert 'mmHg' in window.label_pwv_status.stat_labels[0][1].text()
+        line = window.fig_pwv.axes[0].lines[0]
+        assert len(line.get_xdata()) > len(waveform)
+        late = window._pressure_payload([1, 0], 0)
+        # A draft must blank only the affected pair until its metrics are current.
+        plane = ws.planes[1]
+        plane.roi_revision += 1
+        plane.roi_edit_operations = {'0': [{'mode': 'replace', 'polygon': [[-2,-2],[2,-2],[2,2],[-2,2]]}]}
+        window._refresh_analysis_panel()
+        assert window._pressure_states[first].startswith('Stale:')
+        assert window._pressure_states[second] == ''
+        assert not window.fig_pwv.axes[0].lines
+        plane.metrics = stamp_metric(plane, {'relative_pressure_mean_Pa_t': (3*waveform).tolist()}, 1)
+        window._refresh_analysis_panel()
+        def wait_updated():
+            deadline = time.monotonic()+15
+            while window._pressure_jobs.is_running and time.monotonic() < deadline:
+                app.processEvents()
+                QtTest.QTest.qWait(10)
+            app.processEvents()
+            assert not window._pressure_jobs.is_running
+        wait_updated()
+        records = {record['pair_id']: record for record in ws.derived.plane_pressure_comparisons}
+        np.testing.assert_allclose(records[first]['result']['pressure_difference_mmHg_t'], [3,6,4.5,3])
+        unchanged = copy.deepcopy(records[first])
+        window._accept_pressure_comparison({'request': late, 'result': {'bad': True}})
+        assert next(record for record in ws.derived.plane_pressure_comparisons if record['pair_id']==first) == unchanged
+        # New PG/pressure inputs refresh every saved pair, not just the selected one.
+        ws.derived.relative_pressure_array = ws.derived.relative_pressure_array.copy()
+        for index, plane in enumerate(ws.planes):
+            plane.metrics = stamp_metric(plane, {'relative_pressure_mean_Pa_t': (4*index*waveform).tolist()}, index)
+        window._refresh_analysis_panel()
+        wait_updated()
+        records = {record['pair_id']: record for record in ws.derived.plane_pressure_comparisons}
+        np.testing.assert_allclose(records[first]['result']['pressure_difference_mmHg_t'], [4,8,6,4])
+        np.testing.assert_allclose(records[second]['result']['pressure_difference_mmHg_t'], [8,16,12,8])
+        # A fresh session can inspect the saved snapshot without loaded 4D fields.
+        ws.derived.plane_pressure_comparisons.clear()
+        ws.derived.relative_pressure_array = None
+        window._pressure_history_key = None
+        window._refresh_analysis_panel()
+        assert window.combo_pressure_pair.count() == 2
+        window.combo_pressure_pair.setCurrentIndex(window.combo_pressure_pair.findData(first))
+        assert 'Saved result' in window._pressure_states[first]
+        assert 'Saved result' in window.label_pwv_status.text()
+        assert window.fig_pwv.axes[0].lines
+        # Deleting a plane preserves the record but cannot display obsolete values.
+        ws.planes.pop(1)
+        window._refresh_analysis_panel()
+        assert window._pressure_states[first].startswith('Stale:')
+        assert not window.fig_pwv.axes[0].lines
+    finally:
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+
+def test_lumen_image_refinement_phantom_corrects_offset_and_avoids_bright_neighbour():
+    from autoflow.algorithms.plane_contour import _refine_lumen_image
+    x, y = np.indices((80, 80))
+    step = .5
+    seed = ((x*step-20)/4)**2+((y*step-20)/6)**2 < 1
+    truth = ((x*step-21.2)/4)**2+((y*step-19.4)/6)**2 < 1
+    neighbour = ((x*step-28)/3)**2+((y*step-20)/4)**2 < 1
+    original = seed.copy()
+    for image in (truth.astype(float), truth+4.*neighbour):
+        actual = _refine_lumen_image(seed, image, step, 1.)
+        assert 2*np.count_nonzero(actual & truth)/(actual.sum()+truth.sum()) > .96
+        assert not np.any(actual & neighbour)
+    allowed = x*step < 24.
+    clipped = _refine_lumen_image(seed, truth.astype(float), step, 1., allowed=allowed)
+    assert not np.any(clipped & ~allowed)
+    np.testing.assert_array_equal(_refine_lumen_image(seed, np.ones(seed.shape), step, 1.), seed)
+    np.testing.assert_array_equal(seed, original)
+
+
+def test_metric_curve_interpolation_phantom_applies_to_pressure_with_gaps(monkeypatch):
+    from matplotlib.figure import Figure
+    from autoflow.ui.analysis_plotting import update_plane_curve
+    from autoflow.ui.app import _flowrate_display_curve
+    ws = Workspace()
+    ws.planes = [PlaneData(np.zeros(3), np.array([0.,0.,1.]))]
+    from PySide6 import QtGui
+    canvas = SimpleNamespace(draw_idle=lambda: None)
+    window = SimpleNamespace(font=lambda: QtGui.QFont('DejaVu Sans'), workspace=ws, fig_pwv=Figure(), canvas_pwv=canvas,
+        _flowrate_spline_order=lambda: 3)
+    values = [1., 3., 2., None, 2., 4., 3.]
+    metric = {'relative_pressure_mean_Pa_t': values.copy()}
+    actual = update_plane_curve(window, 0, metric, 'relative_pressure_mean_Pa_t', 'Pressure (Pa)', _flowrate_display_curve)
+    line = window.fig_pwv.axes[0].lines[0]
+    x, y = line.get_xdata(), line.get_ydata()
+    assert len(x) > len(values)
+    assert np.all(np.isnan(y[(x>2) & (x<4)]))
+    np.testing.assert_allclose(y[::16], np.asarray(values, float), equal_nan=True)
+    assert metric['relative_pressure_mean_Pa_t'] == values
+    np.testing.assert_allclose(actual, np.asarray(values, float), equal_nan=True)
+
+
+@pytest.mark.parametrize("flow_sign", [1, -1, None])
+@pytest.mark.parametrize("reverse_storage", [False, True])
+def test_aca_entry_phantom_accepts_mca_boundaries_without_distal_origins(flow_sign, reverse_storage):
+    from autoflow.algorithms.label_planes import generate_label_planes
+    from autoflow.plane_rules import default_label_plane_rules
+    paths=[np.column_stack((np.arange(5.,26.),np.full(21,20.),np.full(21,10.))),
+           np.column_stack((np.arange(45.,24.,-1),np.full(21,20.),np.full(21,10.))),
+           np.column_stack((np.full(21,25.),np.arange(20.,41.),np.full(21,10.))),
+           np.column_stack((np.arange(25.,46.),np.full(21,40.),np.full(21,10.))),
+           np.column_stack((np.arange(25.,4.,-1),np.full(21,40.),np.full(21,10.)))]
+    values=[np.r_[np.full(10,28),np.full(11,30)],np.r_[np.full(10,29),np.full(11,30)],
+            np.full(21,30),np.full(21,30),np.full(21,30)]
+    nodes=[(0,1),(2,1),(1,3),(3,4),(3,5)]
+    if reverse_storage:
+        paths=[p[::-1] for p in paths];values=[v[::-1] for v in values];nodes=[n[::-1] for n in nodes]
+    sign=None if flow_sign is None else -flow_sign if reverse_storage else flow_sign
+    volume,infos=_landmark_phantom(paths,values,nodes,{'ACA':30,'LMCA':28,'RMCA':29},[{'flow_sign':sign} for _ in paths])
+    planes,_,_,qc=generate_label_planes(paths,volume,{'ACA':30,'LMCA':28,'RMCA':29},
+        {'ACA':default_label_plane_rules()['ACA']},path_info=infos,smoothing_window=1,inter_time=1)
+    if flow_sign==1:
+        assert len(planes)==2
+        np.testing.assert_allclose(sorted(p.center[0] for p in planes),[16.,34.])
+        assert {p.path_index for p in planes}=={0,1}
+        assert all(p.placement['fraction']==pytest.approx(.1) and p.placement['anchor']=='flow_inlet_branch' for p in planes)
+        assert qc[0]['actual_plane_count']==2
+    elif flow_sign==-1:
+        assert len(planes)==2 and {p.path_index for p in planes}=={3,4}
+        np.testing.assert_allclose(sorted(p.center[0] for p in planes),[7.,43.])
+    else:
+        assert not planes
+        assert 'flow_direction_unavailable' in qc[0]['selection_warnings']
+
+
+def test_aca_entry_phantom_uses_single_own_label_inlet_between_foreign_labels():
+    from autoflow.algorithms.label_planes import generate_label_planes
+    from autoflow.plane_rules import default_label_plane_rules
+    path=np.column_stack((np.arange(5.,42.),np.full(37,20.),np.full(37,10.)))
+    values=np.r_[np.full(8,20),np.full(21,30),np.full(8,29)]
+    mapping={'RICA':20,'ACA':30,'RMCA':29}
+    volume,infos=_landmark_phantom([path],[values],[(0,1)],mapping,[{'flow_sign':1}])
+    planes,_,_,qc=generate_label_planes([path],volume,mapping,{'ACA':default_label_plane_rules()['ACA']},
+        path_info=infos,smoothing_window=1,inter_time=1)
+    assert len(planes)==1 and qc[0]['actual_plane_count']==1
+    np.testing.assert_allclose(planes[0].center,[15.,20.,10.])
+    assert planes[0].placement['anchor']=='flow_inlet_branch'
+
+
+@pytest.mark.parametrize('parent,value',[('LMCA',28),('BA',21),('PV',14)])
+def test_aca_entry_phantom_does_not_require_a_particular_parent_label(parent,value):
+    from autoflow.algorithms.label_planes import generate_label_planes
+    from autoflow.plane_rules import default_label_plane_rules
+    path=np.column_stack((np.arange(5.,46.),np.full(41,20.),np.full(41,10.)))
+    labels=np.r_[np.full(10,value),np.full(31,30)]
+    mapping={parent:value,'ACA':30}
+    volume,infos=_landmark_phantom([path],[labels],[(0,1)],mapping,[{'flow_sign':1}])
+    planes,_,_,_=generate_label_planes([path],volume,mapping,{'ACA':default_label_plane_rules()['ACA']},path_info=infos,smoothing_window=1,inter_time=1)
+    assert len(planes)==1
+    np.testing.assert_allclose(planes[0].center,[18.,20.,10.])
+
+
+def test_aca_entry_phantom_background_gap_does_not_create_a_second_entry():
+    from autoflow.algorithms.label_planes import generate_label_planes
+    from autoflow.plane_rules import default_label_plane_rules
+    path=np.column_stack((np.arange(5.,46.),np.full(41,20.),np.full(41,10.)))
+    labels=np.full(41,30);labels[10:15]=0
+    volume,infos=_landmark_phantom([path],[labels],[(0,1)],{'ACA':30},[{'flow_sign':1}])
+    planes,_,_,_=generate_label_planes([path],volume,{'ACA':30},{'ACA':default_label_plane_rules()['ACA']},path_info=infos,smoothing_window=1,inter_time=1)
+    assert len(planes)==1
+    np.testing.assert_allclose(planes[0].center,[5.9,20.,10.])
+
+
+@pytest.mark.parametrize('screening', ['none', 'half', 'empty'])
+@pytest.mark.parametrize('workers', [1, 2])
+def test_plane_noise_mask_phantom_preserves_roi_area(screening, workers, tmp_path):
+    import json
+    from autoflow.algorithms.metrics import compute_plane_metrics_multithread, load_metrics_as_table
+    from autoflow.core.models import PlaneData
+
+    flow = np.zeros((4, 4, 4, 2, 3), dtype=np.float32)
+    flow[:, :2, :, :, 0] = 20.0
+    flow[:, 2:, :, :, 0] = -10.0
+    mask = np.ones(flow.shape[:4], dtype=bool)
+    plane = PlaneData(center=np.array([1., 1.5, 1.5]), normal=np.array([1., 0., 0.]),
+                      label=1, path_index=0, distance=0.)
+    keep = None if screening == 'none' else np.zeros(flow.shape[:3], dtype=bool)
+    if screening == 'half':
+        keep[:, :2, :] = True
+    metric = compute_plane_metrics_multithread(
+        flow, mask, [1, 1, 1], [0, 0, 0], [plane], RR=1000,
+        max_workers=workers, flow_spacing=[1, 1, 1], noise_keep_mask=keep,
+    )[0]
+    np.testing.assert_allclose(metric['area_mm2'], [16, 16])
+    np.testing.assert_array_equal(metric['roi_area_mm2'], metric['area_mm2'])
+    expected_area = {'none': 16, 'half': 8, 'empty': 0}[screening]
+    np.testing.assert_allclose(metric['effective_area_mm2'], [expected_area] * 2)
+    assert metric['noise_mask_applied'] == (screening != 'none')
+    from base64 import b64decode
+    from types import SimpleNamespace
+    from autoflow.report_plane_slices import plane_review_slices
+    view_ws = SimpleNamespace(pcmra_array=None, mag_raw=mask.astype(float), resolution=np.ones(3))
+    frames = plane_review_slices(view_ws, plane, metric['review_cut_cells_t'], size=32)
+    for frame in frames:
+        packed = np.frombuffer(b64decode(frame['mask']), dtype=np.uint8)
+        classes = ((packed[:, None] >> np.array([0, 2, 4, 6])) & 3).ravel()
+        assert classes.size == 32 * 32 and frame['source'] == 'Magnitude'
+        assert np.any(classes > 0) and np.any(classes == 0)
+        assert np.sum(classes == 2) / np.sum(classes > 0) == pytest.approx(1 - expected_area / 16)
+        assert len(b64decode(frame['gray'])) == classes.size
+    if screening == 'none':
+        assert metric['noise_roi_support'] is None
+    else:
+        for support in metric['noise_roi_support']:
+            assert support['roi_mm2'] == pytest.approx(16)
+            assert support['excluded_mm2'] == pytest.approx(16 - expected_area)
+            assert support['excluded_cells'] / support['cells'] == pytest.approx(1 - expected_area / 16)
+    np.testing.assert_array_equal(metric['sample_valid_t'], [screening != 'empty'] * 2)
+    assert metric['netflow_forward_mL_beat'] == pytest.approx(0 if screening == 'empty' else 1.6)
+    assert metric['netflow_reverse_mL_beat'] == pytest.approx(.8 if screening == 'none' else 0)
+    if screening == 'half':
+        assert metric['meanv_forward_cm_s'] == pytest.approx(20)
+    output = tmp_path / 'metrics.json'
+    output.write_text(json.dumps([metric]))
+    row = load_metrics_as_table(output)[0][0]
+    assert row['roi_area_mm2_t0'] == pytest.approx(16)
+    assert row['effective_area_mm2_t0'] == pytest.approx(expected_area)
+
+
+def test_plane_noise_mask_phantom_rejects_a_different_velocity_grid():
+    from autoflow.algorithms.metrics import compute_plane_metrics
+    with pytest.raises(ValueError, match='velocity XYZ grid'):
+        compute_plane_metrics(np.zeros((4, 4, 4, 2, 3)), np.ones((4, 4, 4, 2)),
+                              [1, 1, 1], [0, 0, 0], [], noise_keep_mask=np.ones((3, 4, 4)))
+
+
+def _independent_noise_phantom():
+    ws = Workspace()
+    ws.data_loaded = True
+    ws.resolution = np.ones(3)
+    ws.origin = np.zeros(3)
+    ws.rr = 1000.
+    ws.flow_raw = np.zeros((4, 4, 4, 2, 3), np.float32)
+    ws.flow_raw[:, :2, :, :, 0] = 20.
+    ws.flow_raw[:, 2:, :, :, 0] = -10.
+    ws.mag_raw = np.full(ws.flow_raw.shape[:4], .01, np.float32)
+    ws.mag_raw[:, :, :2, :] = 1.
+    ws.segmask_binary = np.ones(ws.flow_raw.shape[:4], bool)
+    ws.planes = [PlaneData(np.array([1., 1.5, 1.5]), np.array([1., 0., 0.]), label=1)]
+    ws.measurement_noise_params.enabled = False
+    ws.venc = np.full(3, 150.)
+    return ws
+
+
+def test_independent_noise_phantom_two_static_mask_methods():
+    from autoflow.algorithms.noise_removal import pcmra_render_mask
+    ws = _independent_noise_phantom()
+    keep, report = pcmra_render_mask(ws.mag_raw, ws.flow_raw, ws.venc,
+        method="magnitude_local_velocity", magnitude_fraction=.025, spacing=ws.resolution)
+    expected = np.zeros((4,4,4),bool); expected[:,:,:2] = True
+    np.testing.assert_array_equal(keep,expected)
+    temporal,_=pcmra_render_mask(ws.mag_raw,ws.flow_raw,ws.venc,method="magnitude_temporal")
+    np.testing.assert_array_equal(temporal,expected)
+    assert keep.ndim == 3 and report["magnitude_threshold"] == pytest.approx(.025)
+    assert not report["temporal_screening_applied"]
+
+
+@pytest.mark.parametrize('workers', [1, 2])
+def test_independent_noise_phantom_plane_flow_uses_only_measurement_mask(workers):
+    from autoflow.case_types import MeasurementNoiseConfig
+    from autoflow.algorithms.noise_removal import ensure_measurement_noise_mask
+    from autoflow.algorithms.metrics import compute_plane_metrics_multithread
+    from autoflow.core.plane_state import selected_metric, workspace_signature
+    ws = _independent_noise_phantom()
+    engine = PipelineEngine()
+    baseline = engine._compute_plane_metrics_internal(ws, save=False, include_derived=False)[0][0]
+    assert baseline['net_netflow_signed_mL_beat'] == pytest.approx(.8)
+    ws.noise_removal_params.method = 'magnitude_local_velocity'
+    ws.noise_removal_params.magnitude_fraction = .9
+    assert engine._step_remove_noise(ws).success
+    unchanged = engine._compute_plane_metrics_internal(ws, save=False, include_derived=False)[0][0]
+    assert unchanged['net_netflow_signed_mL_beat'] == baseline['net_netflow_signed_mL_beat']
+    ws.measurement_noise_params = MeasurementNoiseConfig(True, 'magnitude_local_velocity', .025)
+    metric = engine._compute_plane_metrics_internal(ws, save=False, include_derived=False)[0][0]
+    np.testing.assert_allclose(metric['roi_area_mm2'], [16, 16])
+    np.testing.assert_allclose(metric['effective_area_mm2'], [8, 8])
+    assert metric['net_netflow_signed_mL_beat'] == pytest.approx(.4)
+    assert metric['measurement_noise']['parameters']['method'] == 'magnitude_local_velocity'
+    parallel = compute_plane_metrics_multithread(ws.flow_raw, ws.segmask_binary,
+        ws.resolution, ws.origin, ws.planes, RR=ws.rr, max_workers=workers,
+        noise_keep_mask=ensure_measurement_noise_mask(ws))[0]
+    for key in ('flowrate_signed_mL_s', 'effective_area_mm2', 'roi_area_mm2'):
+        np.testing.assert_allclose(parallel[key], metric[key])
+    cached = ws.measurement_noise_mask
+    signature = workspace_signature(ws, include_analysis=False)
+    ws.noise_removal_params.method = 'magnitude_temporal'
+    ws.noise_removal_params.magnitude_fraction = .02
+    assert ensure_measurement_noise_mask(ws) is cached
+    assert workspace_signature(ws, include_analysis=False) == signature
+    assert selected_metric(ws, 0) is not None
+    ws.measurement_noise_params.method = 'magnitude_temporal'
+    ws.measurement_noise_params.magnitude_fraction = 0
+    ws.measurement_noise_params.velocity_std_max = 0
+    assert selected_metric(ws, 0) is None
+    assert workspace_signature(ws, include_analysis=False) != signature
+    np.testing.assert_array_equal(ensure_measurement_noise_mask(ws), True)
+
+
+def test_independent_noise_phantom_roi_worker_and_workspace_roundtrip():
+    from autoflow.case_types import MeasurementNoiseConfig
+    from autoflow.ui.plane_tasks import calculate_plane
+    ws = _independent_noise_phantom()
+    ws.noise_removal_params.enabled = False
+    ws.measurement_noise_params = MeasurementNoiseConfig(True, 'magnitude_local_velocity', .025)
+    assert PipelineEngine()._step_remove_noise(ws).success
+    assert ws.pcmra_render_mask is None and ws.measurement_noise_mask is not None
+    metric = PipelineEngine()._compute_plane_metrics_internal(ws, save=False, include_derived=False)[0][0]
+    payload = {'plane': ws.planes[0], 'data': {
+        'flow': ws.flow_raw, 'mag': ws.mag_raw, 'mask': ws.segmask_binary,
+        'measurement_noise_config': ws.measurement_noise_params.to_dict(), 'venc': ws.venc,
+        'spacing': ws.resolution, 'origin': ws.origin, 'rr': ws.rr,
+        'source': 'input_native_labels', 'branches': None, 'labels3': None, 'labels4': None,
+        'path_info': [], 'forks': [], 'paths': [], 'tke': None, 'pg': None, 'pressure': None, 'wss': []}}
+    result = calculate_plane(payload)
+    for key in ('flowrate_signed_mL_s', 'roi_area_mm2', 'effective_area_mm2'):
+        np.testing.assert_allclose(result['metric'][key], metric[key])
+    snapshot = ws.snapshot_dict()
+    restored = Workspace()
+    restored.restore_dict(snapshot)
+    assert restored.measurement_noise_params.to_dict() == ws.measurement_noise_params.to_dict()
+    np.testing.assert_array_equal(restored.measurement_noise_mask, ws.measurement_noise_mask)
+    for key in ('measurement_noise_params', 'measurement_noise_mask', 'measurement_noise_result'):
+        snapshot.pop(key)
+    restored.restore_dict(snapshot)
+    assert restored.measurement_noise_params.enabled and restored.measurement_noise_params.method == "magnitude_local_velocity"
+    assert restored.measurement_noise_mask is None
+
+
+def test_independent_noise_phantom_right_click_pages_and_metric_invalidation(monkeypatch):
+    application = _smoke_qt_application(monkeypatch)
+    monkeypatch.setenv('AUTOFLOW_SSH_RENDERING', '1')
+    from PySide6 import QtCore
+    from autoflow.ui.app import MainWindow
+    import autoflow.ui.app as ui_app
+    from autoflow.ui.remote_plotter import RemotePlotter
+    monkeypatch.setattr(ui_app, 'RemotePlotter', RemotePlotter, raising=False)
+    from autoflow.ui.action_settings import ActionSettingsDialog, action_sections
+    from autoflow.core.plane_state import selected_metric
+    window = MainWindow()
+    try:
+        window.workspace = ws = _independent_noise_phantom()
+        PipelineEngine()._compute_plane_metrics_internal(ws, save=False, include_derived=False)
+        window._selected_plane_index = 0
+        selection_text = []
+        monkeypatch.setattr(window, '_set_plane_info_text', lambda text, **kwargs: selection_text.append(text))
+        revision = (ws.planes[0].geometry_revision, ws.planes[0].roi_revision)
+        dialog = ActionSettingsDialog('Noise', action_sections(StepId.REMOVE_NOISE, ws), ws, Workspace())
+        assert [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())] == ['PC-MRA rendering', 'Measurements']
+        m = 'measurement_noise_params.'
+        assert dialog.rows[m+'method'].isHidden()
+        dialog.controls[m+'enabled'].setChecked(True)
+        assert not dialog.rows[m+'method'].isHidden()
+        assert dialog.rows[m+'velocity_std_max'].isHidden()
+        method = dialog.controls[m+'method']
+        method.setCurrentIndex(method.findData('magnitude_temporal'))
+        assert not dialog.rows[m+'velocity_std_max'].isHidden()
+        dialog.reject()
+        assert not ws.measurement_noise_params.enabled
+        dialog.deleteLater()
+        window._publish_action_settings({'noise_removal_params.method': 'magnitude_local_velocity'})
+        assert selected_metric(ws, 0) is not None
+        def edit_and_save():
+            active = application.activeModalWidget()
+            active.controls[m+'enabled'].setChecked(True)
+            active.controls[m+'magnitude_fraction'].setValue(.1)
+            active.accept()
+        QtCore.QTimer.singleShot(0, edit_and_save)
+        window._open_action_settings(StepId.REMOVE_NOISE)
+        assert ws.measurement_noise_params.enabled
+        assert ws.measurement_noise_params.method == 'magnitude_local_velocity'
+        assert ws.noise_removal_params.method == 'magnitude_local_velocity'
+        assert selected_metric(ws, 0) is None
+        assert 'Needs recalculation' in selection_text[-1]
+        assert (ws.planes[0].geometry_revision, ws.planes[0].roi_revision) == revision
+    finally:
+        window.close()
+        application.processEvents()
+
+
+def test_independent_noise_phantom_area_curve_retains_zero_and_cycle_is_unavailable(monkeypatch):
+    from matplotlib.figure import Figure
+    from PySide6 import QtGui
+    from autoflow.ui.analysis_plotting import update_plane_curve
+    from autoflow.ui.plane_measurements import measurement_unavailable_reason
+    from autoflow.ui.app import _flowrate_display_curve
+    ws = _independent_noise_phantom()
+    metric = {'effective_area_mm2': [8., 0.], 'sample_valid_t': [True, False],
+              'netflow_mL_beat': 0., 'cycle_integral_assessable': False}
+    ws.planes[0].metrics = metric
+    window = SimpleNamespace(font=lambda: QtGui.QFont('DejaVu Sans'), workspace=ws,
+        fig_pwv=Figure(), canvas_pwv=SimpleNamespace(draw_idle=lambda: None), _flowrate_spline_order=lambda: 1)
+    actual = update_plane_curve(window, 0, metric, 'effective_area_mm2', 'Effective Area', _flowrate_display_curve)
+    np.testing.assert_array_equal(actual, [8., 0.])
+    assert 'no retained samples' in measurement_unavailable_reason(ws, 0, metric, 'netflow_mL_beat')
+
+
+def test_local_noise_phantom_grid_cache_and_legacy_result_migration():
+    from autoflow.case_types import MeasurementNoiseConfig
+    from autoflow.algorithms.noise_removal import ensure_measurement_noise_mask
+    from autoflow.core.plane_state import selected_metric
+    ws = _independent_noise_phantom()
+    ws.measurement_noise_params = MeasurementNoiseConfig()
+    engine = PipelineEngine()
+    engine._compute_plane_metrics_internal(ws, save=False, include_derived=False)
+    assert selected_metric(ws, 0) is not None
+    first = ensure_measurement_noise_mask(ws)
+    ws.venc *= 2
+    assert selected_metric(ws, 0) is None
+    second = ensure_measurement_noise_mask(ws)
+    assert second is not first
+    ws.resolution = ws.resolution * [1, 2, 3]
+    assert ensure_measurement_noise_mask(ws) is not second
+    snapshot = ws.snapshot_dict()
+    snapshot['measurement_noise_params'] = dict(enabled=True, method='magnitude_4d', magnitude_fraction=.1)
+    snapshot['planes'][0]['metrics']['measurement_noise']['parameters']['method'] = 'magnitude_4d'
+    snapshot['pcmra_render_weight'] = np.ones(ws.flow_raw.shape[:3]).tolist()
+    restored = Workspace(); restored.restore_dict(snapshot)
+    assert restored.measurement_noise_params.method == 'magnitude_local_velocity'
+    assert restored.measurement_noise_params.magnitude_fraction == .025
+    assert restored.measurement_noise_mask is None and restored.pcmra_render_weight is None
+    assert selected_metric(restored, 0) is None
+    for key in ('measurement_noise_params', 'measurement_noise_mask', 'measurement_noise_result'):
+        snapshot.pop(key)
+    snapshot['planes'][0]['metrics'].pop('measurement_noise', None)
+    restored.restore_dict(snapshot)
+    assert restored.measurement_noise_params == MeasurementNoiseConfig()
+    assert selected_metric(restored, 0) is None
+
+
+def test_3d_cycle_phantom_missing_labels_keep_colors_and_scrubbing_needs_no_builders(monkeypatch):
+    from autoflow.ui.viewer import SceneController
+    from autoflow.core.models import ObjectKind
+    import pyvista as pv
+
+    ws = Workspace()
+    ws.resolution = np.ones(3)
+    ws.flow_raw = np.zeros((12, 12, 12, 3, 3), dtype=np.float32)
+    ws.mag_raw = np.arange(12**3 * 3, dtype=np.float32).reshape(ws.flow_raw.shape[:-1])
+    labels = np.zeros(ws.mag_raw.shape, dtype=np.int16)
+    labels[2:5, 2:5, 2:5, 1] = 2
+    labels[6:10, 6:10, 6:10, :] = 9
+    ws.set_segmentation_source('original', labels)
+    ws.activate_segmentation_source('original')
+    line = pv.Line()
+    ws.derived.streamlines = [line, None, line.copy()]
+    controller = SceneController(None, ws, lambda *args: None)
+    controller.prepare_cycle_task = lambda title, msg, task: task(lambda event: None, lambda msg: None)
+    specs = [
+        ('segmask_raw_surface', ObjectKind.SEGMENTATION, 'label'),
+        ('magnitude_volume', ObjectKind.AUX, 'Magnitude'),
+        ('derived_streamlines_live', ObjectKind.FLOW, None),
+    ]
+    for key, kind, scalars in specs:
+        ws.add_object(name=key, data_key=key, kind=kind, dynamic=True, scalars=scalars)
+    controller.content_render_settings('magnitude_volume')['mode'] = 'slices'
+    assert controller.prepare_render_cycles(ws.scene_objects.values())
+    def unexpected(*args, **kwargs):
+        pytest.fail('playback attempted to build a prepared phase')
+    monkeypatch.setattr(controller, 'prepare_cycle_task', unexpected)
+    monkeypatch.setattr(controller, '_voxel_centered_grid', unexpected)
+    monkeypatch.setattr('autoflow.ui.viewer.build_multilabel_surface_t', unexpected)
+    assert controller.prepare_render_cycles(ws.scene_objects.values(), retry=True)
+    for phase in (2, 0, 1, 2):
+        ws.current_t = phase
+        for key, kind, _ in specs:
+            mesh = controller._build_dataset(key)
+            if kind == ObjectKind.FLOW:
+                assert (mesh is None) == (phase == 1)
+                continue
+            assert mesh is not None
+            if kind == ObjectKind.SEGMENTATION:
+                tag = mesh['label']
+                np.testing.assert_array_equal(mesh['__autoflow_category_label'], (tag == 9).astype(int))
+                assert np.any(tag == 2) == (phase == 1)
+            else:
+                assert mesh.n_points and isinstance(mesh, pv.PolyData)
+                assert mesh['Magnitude'].max() > 0

@@ -54,10 +54,13 @@ def generate_nnunet_auto_segmentation(
     origin,
     model_folder,
     *,
-    backend="nnUNet",
+    backend="nnUNet4D",
     checkpoint_name="checkpoint_final.pth",
     folds=None,
     device="cpu",
+    gpu_memory_limit_gb=24,
+    ram_memory_limit_gb=64,
+    prediction_mode='all',
     auto_label_map="",
     case_id="autoflow_case",
     step_size=0.5,
@@ -69,6 +72,8 @@ def generate_nnunet_auto_segmentation(
     progress_callback=None,
     grouped_preprocessing=None,
 ):
+    from .ram_budget import validate_memory_limits
+    gpu_memory_limit_gb, ram_memory_limit_gb = validate_memory_limits(gpu_memory_limit_gb, ram_memory_limit_gb)
     if str(backend or "").strip().lower() != "nnunet":
         if str(backend or "").strip().lower() in _NNUNET_4D_BACKENDS:
             return generate_nnunet_4d_auto_segmentation(
@@ -80,6 +85,9 @@ def generate_nnunet_auto_segmentation(
                 checkpoint_name=checkpoint_name,
                 folds=folds,
                 device=device,
+                gpu_memory_limit_gb=gpu_memory_limit_gb,
+                ram_memory_limit_gb=ram_memory_limit_gb,
+                prediction_mode=prediction_mode,
                 auto_label_map=auto_label_map,
                 case_id=case_id,
                 num_processes_preprocessing=num_processes_preprocessing,
@@ -241,7 +249,8 @@ def generate_nnunet_auto_segmentation(
             preprocessing_device=preprocessing_device,
         )
         result = _run_subprocess(command, runner=runner, progress_callback=progress_callback,
-                                 output_dir=output_dir, progress_total=total_stages)
+                                 output_dir=output_dir, progress_total=total_stages,
+                                 gpu_memory_limit_gb=gpu_memory_limit_gb, ram_memory_limit_gb=ram_memory_limit_gb)
         if getattr(result, "returncode", 0) != 0 and use_gpu_preprocessing:
             gpu_preprocessing_fallback_reason = _subprocess_failure_details(result)
             output_dir = tmp_root / "output_cpu_preprocessing"
@@ -271,7 +280,8 @@ def generate_nnunet_auto_segmentation(
                 fallback_reason=gpu_preprocessing_fallback_reason,
             )
             result = _run_subprocess(command, runner=runner, progress_callback=progress_callback,
-                                     output_dir=output_dir, progress_total=total_stages)
+                                     output_dir=output_dir, progress_total=total_stages,
+                                     gpu_memory_limit_gb=gpu_memory_limit_gb, ram_memory_limit_gb=ram_memory_limit_gb)
         if getattr(result, "returncode", 0) != 0:
             stdout = getattr(result, "stdout", "") or ""
             stderr = getattr(result, "stderr", "") or ""
@@ -327,6 +337,9 @@ def generate_nnunet_auto_segmentation(
             "model_folder": str(model_path),
             "checkpoint": str(checkpoint_name),
             "device": str(resolved_device),
+            "memory_limits": dict(getattr(result, 'memory_limits', {}) or {
+                'gpu_limit_bytes': int(gpu_memory_limit_gb * 1e9),
+                'ram_limit_bytes': int(ram_memory_limit_gb * 1e9)}),
             "folds": list(folds),
             "channel_names": list(channel_names),
             "nnunet_spatial_order": list(_NNUNET_TARGET_SPATIAL_ORDER),

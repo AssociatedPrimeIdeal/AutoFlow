@@ -9,6 +9,7 @@ from ..plane_rules import normalize_label_plane_rules
 
 
 ANCHORS = (
+    ("Straight continuous trunk", "straight_label_trunk"),
     ("Label branch", "label_branch"),
     ("Branch at vessel connection", "label_reference_branch"),
     ("Flow-entry branch", "flow_inlet_branch"),
@@ -236,6 +237,7 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
         scope.currentIndexChanged.connect(self.refresh)
         inlet = QtWidgets.QComboBox()
         inlet.addItem("Any observed endpoint", "any")
+        inlet.addItem("Terminal endpoint", "terminal")
         inlet.addItem("Lowest Z terminal endpoint", "lowest_z")
         inlet.setCurrentIndex(inlet.findData(spec.get("outlet_selection", spec.get("inlet_selection", "any"))))
         self.table.setCellWidget(row, 9, inlet); inlet.currentIndexChanged.connect(self.refresh)

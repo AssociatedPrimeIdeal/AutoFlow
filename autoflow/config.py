@@ -1,5 +1,5 @@
 from .plane_rules import smoothing_options
-from .case_types import normalize_dicom_backend
+from .case_types import normalize_dicom_backend, NoiseRemovalConfig
 from .plane_rules import default_label_plane_rules, load_plane_rules_file, normalize_label_plane_rules
 import copy
 import json
@@ -345,7 +345,11 @@ DEFAULT_CONFIG_BUNDLE: Dict[str, Dict[str, Any]] = {
         "ignore_embedded_segmentation": False,
     },
     "noise_removal": {"enabled": True, "method": "magnitude_temporal", "magnitude_fraction": 0.05, "velocity_std_max": 0.80,
-                      "coherence_enabled": True, "coherence_strength": "strong"},
+                      "local_magnitude_ratio": 0.75, "local_sigma_mm": 2.0, "velocity_gate_enabled": True,
+                      "velocity_percentile": 90.0, "velocity_threshold": 0.1},
+    "measurement_noise": {"enabled": True, "method": "magnitude_local_velocity", "magnitude_fraction": 0.025,
+                          "velocity_std_max": 0.80, "local_magnitude_ratio": 0.75, "local_sigma_mm": 2.0,
+                          "velocity_gate_enabled": True, "velocity_percentile": 90.0, "velocity_threshold": 0.1},
     "phase_unwrapping": {
         "mask_source": "auto",
         "device": "auto",
@@ -369,7 +373,7 @@ DEFAULT_CONFIG_BUNDLE: Dict[str, Dict[str, Any]] = {
         "cc_rel_min_ratio": 0.10,
         "min_edge_points": 9,
         "graph_connectivity": 26,
-        "cycle_flow_threshold": 0.3,
+        "cycle_flow_threshold": 0.25,
         "cycle_preserve_connectivity": True,
         "junction_cluster_enabled": True,
         "junction_cluster_max_extent_voxels": 0.0,
@@ -488,7 +492,7 @@ DEFAULT_CONFIG_BUNDLE: Dict[str, Dict[str, Any]] = {
     "pressure_gradient": {
         "method": "ppe",
         "smoothing_sigma": 0.0,
-        "support_erosion_iters": 1,
+        "support_erosion_iters": 0,
         "use_convective_acceleration": True,
         "render": {
             **copy.deepcopy(DEFAULT_METRIC_RENDER_STYLES["pressure_gradient"]),
@@ -558,6 +562,9 @@ DEFAULT_CONFIG_BUNDLE: Dict[str, Dict[str, Any]] = {
         "auto_checkpoint": "auto",
         "auto_folds": "single",
         "auto_device": "auto",
+        "auto_prediction_mode": "all",
+        "auto_gpu_memory_limit_gb": 24.0,
+        "auto_ram_memory_limit_gb": 64.0,
         "auto_label_map": "",
     },
     "colorbar": copy.deepcopy(DEFAULT_SHARED_COLORBAR_CFG),
@@ -1027,7 +1034,7 @@ def _build_derived_metrics_config(config_bundle: Dict[str, Dict[str, Any]]) -> D
         "pressure_gradient_rho": float(pressure_gradient_cfg.get("rho", legacy_cfg.get("pressure_gradient_rho", shared_rho))),
         "pressure_gradient_viscosity": float(pressure_gradient_cfg.get("viscosity", legacy_cfg.get("pressure_gradient_viscosity", shared_viscosity))),
         "pressure_gradient_smoothing_sigma": float(pressure_gradient_cfg.get("smoothing_sigma", legacy_cfg.get("pressure_gradient_smoothing_sigma", 0.0))),
-        "pressure_gradient_support_erosion_iters": int(pressure_gradient_cfg.get("support_erosion_iters", legacy_cfg.get("pressure_gradient_support_erosion_iters", 1))),
+        "pressure_gradient_support_erosion_iters": int(pressure_gradient_cfg.get("support_erosion_iters", legacy_cfg.get("pressure_gradient_support_erosion_iters", 0))),
         "pressure_gradient_layer_opacity": float(pressure_gradient_cfg.get("render", {}).get("opacity", legacy_cfg.get("pressure_gradient_layer_opacity", 1.0))),
         "relative_pressure_layer_opacity": float(pressure_gradient_cfg.get("render", {}).get("relative_pressure", {}).get("opacity", legacy_cfg.get("relative_pressure_layer_opacity", 1.0))),
         "pressure_gradient_use_convective_acceleration": bool(pressure_gradient_cfg.get("use_convective_acceleration", legacy_cfg.get("pressure_gradient_use_convective_acceleration", True))),
@@ -1052,9 +1059,10 @@ def apply_config_bundle_to_workspace(workspace: Workspace, config_bundle: Dict[s
         if key not in labels_cfg and key in skeleton_cfg:
             labels_cfg[key] = copy.deepcopy(skeleton_cfg[key])
     workspace.loader_params = LoaderParams.from_dict(config_bundle.get("loader", {}))
-    from .case_types import PhaseUnwrappingConfig, NoiseRemovalConfig
+    from .case_types import PhaseUnwrappingConfig, NoiseRemovalConfig, MeasurementNoiseConfig
     workspace.phase_unwrap_params = PhaseUnwrappingConfig.from_dict(config_bundle.get("phase_unwrapping", {}))
     workspace.noise_removal_params = NoiseRemovalConfig.from_dict(config_bundle.get("noise_removal", {}))
+    workspace.measurement_noise_params = MeasurementNoiseConfig.from_dict(config_bundle.get("measurement_noise", {}))
     workspace.skeleton_params = SkeletonParams.from_dict(skeleton_cfg)
     workspace.label_params = LabelParams.from_dict(labels_cfg)
     workspace.skeleton_params.label_map = copy.deepcopy(workspace.label_params.label_map)
@@ -1082,7 +1090,7 @@ def bundle_to_autoflow_kwargs(config_bundle: Dict[str, Dict[str, Any]]) -> Dict[
     loader_cfg = config_bundle.get("loader", {})
     bpc_cfg = loader_cfg.get("background_phase_correction", {})
     unwrap_cfg = config_bundle.get("phase_unwrapping", {}) or {}
-    noise_cfg = config_bundle.get("noise_removal", {}) or {}
+    noise_cfg = NoiseRemovalConfig.from_dict(config_bundle.get("noise_removal", {})).to_dict()
     plane_cfg = config_bundle.get("planes", {})
     skeleton_cfg = config_bundle.get("skeleton", {})
     streamline_cfg = config_bundle.get("streamlines", {})
@@ -1131,8 +1139,11 @@ def bundle_to_autoflow_kwargs(config_bundle: Dict[str, Dict[str, Any]]) -> Dict[
         "noise_removal_method": str(noise_cfg.get("method", "magnitude_temporal")),
         "noise_magnitude_fraction": float(noise_cfg.get("magnitude_fraction", 0.05)),
         "noise_velocity_std_max": float(noise_cfg.get("velocity_std_max", 0.80)),
-        "noise_coherence_enabled": bool(noise_cfg.get("coherence_enabled", True)),
-        "noise_coherence_strength": str(noise_cfg.get("coherence_strength", "strong")),
+        "noise_local_magnitude_ratio": float(noise_cfg.get("local_magnitude_ratio", 0.75)),
+        "noise_local_sigma_mm": float(noise_cfg.get("local_sigma_mm", 2.0)),
+        "noise_velocity_gate_enabled": bool(noise_cfg.get("velocity_gate_enabled", True)),
+        "noise_velocity_percentile": float(noise_cfg.get("velocity_percentile", 90.0)),
+        "noise_velocity_threshold": float(noise_cfg.get("velocity_threshold", 0.1)),
         "phase_unwrap_device": str(unwrap_cfg.get("device", "auto") or "auto"),
         "phase_unwrap_tfc": bool(unwrap_cfg.get("tfc", True)),
         "phase_unwrap_lap4d_ts": float(unwrap_cfg.get("lap4d_ts", 2.0)),
@@ -1170,7 +1181,7 @@ def bundle_to_autoflow_kwargs(config_bundle: Dict[str, Dict[str, Any]]) -> Dict[
         "cc_rel_min_ratio": float(skeleton_cfg.get("cc_rel_min_ratio", 0.10)),
         "min_edge_points": max(0, int(skeleton_cfg.get("min_edge_points", skeleton_cfg.get("min_edge_count", 9)) or 0)),
         "graph_connectivity": skeleton_cfg.get("graph_connectivity", 26),
-        "cycle_flow_threshold": skeleton_cfg.get("cycle_flow_threshold", 0.3),
+        "cycle_flow_threshold": skeleton_cfg.get("cycle_flow_threshold", 0.25),
         "cycle_preserve_connectivity": skeleton_cfg.get("cycle_preserve_connectivity", True),
         "junction_cluster_enabled": skeleton_cfg.get("junction_cluster_enabled", True),
         "junction_cluster_max_extent_voxels": skeleton_cfg.get("junction_cluster_max_extent_voxels", 0.0),
@@ -1195,11 +1206,14 @@ def bundle_to_autoflow_kwargs(config_bundle: Dict[str, Dict[str, Any]]) -> Dict[
         "pressure_method": str(derived_cfg.get("pressure_method", "ppe") or "ppe"),
         "force_recompute_seg": bool(config_bundle.get("segmentation", {}).get("force_recompute_auto_cache", False)),
         "write_segmentation_cache": bool(config_bundle.get("segmentation", {}).get("write_auto_cache", True)),
-        "autoseg_backend": str(config_bundle.get("segmentation", {}).get("auto_backend", "nnUNet") or "nnUNet"),
+        "autoseg_backend": 'nnUNet4D',
         "autoseg_model": str(config_bundle.get("segmentation", {}).get("auto_model", "") or ""),
         "autoseg_checkpoint": str(config_bundle.get("segmentation", {}).get("auto_checkpoint", "auto") or "auto"),
         "autoseg_folds": str(config_bundle.get("segmentation", {}).get("auto_folds", "single") or "single"),
         "autoseg_device": str(config_bundle.get("segmentation", {}).get("auto_device", "auto") or "auto"),
+        "autoseg_prediction_mode": str(config_bundle.get('segmentation', {}).get('auto_prediction_mode', 'all')),
+        "autoseg_gpu_memory_limit_gb": float(config_bundle.get("segmentation", {}).get("auto_gpu_memory_limit_gb", 24.0)),
+        "autoseg_ram_memory_limit_gb": float(config_bundle.get("segmentation", {}).get("auto_ram_memory_limit_gb", 64.0)),
         "autoseg_label_map": str(config_bundle.get("segmentation", {}).get("auto_label_map", "") or ""),
         **copy.deepcopy(render_settings),
     }

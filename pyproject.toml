@@ -12,6 +12,7 @@ license = { file = "LICENSE" }
 classifiers = ["License :: OSI Approved :: MIT License"]
 dependencies = [
   "numpy",
+  "psutil>=5.9",
   "scipy",
   "pyamg>=5.0,<6",
   "scikit-image",
