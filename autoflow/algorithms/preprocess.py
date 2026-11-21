@@ -11,6 +11,7 @@ from scipy.ndimage import (
 )
 
 from ..core.models import SkeletonParams
+from ..label_volume import static_label_frame
 from ..task_control import check_cancelled
 
 
@@ -43,6 +44,36 @@ def binarize_segmask(segmask_labels):
     return (np.asarray(segmask_labels) > 0).astype(bool)
 
 
+def sparse_temporal_foreground(labels):
+    """Index spatial cells occupied in any phase when the index saves memory."""
+    if labels.ndim != 4 or labels.nbytes < 16 * 1024**2:
+        return None
+    occupied = np.any(labels, axis=3)
+    bytes_per_point = 3 * np.dtype(np.intp).itemsize + labels.shape[3] * labels.itemsize
+    if np.count_nonzero(occupied) * bytes_per_point > labels.nbytes // 4:
+        return None
+    points = np.nonzero(occupied)
+    return points, labels[points]
+
+
+def temporal_group_region(labels, values, foreground):
+    """Return the spatial box and exact XYZT membership of a vascular group."""
+    if foreground is None:
+        return (slice(None),) * 3, np.isin(labels, values)
+    points, samples = foreground
+    membership = np.isin(samples, values)
+    active = membership.any(axis=1)
+    if not np.any(active):
+        return (slice(0, 0),) * 3, np.empty((0, 0, 0, labels.shape[3]), dtype=bool)
+    group_points = [axis[active] for axis in points]
+    box = tuple(slice(int(axis.min()), int(axis.max()) + 1) for axis in group_points)
+    shape = tuple(extent.stop - extent.start for extent in box)
+    # The component filter consumes one 3D phase at a time.
+    mask = np.moveaxis(np.zeros((labels.shape[3],) + shape, dtype=bool), 0, -1)
+    local_points = tuple(axis - extent.start for axis, extent in zip(group_points, box))
+    mask[local_points] = membership[active]
+    return box, mask
+
 
 def merge_segmask_to_3d(segmask_binary_4d):
     seg = np.asarray(segmask_binary_4d, dtype=bool)
@@ -67,8 +98,9 @@ def majority_vote_labels_3d(segmask_labels, *, backend="auto"):
         raise ValueError(f'segmentation labels must be 3D or 4D, got {seg.shape}')
     if not seg.size:
         raise ValueError('need at least one array to stack')
-    if seg.shape[3] == 1:
-        return seg[..., 0].copy()
+    static = static_label_frame(seg)
+    if static is not None:
+        return static.copy()
     if backend == "cuda" or (backend == "auto" and seg.size >= 262_144):
         from ..task_control import TaskCancelled
         try:
@@ -182,6 +214,23 @@ def _component_keep_mask(counts, resolution, mode="absolute", min_volume_mm3=50.
     return keep
 
 
+def _filter_large_components_cuda(mask, resolution, mode, minimum, ratio, connectivity):
+    # Keep small calls on CPU. Largest-only ties depend on CPU component order.
+    if mask.size < 262_144 or str(mode).strip().lower() == "largest":
+        return None
+    try:
+        import cupy as cp
+        from cupyx.scipy.ndimage import label as cuda_label
+        structure = np.ones((3, 3, 3), dtype=bool) if connectivity in (2, 3, 26) else None
+        labels, count = cuda_label(cp.asarray(np.ascontiguousarray(mask)), structure=structure)
+        counts = cp.asnumpy(cp.bincount(labels.ravel(), minlength=count + 1))
+        counts[0] = 0
+        keep = _component_keep_mask(counts, resolution, mode, minimum, ratio)
+        return cp.asnumpy(cp.asarray(keep)[labels])
+    except (ImportError, RuntimeError, MemoryError):
+        return None
+
+
 def filter_connected_components(mask_3d, resolution, mode="absolute", min_volume_mm3=50.0, rel_min_ratio=0.01, connectivity=3):
     m = np.asarray(mask_3d, dtype=bool)
     if m.ndim != 3:
@@ -193,12 +242,16 @@ def filter_connected_components(mask_3d, resolution, mode="absolute", min_volume
     region = _component_bbox(m)
     if region is None:
         return np.zeros(m.shape, dtype=bool)
-    lab, counts = _component_counts(m[region], connectivity=connectivity)
-    keep = _component_keep_mask(counts, resolution, mode, min_volume_mm3, rel_min_ratio)
-    if all(sl.start == 0 and sl.stop == size for sl, size in zip(region, m.shape)):
-        return keep[lab]
+    cropped = m[region]
+    retained = _filter_large_components_cuda(cropped, resolution, mode, min_volume_mm3, rel_min_ratio, connectivity)
+    if retained is None:
+        lab, counts = _component_counts(cropped, connectivity=connectivity)
+        keep = _component_keep_mask(counts, resolution, mode, min_volume_mm3, rel_min_ratio)
+        retained = keep[lab]
+    if cropped.shape == m.shape:
+        return retained
     output = np.zeros(m.shape, dtype=bool)
-    output[region] = keep[lab]
+    output[region] = retained
     return output
 
 
@@ -321,6 +374,13 @@ def _preprocess_single_component(mask_3d, params):
     return m.astype(bool)
 
 
+def skeleton_morphology_enabled(params):
+    return (params.do_closing or params.do_opening
+            or any(getattr(params, name, 0) > 0 for name in (
+                "dilation_iters", "erosion_iters", "closing_iters", "opening_iters"))
+            or (params.gaussian_enabled and params.gaussian_sigma > 0))
+
+
 def preprocess_mask_for_skeleton(mask_3d, params=None, resolution=None, *, return_details=False,
                                  post_morphology=None):
     """Merge-group morphology first, connected-component selection last.
@@ -334,6 +394,21 @@ def preprocess_mask_for_skeleton(mask_3d, params=None, resolution=None, *, retur
     if resolution is None:
         resolution = np.array([1.0, 1.0, 1.0])
     resolution = np.asarray(resolution, dtype=float).reshape(3)
+    component_options = dict(
+        mode=getattr(params, "cc_filter_mode", "hybrid"),
+        min_volume_mm3=getattr(params, "min_cc_volume_mm3", 50.0),
+        rel_min_ratio=getattr(params, "cc_rel_min_ratio", 0.10),
+        connectivity=SKELETON_CC_CONNECTIVITY,
+    )
+    remove_components = getattr(params, "remove_small_cc", False)
+    if post_morphology is None and not skeleton_morphology_enabled(params):
+        # Filtering drops whole source components. The retained source support
+        # is the filtered mask itself, so no new component map is needed.
+        out = filter_connected_components(m, resolution, **component_options) if remove_components else m
+        if return_details:
+            return out, {"morphology_mask": m if remove_components else m.copy(),
+                         "retained_source_mask": out.copy()}
+        return out
     # A padded group crop permits morphology across nearby source components
     # and avoids treating each tight component bounding box as an image edge.
     out = np.zeros_like(m, dtype=bool)
@@ -354,15 +429,8 @@ def preprocess_mask_for_skeleton(mask_3d, params=None, resolution=None, *, retur
     if post_morphology is not None:
         out = np.asarray(post_morphology(out), dtype=bool)
     morphology_mask = out.copy()
-    if getattr(params, "remove_small_cc", False):
-        out = filter_connected_components(
-            out,
-            resolution,
-            mode=getattr(params, "cc_filter_mode", "hybrid"),
-            min_volume_mm3=getattr(params, "min_cc_volume_mm3", 50.0),
-            rel_min_ratio=getattr(params, "cc_rel_min_ratio", 0.10),
-            connectivity=SKELETON_CC_CONNECTIVITY,
-        )
+    if remove_components:
+        out = filter_connected_components(out, resolution, **component_options)
     if not return_details:
         return out.astype(bool)
     retained_source = np.zeros_like(m)
@@ -387,100 +455,6 @@ def preprocess_mask_for_skeleton(mask_3d, params=None, resolution=None, *, retur
             retained_source[region] |= source & out[region][tuple(nearest)]
     return out.astype(bool), {"morphology_mask": morphology_mask,
                               "retained_source_mask": retained_source}
-
-
-def separate_longitudinal_label_contacts(mask_3d, label_mask_3d, label_values, resolution=None,
-                                         min_contact_voxels=8, elongation_threshold=2.5,
-                                         force_pairs=None):
-    """Conservatively cut elongated side-by-side contacts between labels.
-
-    This keeps the group mask as the skeleton input.  It only uses the source
-    labels to identify a contact interface whose physical extent is strongly
-    elongated; compact interfaces (the usual end-to-end label transitions)
-    are left untouched.
-    """
-    mask = np.asarray(mask_3d, dtype=bool)
-    labels = np.asarray(label_mask_3d)
-    if mask.shape != labels.shape or mask.ndim != 3:
-        raise ValueError("mask_3d and label_mask_3d must be matching 3D arrays")
-    values = sorted({int(value) for value in (label_values or []) if int(value) != 0})
-    if len(values) < 2 or not np.any(mask):
-        return mask.copy()
-    spacing = np.ones(3, dtype=float) if resolution is None else np.asarray(resolution, dtype=float).reshape(3)
-    out = mask.copy()
-    structure = np.ones((3, 3, 3), dtype=bool)
-    forced = {tuple(sorted((int(pair[0]), int(pair[1])))) for pair in (force_pairs or [])}
-    distance_fields = {}
-
-    for value_index, first in enumerate(values[:-1]):
-        for second in values[value_index + 1:]:
-            first_region = (labels == first) & mask
-            second_region = (labels == second) & mask
-            # Use the same 26-neighbour notion that the graph builder can
-            # connect, so diagonal voxel contacts are not left behind.
-            interface = (
-                (first_region & binary_dilation(second_region, structure=structure)) |
-                (second_region & binary_dilation(first_region, structure=structure))
-            )
-            if not np.any(interface):
-                continue
-
-            interface_labels, count = label(interface, structure=structure)
-            for contact_id in range(1, int(count) + 1):
-                contact = interface_labels == contact_id
-                coords = np.argwhere(contact)
-                pair_forced = (int(first), int(second)) in forced
-                if len(coords) < int(min_contact_voxels) and not pair_forced:
-                    continue
-                if not pair_forced:
-                    extents = (coords.max(axis=0) - coords.min(axis=0) + 1) * spacing
-                    ordered = np.sort(extents)
-                    if ordered[-1] < 3.0 * float(np.min(spacing)):
-                        continue
-                    elongation = float(ordered[-1] / max(ordered[-2], 1e-6))
-                    if elongation < float(elongation_threshold):
-                        continue
-
-                # Do not cut through a one-voxel-thick vessel.  The distance
-                # check is evaluated per side of the contact and remains
-                # independent of the symbolic label names.
-                if first not in distance_fields:
-                    distance_fields[first] = distance_transform_edt(labels == first, sampling=spacing)
-                if second not in distance_fields:
-                    distance_fields[second] = distance_transform_edt(labels == second, sampling=spacing)
-                first_radius = distance_fields[first]
-                second_radius = distance_fields[second]
-                radius_threshold = 0.75 * float(np.min(spacing))
-                safe = contact & (
-                    ((labels == first) & (first_radius >= radius_threshold)) |
-                    ((labels == second) & (second_radius >= radius_threshold))
-                )
-                if np.any(safe):
-                    out[safe] = False
-    return out
-
-
-def separate_special_label_contacts(mask_3d, label_mask_3d, special_label_values, resolution=None):
-    """Separate contacts between the configured special segmentation labels.
-
-    The group mask remains the single skeleton input.  Only interfaces between
-    the supplied special labels are cut; every other label pair is untouched.
-    This is intentionally a small, deterministic wrapper around the legacy
-    contact-removal primitive, with all special pairs forced so that a close
-    side-by-side contact cannot be interpreted as one branch by the skeleton
-    graph builder.
-    """
-    values = sorted({int(value) for value in (special_label_values or []) if int(value) != 0})
-    if len(values) < 2:
-        return np.asarray(mask_3d, dtype=bool).copy()
-    pairs = [(first, second) for index, first in enumerate(values[:-1]) for second in values[index + 1:]]
-    return separate_longitudinal_label_contacts(
-        mask_3d,
-        label_mask_3d,
-        values,
-        resolution=resolution,
-        force_pairs=pairs,
-    )
 
 
 def largest_connected_component(mask, connectivity=3):

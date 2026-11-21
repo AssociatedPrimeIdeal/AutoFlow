@@ -4,11 +4,12 @@
   "min_seeds": 50,
   "seed_mode": "fixed",
   "seed_count": 250,
-  "terminal_speed": 0.01,
+  "terminal_speed": 0.0,
+  "release_mode": "continuous",
   "rng_seed": 0,
   "tube_radius": 0.25,
   "color": "deepskyblue",
-  "color_mode": "per_plane",
+  "color_mode": "random_per_plane",
   "temporal_cache_mb": 512.0,
   "seed_region": "segmentation",
   "seed_distribution": "uniform",
@@ -16,5 +17,9 @@
   "integration_step_mm": null,
   "display_style": "trails",
   "display_min_speed_cm_s": 0.0,
-  "trail_duration_ms": 100.0
+  "trail_duration_ms": 50.0,
+  "trail_length_mm": 16.0,
+  "visible_seed_fraction": 0.05,
+  "head_style": "dot",
+  "arrow_length_mm": 3.0
 }

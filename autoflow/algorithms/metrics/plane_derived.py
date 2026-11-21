@@ -97,7 +97,8 @@ def summarize_plane_derived_metrics(plane, mask4d, spacing, origin, branch_label
                                     branch_grid=None, mask_phase_lookup=None,
                                     support_mesh_cache=None, pressure_gradient_support_mask=None, *,
                                     segmentation_labels_3d=None, segmentation_labels_4d=None,
-                                    _tke_prepared=False, sampling_context=None, field_spacing=None):
+                                    _tke_prepared=False, sampling_context=None, field_spacing=None,
+                                    include_pixelwise=True):
     mask4d = _ensure_mask4d(mask4d)
     spacing = np.asarray(spacing, dtype=float).reshape(3)
     origin = np.asarray(origin, dtype=float).reshape(3)
@@ -182,15 +183,17 @@ def summarize_plane_derived_metrics(plane, mask4d, spacing, origin, branch_label
                 segmentation_labels_3d=segmentation_labels_3d,
                 segmentation_labels_4d=segmentation_labels_4d, voxel_centered=voxel_centered,
             )
-            entry["roi_source_frame"] = np.asarray([
-                -1 if slice_spec is None else slice_spec["roi_source_frame"]], dtype=np.int32)
-            entry["roi_carried_forward"] = np.asarray([
-                False if slice_spec is None else slice_spec["roi_carried_forward"]], dtype=np.uint8)
+            if include_pixelwise:
+                entry["roi_source_frame"] = np.asarray([
+                    -1 if slice_spec is None else slice_spec["roi_source_frame"]], dtype=np.int32)
+                entry["roi_carried_forward"] = np.asarray([
+                    False if slice_spec is None else slice_spec["roi_carried_forward"]], dtype=np.uint8)
 
         from ..roi_time import roi_pixel_metadata
         provenance = slice_cache.get('_roi_frame_provenance', {}).get(tidx, {})
-        entry.update(roi_pixel_metadata(provenance.get('source_frames', []),
-            provenance.get('mode') == 'interpolated', provenance.get('weight'), provenance.get('mode', 'missing')))
+        if include_pixelwise:
+            entry.update(roi_pixel_metadata(provenance.get('source_frames', []),
+                provenance.get('mode') == 'interpolated', provenance.get('weight'), provenance.get('mode', 'missing')))
         sampled_pressure_support = None
         if pressure_support is not None and slice_spec is not None:
             sampled_pressure_support = np.asarray(sample_field(
@@ -204,9 +207,10 @@ def summarize_plane_derived_metrics(plane, mask4d, spacing, origin, branch_label
             ).reshape(-1)
             if tke_series_vals.size:
                 areas = np.asarray(slice_spec["areas"], dtype=float).reshape(-1)
-                entry["cell_area_mm2"] = areas.astype(np.float32)
-                entry["tke_J_m3"] = tke_series_vals.astype(np.float32)
-                entry["lumen_mask"] = np.ones_like(tke_series_vals, dtype=np.uint8)
+                if include_pixelwise:
+                    entry["cell_area_mm2"] = areas.astype(np.float32)
+                    entry["tke_J_m3"] = tke_series_vals.astype(np.float32)
+                    entry["lumen_mask"] = np.ones_like(tke_series_vals, dtype=np.uint8)
 
         if has_pressure_gradient and slice_spec is not None:
             vec = np.asarray(
@@ -221,18 +225,20 @@ def summarize_plane_derived_metrics(plane, mask4d, spacing, origin, branch_label
             if vec.ndim == 2 and vec.shape[1] == 3:
                 if areas.size == 0:
                     areas = np.asarray(slice_spec["areas"], dtype=float).reshape(-1)
-                    entry.setdefault("cell_area_mm2", areas.astype(np.float32))
-                    entry.setdefault("lumen_mask", np.ones(len(areas), dtype=np.uint8))
+                    if include_pixelwise:
+                        entry.setdefault("cell_area_mm2", areas.astype(np.float32))
+                        entry.setdefault("lumen_mask", np.ones(len(areas), dtype=np.uint8))
                 valid = np.all(np.isfinite(vec), axis=1)
                 if sampled_pressure_support is not None:
                     valid &= sampled_pressure_support
                 vec = np.where(valid[:, None], vec, np.nan)
-                entry["pressure_gradient_valid"] = valid.astype(np.uint8)
                 pg_mag_vals = np.linalg.norm(vec, axis=1)
                 pg_normal_vals = np.dot(vec, normal)
-                entry["pressure_gradient_mag_Pa_m"] = pg_mag_vals.astype(np.float32)
-                entry["pressure_gradient_normal_Pa_m"] = pg_normal_vals.astype(np.float32)
-                entry["pressure_gradient_vec_Pa_m"] = vec.astype(np.float32)
+                if include_pixelwise:
+                    entry["pressure_gradient_valid"] = valid.astype(np.uint8)
+                    entry["pressure_gradient_mag_Pa_m"] = pg_mag_vals.astype(np.float32)
+                    entry["pressure_gradient_normal_Pa_m"] = pg_normal_vals.astype(np.float32)
+                    entry["pressure_gradient_vec_Pa_m"] = vec.astype(np.float32)
 
         if has_relative_pressure and slice_spec is not None:
             vals = np.asarray(
@@ -247,14 +253,16 @@ def summarize_plane_derived_metrics(plane, mask4d, spacing, origin, branch_label
             if vals.size:
                 if areas.size == 0:
                     areas = np.asarray(slice_spec["areas"], dtype=float).reshape(-1)
-                    entry.setdefault("cell_area_mm2", areas.astype(np.float32))
-                    entry.setdefault("lumen_mask", np.ones(len(areas), dtype=np.uint8))
+                    if include_pixelwise:
+                        entry.setdefault("cell_area_mm2", areas.astype(np.float32))
+                        entry.setdefault("lumen_mask", np.ones(len(areas), dtype=np.uint8))
                 valid = np.isfinite(vals)
                 if sampled_pressure_support is not None:
                     valid &= sampled_pressure_support
                 rp_vals = np.where(valid, vals, np.nan)
-                entry["relative_pressure_valid"] = valid.astype(np.uint8)
-                entry["relative_pressure_Pa"] = rp_vals.astype(np.float32)
+                if include_pixelwise:
+                    entry["relative_pressure_valid"] = valid.astype(np.uint8)
+                    entry["relative_pressure_Pa"] = rp_vals.astype(np.float32)
 
         if tke_series_vals.size:
             tke_mean_t.append(_weighted_mean(tke_series_vals, areas))
@@ -308,7 +316,8 @@ def summarize_plane_derived_metrics(plane, mask4d, spacing, origin, branch_label
             wss_peak_t.append(0.0)
             wss_p95_t.append(0.0)
 
-        pixelwise["timepoints"].append(entry)
+        if include_pixelwise:
+            pixelwise["timepoints"].append(entry)
 
     if has_tke:
         _append_summary(summary, "tke_mean_J_m3", tke_mean_t)

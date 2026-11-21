@@ -113,6 +113,15 @@
         "RMCA",
         "ACA"
       ],
+      "merge_contacts": {
+        "vertebrobasilar_arteries": [
+          ["LICA", "LPCA"],
+          ["LCarotid", "LPCA"],
+          ["RICA", "RPCA"],
+          ["LMCA", "LPCA"],
+          ["RMCA", "RPCA"]
+        ]
+      },
       "browser_color": "#862e9c",
       "skeleton_color": "#862e9c",
       "graph_color": "#9c36b5",

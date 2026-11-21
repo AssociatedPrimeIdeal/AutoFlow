@@ -17,8 +17,14 @@ def _extract_surface(dataset):
 
 def build_multilabel_surface(labels_3d, spacing, origin=(0, 0, 0)):
     labels = np.asarray(labels_3d, dtype=np.int32)
-    if not np.any(labels > 0):
+    foreground = labels > 0
+    indices = [np.flatnonzero(foreground.any(axis=axes)) for axes in ((1, 2), (0, 2), (0, 1))]
+    if not indices[0].size:
         return None
+    lower = np.asarray([axis[0] for axis in indices])
+    box = tuple(slice(axis[0], axis[-1] + 1) for axis in indices)
+    labels = labels[box]
+    origin = np.asarray(origin).reshape(-1)[:3] + lower * np.asarray(spacing).reshape(-1)[:3]
     grid = pv.ImageData()
     grid.dimensions = np.array(labels.shape) + 1
     grid.spacing = tuple(float(x) for x in np.asarray(spacing).reshape(-1)[:3])

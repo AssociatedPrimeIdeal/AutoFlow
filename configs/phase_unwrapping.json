@@ -1,4 +1,5 @@
 {
+  "dv_target": "hv",
   "mask_source": "auto",
   "device": "auto",
   "tfc": true,

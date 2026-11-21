@@ -13,7 +13,13 @@ __pycache__/
 /dicom/
 /paper/
 /pics/
-/docs/
+# Version the feature inventory alongside the application.
+/docs/*
+!/docs/en/
+/docs/en/*
+!/docs/en/developer/
+/docs/en/developer/*
+!/docs/en/developer/feature-inventory.md
 /outputs/
 /@eaDir/
 Thumbs.db

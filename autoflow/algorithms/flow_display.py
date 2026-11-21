@@ -2,6 +2,24 @@
 
 import numpy as np
 import pyvista as pv
+from functools import lru_cache
+from vtkmodules.vtkFiltersCore import vtkAppendPolyData
+
+
+def pathline_fixed_color(workspace, plane_index):
+    """Resolve a plane colour only when quantitative scalar colours are off."""
+    if int(plane_index) in workspace.pathline_colors or workspace.streamline_params.pathline_color_mode not in {'velocity', 'age'}:
+        return workspace.pathline_color_for_plane(plane_index)
+    return None
+
+
+def pathline_render_kwargs(mesh, *, point_size=3., line_width=1.):
+    """Shared lightweight particle/head/trail material for GUI and QC movies."""
+    result = dict(render_points_as_spheres=True, point_size=max(1., float(point_size)),
+                  render_lines_as_tubes=True, line_width=max(.25, float(line_width)), lighting=False)
+    if 'PathlineRGBA' in mesh.point_data:
+        result.update(scalars='PathlineRGBA', rgba=True, clim=(0, 255), show_scalar_bar=False)
+    return result
 
 
 def pathline_color_style(workspace, plane_index):
@@ -41,7 +59,7 @@ def _point_subset(mesh, indices):
     return result
 
 
-def clip_flow_lines(mesh, minimum_cm_s=0., *, phase_min=None, phase_max=None):
+def clip_flow_lines(mesh, minimum_cm_s=0., *, phase_min=None, phase_max=None, max_trail_length_mm=None):
     """Interpolate cut endpoints and preserve disjoint visible line pieces."""
     minimum = float(minimum_cm_s)
     if not np.isfinite(minimum) or minimum < 0:
@@ -57,6 +75,18 @@ def clip_flow_lines(mesh, minimum_cm_s=0., *, phase_min=None, phase_max=None):
             tests.append((values, 1., float(phase_min)))
         if phase_max is not None:
             tests.append((values, -1., -float(phase_max)))
+    if max_trail_length_mm is not None and float(max_trail_length_mm) > 0:
+        distance = np.zeros(mesh.n_points, float)
+        packed = np.asarray(mesh.lines, np.int64)
+        mesh_points = np.asarray(mesh.points)
+        cursor = 0
+        while cursor < len(packed):
+            count = int(packed[cursor]); ids = packed[cursor+1:cursor+count+1]
+            cursor += count+1
+            if count >= 2:
+                steps = np.linalg.norm(np.diff(mesh_points[ids], axis=0), axis=1)
+                distance[ids] = np.r_[np.cumsum(steps[::-1])[::-1], 0.]
+        tests.append((distance, -1., -float(max_trail_length_mm)))
     if not tests:
         return mesh
     point_keep = np.ones(mesh.n_points, bool)
@@ -65,20 +95,23 @@ def clip_flow_lines(mesh, minimum_cm_s=0., *, phase_min=None, phase_max=None):
     if np.all(point_keep):
         return mesh
     points = np.asarray(mesh.points, float)
-    packed = np.asarray(mesh.lines, np.int64).reshape(-1)
-    if not len(packed):
+    if not mesh.n_lines:
         return _point_subset(mesh, np.flatnonzero(point_keep))
-    starts, ends, breaks = [], [], []
-    cursor = 0
-    while cursor < len(packed):
-        count = int(packed[cursor]); indices = packed[cursor+1:cursor+count+1]
-        cursor += count + 1
-        if count >= 2:
-            starts.extend(indices[:-1]); ends.extend(indices[1:])
-            breaks.extend([True] + [False] * (count - 2))
-    if not starts:
+    cells = mesh.GetLines()
+    offsets = np.asarray(pv.convert_array(cells.GetOffsetsArray()))
+    connectivity = np.asarray(pv.convert_array(cells.GetConnectivityArray()))
+    lengths = np.diff(offsets)
+    line_offsets = offsets[:-1][lengths >= 2]
+    if not line_offsets.size:
         return _point_subset(mesh, np.flatnonzero(point_keep))
-    starts, ends = np.asarray(starts), np.asarray(ends)
+    segment_mask = np.ones(connectivity.size, dtype=bool)
+    segment_mask[offsets[1:][lengths > 0] - 1] = False
+    segment_indices = np.flatnonzero(segment_mask)
+    starts = connectivity[segment_indices]
+    ends = connectivity[segment_indices + 1]
+    breaks = np.zeros(connectivity.size, dtype=bool)
+    breaks[line_offsets] = True
+    breaks = breaks[segment_indices]
     lo, hi = np.zeros(len(starts)), np.ones(len(starts))
     keep = np.all(np.isfinite(points[starts]), axis=1) & np.all(np.isfinite(points[ends]), axis=1)
     for values, sign, boundary in tests:
@@ -93,20 +126,23 @@ def clip_flow_lines(mesh, minimum_cm_s=0., *, phase_min=None, phase_max=None):
     selected = np.flatnonzero(keep)
     if not len(selected):
         return _point_subset(mesh, np.flatnonzero(point_keep))
-    split = np.asarray(breaks, bool)[selected[1:]] | (np.diff(selected) != 1)
+    split = breaks[selected[1:]] | (np.diff(selected) != 1)
     split |= (hi[selected[:-1]] < 1.) | (lo[selected[1:]] > 0.)
-    groups = np.split(selected, np.flatnonzero(split) + 1)
-    left, right, weights, lines = [], [], [], []
-    offset = 0
-    for group in groups:
-        segments = np.r_[group, group[-1]]
-        left.append(starts[segments]); right.append(ends[segments])
-        weights.append(np.r_[lo[group], hi[group[-1]]])
-        count = len(group) + 1
-        lines.append(np.r_[count, np.arange(offset, offset + count)])
-        offset += count
-    left, right, weights = np.concatenate(left), np.concatenate(right), np.concatenate(weights)
-    result = pv.PolyData(points[left] + weights[:, None]*(points[right]-points[left]), lines=np.concatenate(lines))
+    group_ends = np.r_[np.flatnonzero(split), len(selected) - 1]
+    lengths = np.diff(np.r_[-1, group_ends]) + 1
+    group_offsets = np.r_[0, np.cumsum(lengths)]
+    terminal_points = group_offsets[1:] - 1
+    starts_group = np.r_[True, split]
+    segment_points = np.arange(len(selected)) + np.cumsum(starts_group) - 1
+    segments = np.empty(group_offsets[-1], dtype=np.intp)
+    weights = np.empty(group_offsets[-1])
+    segments[segment_points] = selected
+    weights[segment_points] = lo[selected]
+    segments[terminal_points] = selected[group_ends]
+    weights[terminal_points] = hi[selected[group_ends]]
+    left, right = starts[segments], ends[segments]
+    lines = pv.CellArray.from_arrays(group_offsets, np.arange(len(segments)))
+    result = pv.PolyData(points[left] + weights[:, None]*(points[right]-points[left]), lines=lines)
     for name, values in mesh.point_data.items():
         values = np.asarray(values)
         if np.issubdtype(values.dtype, np.floating):
@@ -114,6 +150,20 @@ def clip_flow_lines(mesh, minimum_cm_s=0., *, phase_min=None, phase_max=None):
             result.point_data[name] = values[left] + fraction*(values[right]-values[left])
         else:
             result.point_data[name] = values[np.where(weights < .5, left, right)]
+    # A cohort born exactly at phase_max has a visible point but no positive
+    # length segment yet. Retain it even when other particles have tails.
+    used = np.zeros(mesh.n_points, bool)
+    used[starts[selected[lo[selected] <= 1e-12]]] = True
+    used[ends[selected[hi[selected] >= 1.-1e-12]]] = True
+    isolated = np.flatnonzero(point_keep & ~used)
+    if len(isolated):
+        offset = result.n_points
+        arrays = {name: np.asarray(values) for name, values in result.point_data.items()}
+        result.points = np.vstack((result.points, points[isolated]))
+        for name, values in mesh.point_data.items():
+            result.point_data[name] = np.concatenate((arrays[name], np.asarray(values)[isolated]))
+        result.verts = np.column_stack((np.ones(len(isolated), np.int64),
+                                       np.arange(offset, offset+len(isolated)))).reshape(-1)
     for name, values in mesh.field_data.items():
         result.field_data[name] = np.asarray(values)
     if mesh.active_scalars_name in result.point_data:
@@ -124,26 +174,118 @@ def clip_flow_lines(mesh, minimum_cm_s=0., *, phase_min=None, phase_max=None):
     return result
 
 
-def pathline_display(mesh, phase, *, style="history", trail_duration_ms=100., rr_ms=1000., minimum_cm_s=0.):
+def _pathline_seed_subset(mesh, fraction):
+    """Keep the same launch sites in every cohort without changing raw paths."""
+    fraction = float(fraction)
+    if not np.isfinite(fraction) or not 0 < fraction <= 1:
+        raise ValueError('Visible seed fraction must be greater than 0 and at most 1')
+    if fraction >= 1 or 'SeedId' not in mesh.point_data:
+        return mesh
+    cached = getattr(mesh, '_flow_seed_subset', None)
+    if cached is not None and cached[0] == fraction:
+        return cached[1]
+    seeds = np.asarray(mesh['SeedId'])
+    sites = np.unique(seeds)
+    count = max(1, int(np.ceil(len(sites)*fraction)))
+    chosen = np.random.default_rng(0).choice(sites, min(count, len(sites)), replace=False)
+    keep = np.isin(seeds, chosen)
+    ids = np.flatnonzero(keep)
+    remap = np.full(mesh.n_points, -1, np.int64); remap[ids] = np.arange(len(ids))
+    packed, selected, cursor = np.asarray(mesh.lines, np.int64), [], 0
+    while cursor < len(packed):
+        size = int(packed[cursor]); line = packed[cursor+1:cursor+size+1]; cursor += size+1
+        if size and keep[line[0]]:
+            selected.append(np.r_[size, remap[line]])
+    result = pv.PolyData(np.asarray(mesh.points)[ids], lines=np.concatenate(selected) if selected else np.empty(0, np.int64))
+    for name, values in mesh.point_data.items():
+        result.point_data[name] = np.asarray(values)[ids]
+    for name, values in mesh.field_data.items():
+        result.field_data[name] = np.asarray(values).copy()
+    mesh._flow_seed_subset = (fraction, result)
+    return result
+
+
+@lru_cache(maxsize=1)
+def _particle_arrow():
+    # The tip marks the measured current position, with the shaft behind it.
+    return pv.Arrow(start=(-1., 0., 0.), direction=(1., 0., 0.), tip_length=.4,
+                    tip_radius=.14, shaft_radius=.025, tip_resolution=6, shaft_resolution=6)
+
+
+def _arrow_particle_heads(mesh, heads, length_mm):
+    vectors = mesh.point_data.get('VelocityVector_m_s')
+    if vectors is None:
+        return mesh  # Old caches need regeneration before velocity arrows.
+    vectors = np.asarray(vectors)
+    moving = np.all(np.isfinite(vectors[heads]), axis=1) & (np.linalg.norm(vectors[heads], axis=1) > 1e-9)
+    if not np.any(moving):
+        return mesh
+    points = _point_subset(mesh, heads[moving])
+    arrows = points.glyph(orient='VelocityVector_m_s', scale=False,
+                          factor=max(.01, float(length_mm)), geom=_particle_arrow())
+    base = mesh.copy(deep=False)
+    stationary = heads[~moving]
+    base.verts = np.column_stack((np.ones(len(stationary), np.int64), stationary)).reshape(-1)
+    append = vtkAppendPolyData()
+    if base.n_cells:
+        append.AddInputData(base)
+    append.AddInputData(arrows)
+    append.Update()
+    result = pv.wrap(append.GetOutput()).copy(deep=False)
+    for name, values in mesh.field_data.items():
+        result.field_data[name] = np.asarray(values)
+    if mesh.active_scalars_name in result.point_data:
+        result.set_active_scalars(mesh.active_scalars_name)
+    result._flow_display_source = (mesh, arrows)
+    return result
+
+
+def pathline_display(mesh, phase, *, style="history", trail_duration_ms=100., rr_ms=1000., minimum_cm_s=0., color=None,
+                     seed_fraction=1., trail_length_mm=0., head_style='dot', arrow_length_mm=3.):
     """Reveal full history, particle heads, or heads with finite-age tails."""
     if mesh is None or "PathlinePhase" not in mesh.point_data:
         return clip_flow_lines(mesh, minimum_cm_s)
+    mesh = _pathline_seed_subset(mesh, seed_fraction)
     target = float(np.clip(phase, 0., 1.))
     lower = None
     if style == "trails":
-        lower = max(0., target - max(float(trail_duration_ms), 0.) / max(float(rr_ms), 1e-6))
+        lower = target - max(float(trail_duration_ms), 0.) / max(float(rr_ms), 1e-6)
+        if not bool(np.asarray(mesh.field_data.get('PeriodicRelease', [False])).reshape(-1)[0]):
+            lower = max(0., lower)
+    elif style == 'history' and bool(np.asarray(mesh.field_data.get('PeriodicRelease', [False])).reshape(-1)[0]):
+        lower = 0.
     visible = clip_flow_lines(mesh, minimum_cm_s, phase_min=lower, phase_max=target)
+    if visible is not None and visible.n_points and style == 'trails' and float(trail_length_mm) > 0:
+        visible = clip_flow_lines(visible, max_trail_length_mm=trail_length_mm)
     if visible is None or not visible.n_points:
         return visible
     visible = visible.copy(deep=False)
     phases = np.asarray(visible["PathlinePhase"], float)
-    heads = np.flatnonzero(np.isclose(phases, target, atol=1e-9, rtol=0))
+    heads = np.flatnonzero(np.isclose(phases, target, atol=1e-7, rtol=0))
+    if bool(np.asarray(mesh.field_data.get('PeriodicRelease', [False])).reshape(-1)[0]) and 'ParticleAge_ms' in visible.point_data:
+        heads = heads[np.asarray(visible['ParticleAge_ms'])[heads] < float(rr_ms)-max(1e-3, float(rr_ms)*1e-6)]
     if style == "particles":
         visible = _point_subset(visible, heads)
     elif style == "trails":
         visible.verts = np.column_stack((np.ones(len(heads), np.int64), heads)).reshape(-1)
     elif style != "history":
         raise ValueError(f"Unknown pathline display style: {style}")
-    visible.point_data["ParticleAge_ms"] = np.asarray(visible["PathlinePhase"], float) * float(rr_ms)
+    if 'ParticleAge_ms' not in visible.point_data:
+        visible.point_data["ParticleAge_ms"] = np.asarray(visible["PathlinePhase"], float) * float(rr_ms)
+    if color is not None and style in {'particles', 'trails'}:
+        rgba = np.empty((visible.n_points, 4), np.uint8)
+        rgba[:, :3] = pv.Color(color).int_rgb
+        elapsed = (target-np.asarray(visible['PathlinePhase'], float))*float(rr_ms)
+        fade = np.clip(1.-elapsed/max(float(trail_duration_ms), 1e-6), 0., 1.) if style == 'trails' else np.ones(visible.n_points)
+        rgba[:, 3] = np.rint(255*(.12+.88*fade)).astype(np.uint8)
+        visible.point_data['PathlineRGBA'] = rgba
+        visible.set_active_scalars('PathlineRGBA')
+    if head_style not in {'dot', 'arrow'}:
+        raise ValueError(f'Unknown particle head style: {head_style}')
+    if head_style == 'arrow' and style in {'particles', 'trails'}:
+        current = np.flatnonzero(np.isclose(np.asarray(visible['PathlinePhase']), target, atol=1e-7, rtol=0))
+        if bool(np.asarray(mesh.field_data.get('PeriodicRelease', [False])).reshape(-1)[0]):
+            current = current[np.asarray(visible['ParticleAge_ms'])[current] < float(rr_ms)-max(1e-3, float(rr_ms)*1e-6)]
+        visible = _arrow_particle_heads(visible, current, arrow_length_mm)
     visible._flow_display_source = mesh
     return visible

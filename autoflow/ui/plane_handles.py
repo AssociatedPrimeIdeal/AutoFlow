@@ -71,7 +71,7 @@ class PlaneDragHandles:
             self.renderer.AddActor(label)
             self.axis_labels.append(label)
         self.help = vtkTextActor()
-        self.help.SetInput("Drag a cyan center to move\nDrag orange endpoints in the lower 2D views to rotate\nApply Plane to save | Esc to cancel")
+        self.help.SetInput("Drag a cyan center to move\nDrag orange endpoints in the lower 2D views to rotate\nDone to save | Esc to cancel")
         self.help.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
         self.help.SetPosition(0.02, 0.97)
         prop = self.help.GetTextProperty()

@@ -1,6 +1,7 @@
 """Canonical LoadedCase arrays, time broadcasting and complex-derived sigma."""
 
 import numpy as np
+from ...label_volume import checked_labels, label_time_view
 from ...case_types import LoadedCase, LoaderCapabilities
 
 
@@ -155,7 +156,14 @@ def normalize_loaded_case(
 ):
     flow_out, mag_out = _ensure_flow_mag_time(flow, mag)
     nt = int(flow_out.shape[3])
-    seg_out = _ensure_optional_time_volume(segmentation, nt, "segmentation", np.int16)
+    seg_out = None
+    if segmentation is not None:
+        labels = checked_labels(segmentation)
+        if labels.shape[:3] != flow_out.shape[:3]:
+            raise ValueError(f'Segmentation spatial shape {labels.shape[:3]} does not match flow {flow_out.shape[:3]}')
+        if labels.ndim == 4 and labels.shape[3] not in (1, nt):
+            raise ValueError(f'Segmentation has {labels.shape[3]} phases, expected 1 or {nt}')
+        seg_out = label_time_view(labels, nt, copy=False)
     tke_out = _ensure_optional_time_volume(tke_array, nt, "tke_array", np.float32)
     sigma_out = _ensure_optional_sigma_time(sigma, nt)
     correction_out = _ensure_optional_sigma_time(correction, nt)

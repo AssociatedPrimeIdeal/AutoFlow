@@ -61,8 +61,8 @@ class PressureComparisonMixin:
         self._plane_pressure_result = None
         if not ws.data_loaded or not (ws.paths.output_dir or ws.paths.flow_path or ws.paths.segmask_path):
             return
-        path = Path(self.pipeline._output_dir(ws)) / 'pressure_comparisons.json'
         try:
+            path = Path(self.pipeline._output_dir(ws, reserve=False)) / 'pressure_comparisons.json'
             saved = json.loads(path.read_text(encoding='utf-8'))
             if saved.get('source') == self._pressure_history_source():
                 existing = {record['pair_id'] for record in ws.derived.plane_pressure_comparisons}
@@ -93,6 +93,11 @@ class PressureComparisonMixin:
     def _pressure_record_indices(self, record):
         lookup = {plane.plane_id: i for i, plane in enumerate(self.workspace.planes)}
         return [lookup[pid] for pid in record['plane_ids'] if pid in lookup]
+
+    def _pressure_plane_name(self, index):
+        planes = self.workspace.planes
+        name = planes[index].display_name if 0 <= index < len(planes) else ""
+        return name or f"Plane {index}"
 
     def _pressure_parameter_receipt(self):
         ws = self.workspace
@@ -218,7 +223,8 @@ class PressureComparisonMixin:
         combo.clear()
         for record in records:
             indices = self._pressure_record_indices(record)
-            title = ' − '.join(f'Plane {i}' for i in indices) if len(indices) == 2 else 'Removed plane pair'
+            title = (' − '.join(self._pressure_plane_name(i) for i in indices)
+                     if len(indices) == 2 else 'Removed plane pair')
             combo.addItem(title, record['pair_id'])
         index = combo.findData(self._active_pressure_pair)
         combo.setCurrentIndex(max(0, index) if records else -1)
@@ -269,7 +275,7 @@ class PressureComparisonMixin:
         values = np.asarray(result['pressure_difference_Pa_t'], dtype=float)
         current = int(np.clip(self.workspace.current_t, 0, max(0, values.size - 1)))
         first, last = result['indices']
-        title = f'Plane {first} − Plane {last}'
+        title = ' − '.join(self._pressure_plane_name(i) for i in (first, last))
         if np.any(np.isfinite(values)):
             self.fig_pwv.clear()
             axes = self.fig_pwv.add_subplot(111)

@@ -4,6 +4,8 @@
 
 The full Windows distribution uses one small x64 C# launcher with an application-local CPython 3.11 runtime. `AutoFlow.exe` launches the complete GUI through `pythonw.exe` without a console window. The launcher requires the .NET Framework supplied with Windows 10/11. It forwards GUI arguments with Windows-compatible quoting and returns the child exit status. The distribution exposes only this GUI entry point; the internal Python interpreter remains necessary for segmentation, Labeler, rendering, multiprocessing, and build diagnostics.
 
+The launcher displays the same surfing penguin icon as the README and the GUI window. To change it, replace `autoflow/ui/assets/autoflow-logo.png`. `build.ps1` converts that PNG into a multi-resolution ICO and embeds it in `AutoFlow.exe`.
+
 The portable package excludes documentation and documentation generators. The GUI has no Docs action or F1 documentation shortcut. QC uses an English HTML page in the main work area. The PySide6 distribution includes QtWebEngine and its helper/resources for QC. `portable.json` records `documentation_bundled=false`.
 
 The Python runtime is an ordinary interpreter. Existing `sys.executable -m ...` video and Labeler launches, multiprocessing spawn workers, nnUNet's source/class discovery, `inspect.getsource`, and CuPy's NVRTC compilation retain their normal behavior. The portable `_pth` file restricts imports to the bundled runtime and application. `sitecustomize.py` initializes paths, caches, DLL directories, and the child interpreter. Regular pip installations retain their existing configuration and model defaults.

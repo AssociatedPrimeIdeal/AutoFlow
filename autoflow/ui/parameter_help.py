@@ -7,7 +7,8 @@ FLOW_HELP = {
     'integration_backend': 'GPU preferred uses CuPy/CUDA RK4 when available and falls back to VTK on failure. CPU (VTK) forces the existing tracer. GPU (CUDA) reports an error if unavailable. This applies to instantaneous 3D streamlines, including movies; pathlines retain their separate integrator.',
     'seed_region': 'Choose the domain in which trajectories may be seeded and integrated. Full FOV uses finite velocity samples; segmentation uses the vessel mask; Noise removed region uses the noise-removal keep mask independently of segmentation.',
     'seed_distribution': 'Uniform grid places seeds on a physical grid. Random samples seeds within the selected domain. Grid spacing controls the uniform count; count/ratio settings apply only to Random.',
-    'grid_spacing_mm': 'Physical spacing between uniform seeds, in millimetres. For 3D streamlines, 0 chooses three voxel spacings independently along each axis. Smaller spacing creates more trajectories and takes longer.',
+    'surface_grid_3d': 'Use acquisition spacing for 3D segmentation meshes, or inspect segmentation on the 1 mm skeleton grid. This setting applies to the scene surfaces only.',
+    'grid_spacing_mm': 'The automatic spacing is three voxels per axis, shown in millimetres in LR × AP × FH order. Enter a positive value to set the same spacing on all axes. Enter 0 to restore automatic spacing. Smaller spacing creates more trajectories and takes longer.',
     'seed_mode': 'For Random seeding, choose an explicit count or a fraction of eligible voxels. Uniform-grid counts are determined by spacing and support.',
     'seed_count': 'Number of random seeds requested in the selected domain. The actual supported count is displayed after generation.',
     'seed_ratio': 'Fraction of eligible voxels used as random seeds. The minimum seed count is also applied. This has no effect on uniform-grid seeding.',
@@ -24,10 +25,16 @@ FLOW_HELP = {
     'pathline_seed_distribution': 'Random seeds use count/ratio controls; Uniform grid uses physical grid spacing inside the selected plane domain.',
     'pathline_grid_spacing_mm': 'Physical spacing in millimetres between uniform plane seeds.',
     'pathline_integration_step_mm': 'Physical pathline integration step in millimetres, or auto. It is independent of the spacing between launch points.',
-    'pathline_temporal_cache_mb': 'Memory budget in MiB for retained temporal velocity data used by pathline integration. It does not change the requested seed count.',
+    'pathline_release_mode': 'Every phase releases a new cohort at each acquired phase, with one warm-up cycle and a one-cycle particle lifetime. Single batch releases only at the selected launch phase. Both use the acquired time-dependent velocity.',
+    'pathline_terminal_speed': 'Integration stopping threshold in m/s. Default 0 preserves slow motion and particles passing through zero velocity before reversal. A positive threshold can end a trajectory before reverse flow begins.',
+    'pathline_temporal_cache_mb': 'CPU masked-field preparation budget in MiB. Larger batches prefer CUDA when available; its shared upload is guarded by free GPU memory. This does not change seed count.',
     'pathline_display_style': 'Show complete particle histories, current particles, or particles with short trails. This reuses the integrated paths.',
     'pathline_trail_duration_ms': 'Visible age of the short particle trail, in milliseconds. Integration results are unchanged.',
-    'pathline_color_mode': 'Colour pathlines by plane, group, a uniform colour, velocity, or particle age. This changes display only.',
+    'pathline_trail_length_mm': 'Maximum visible trail arc length in millimetres. Zero removes the length limit. Only presentation changes; raw measured trajectories remain intact.',
+    'pathline_visible_seed_fraction': 'Fraction of launch sites shown, with every release cohort retained for the selected sites. At least one site remains visible. Selection stays fixed during playback; full raw trajectories remain cached.',
+    'pathline_head_style': 'Dot is the default. Arrow follows the current measured velocity, with its tip at the current particle position. Stationary particles remain dots. This reuses cached trajectories.',
+    'pathline_arrow_length_mm': 'Physical arrow-head symbol length in millimetres; it does not scale or change the measured velocity. Old caches without velocity vectors must be regenerated for arrows.',
+    'pathline_color_mode': 'Assign stable random colours by persistent plane identity, or use the ordered plane/group palette, a uniform colour, velocity or particle age. Colours do not change during playback; manual overrides take priority.',
 }
 
 SHARED_HELP = {

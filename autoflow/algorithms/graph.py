@@ -34,7 +34,7 @@ def _edge_is_in_label(points, label, segmentation_labels, spacing, origin=(0, 0,
 
 
 def build_graph_from_points(points, spacing, connectivity=26, *, segmentation_labels=None, origin=(0, 0, 0),
-                            separated_label_values=(), triangle_records=None, review_stages=None):
+                            separated_label_values=(), blocked_label_pairs=(), triangle_records=None, review_stages=None):
     """Connect voxel-center skeleton points by face (6) or face/edge/corner (26)."""
     connectivity = validate_graph_connectivity(connectivity)
     points = np.asarray(points, dtype=float).reshape(-1, 3)
@@ -53,7 +53,8 @@ def build_graph_from_points(points, spacing, connectivity=26, *, segmentation_la
                       & np.isclose(np.max(delta, axis=1), 1., rtol=0, atol=1e-7)]
     edges = np.asarray(pairs, dtype=int).reshape(-1, 2) if len(pairs) > 0 else np.empty((0, 2), dtype=int)
     separated = {int(value) for value in separated_label_values if int(value) > 0}
-    if segmentation_labels is not None and len(separated) > 1 and len(edges):
+    blocked = {frozenset(map(int, pair)) for pair in blocked_label_pairs}
+    if segmentation_labels is not None and (len(separated) > 1 or blocked) and len(edges):
         # Separate skeleton passes must not acquire direct branch-to-branch
         # contacts when the merged point set is searched for voxel neighbors.
         # Trunk interfaces are retained: only two distinct configured branch
@@ -64,7 +65,7 @@ def build_graph_from_points(points, spacing, connectivity=26, *, segmentation_la
             count = max(3, int(np.ceil(np.max(np.abs((ends[1] - ends[0]) / spacing)) * 4)) + 1)
             samples = ends[0] + np.linspace(0., 1., count)[:, None] * (ends[1] - ends[0])
             values = set(_sample_graph_labels(samples, segmentation_labels, spacing, origin))
-            keep.append(len(values & separated) < 2)
+            keep.append(len(values & separated) < 2 and not any(pair <= values for pair in blocked))
         edges = edges[np.asarray(keep, dtype=bool)]
     graph = GraphData(points=points, edges=edges)
     if review_stages is not None:
@@ -139,6 +140,35 @@ def remove_triangle_cycles(graph, *, segmentation_labels=None, spacing=(1, 1, 1)
     # Only the triangle's internal edges become self-edges under this mapping.
     new_edges = new_edges[new_edges[:, 0] != new_edges[:, 1]]
     return GraphData(points=points[keep], edges=np.unique(new_edges, axis=0))
+
+
+def remove_terminal_rings(graph):
+    """Remove closed chains attached at one junction, preserving all outside arms."""
+    from collections import defaultdict
+    from .hierarchy import graph_edge_chains
+
+    network = graph_to_networkx(graph)
+    by_anchor = defaultdict(list)
+    for chain in graph_edge_chains(graph):
+        if len(chain) > 3 and chain[0] == chain[-1] and network.degree(chain[0]) > 2:
+            by_anchor[chain[0]].append(chain)
+    # Remove loops together only when a genuine outside arm remains at the
+    # attachment. An isolated figure-eight has no stem and is retained.
+    rings = [(chain, network.degree(anchor) - 2 * len(chains))
+             for anchor, chains in by_anchor.items()
+             if network.degree(anchor) > 2 * len(chains)
+             for chain in chains]
+    if not rings:
+        return graph, []
+    keep = np.ones(len(graph.points), dtype=bool)
+    records = []
+    for chain, external_count in rings:
+        keep[chain[1:-1]] = False
+        records.append(dict(points_mm=graph.points[chain].tolist(), decision="removed",
+                            reason="single_attachment_terminal_ring", external_edges=external_count))
+    keep_edges = keep[graph.edges].all(axis=1)
+    remap = np.cumsum(keep) - 1
+    return GraphData(points=graph.points[keep], edges=remap[graph.edges[keep_edges]]), records
 
 
 def remove_short_terminal_branches(graph, min_edge_points=9, *, min_edge_count=None, records=None):

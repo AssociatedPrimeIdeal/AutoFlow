@@ -6,7 +6,8 @@ from scipy.ndimage import map_coordinates
 from PySide6 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 
-from .display_settings import DisplaySettingsPanel, merge_display, saved_display_defaults, view_display
+from .display_settings import DISPLAY_COLORMAPS, DisplaySettingsPanel, merge_display, saved_display_defaults, view_display
+from .scalar_bar_controls import edit_color_limits
 from .slice_view import make_colormap
 
 
@@ -132,6 +133,46 @@ class OrthoDisplayMixin:
             cfg.update(range_mode="manual", low=self._manual_levels[0], high=self._manual_levels[1])
             self._sync_display_panel()
 
+    def _slice_colormap(self, name):
+        scope = None if self.view_grid.plane_review else name
+        cmap = self.display_state(scope)["image"]["cmap"]
+        return self._current_cmap if cmap == "auto" else cmap
+
+    def _set_slice_image_style(self, **changes):
+        content = self.combo_content.currentData()
+        if content is None:
+            return
+        state = copy.deepcopy(self.workspace.render_settings["viewer_display"])
+        state.setdefault("images", {}).setdefault(str(content), {}).update(changes)
+        self.apply_display_settings(state)
+
+    def _show_slice_colorbar_menu(self, position):
+        if self._current_volume is None:
+            return
+        menu = QtWidgets.QMenu(self.colorbar_widget)
+        menu.setObjectName("sliceColorbarMenu")
+        menu.addAction("Color limits…", self._edit_slice_color_limits)
+        menu.addAction("Use automatic limits", lambda: self._set_slice_image_style(range_mode="slice"))
+        colors = QtWidgets.QMenu("Colormap", menu)
+        menu.addMenu(colors)
+        group = QtGui.QActionGroup(colors)
+        current = self.display_state()["image"]["cmap"]
+        for name in ("auto", *DISPLAY_COLORMAPS):
+            action = colors.addAction("Content default" if name == "auto" else name)
+            action.setCheckable(True)
+            action.setChecked(name == current)
+            group.addAction(action)
+            action.triggered.connect(lambda _checked=False, cmap=name: self._set_slice_image_style(cmap=cmap))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self.colorbar_widget.viewport().mapToGlobal(position))
+
+    def _edit_slice_color_limits(self):
+        edit_color_limits(
+            self.window(), self.colorbar_item.levels(),
+            lambda limits: self._set_slice_image_style(range_mode="manual", low=limits[0], high=limits[1]),
+            title=f"2D color limits · {self._current_title}",
+        )
+
     def _image_display_range(self, image, volume, fallback, name):
         cfg = self.display_state(name)["image"]
         if cfg["range_mode"] == "manual":
@@ -209,7 +250,7 @@ class OrthoDisplayMixin:
         guides = cfg["guides"]
         # Image pixels and contour objects may change independently of style.
         # Reuse pens/LUTs when only the cardiac phase advances.
-        cmap = self._current_cmap if cfg["image"]["cmap"] == "auto" else cfg["image"]["cmap"]
+        cmap = self._slice_colormap(name)
         key = (tuple(sorted(guides.items())), cfg["view"]["background"], cfg["image"]["interpolation"],
                cmap, tuple(sorted(cfg["noise"].items())), tuple(sorted(cfg["contours"].items())),
                tuple(view.contour_items))
@@ -295,10 +336,10 @@ class OrthoDisplayMixin:
         layout_key = (cfg["colorbars"]["width"], font_size, cfg["guides"]["values"])
         if getattr(self, "_colorbar_layout_key", None) != layout_key:
             self._colorbar_layout_key = layout_key
-            self.colorbar_item.layout.setColumnFixedWidth(1, cfg["colorbars"]["width"])
-            self.colorbar_widget.setFixedWidth(cfg["colorbars"]["width"] + max(64, font_size * 6))
+            self.colorbar_item.layout.setRowFixedHeight(2, cfg["colorbars"]["width"])
+            self.colorbar_widget.setFixedHeight(cfg["colorbars"]["width"] + font_size * 2 + 24)
             self.label_value.setVisible(cfg["guides"]["values"])
-            self.label_plane_metric.setVisible(cfg["guides"]["values"])
+            self.label_plane_metric.setVisible(cfg["guides"]["values"] and self.show_plane_metric_summary)
         self._sync_display_panel()
 
     def _link_slice_range(self, name):

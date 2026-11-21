@@ -2,15 +2,22 @@ import copy
 import json
 import os
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 
 from .models import StepId, ObjectKind, GraphData, DerivedResults
-from ..rendering.style import wss_scalar_range, configured_metric_style, render_style_settings
+from .resources import available_cpu_threads, bounded_workers
+from .preprocessing import (
+    assert_same_input, case_loader_options, case_source, correction_report, joint_preprocess,
+    joint_source_stamp, missing_background_correction, preprocessing_output, retain_joint_inputs,
+    supports_joint_model, vessels_for_fit,
+)
+from ..rendering.style import wss_scalar_range, configured_metric_style, group_wireframe_color
 from ..algorithms import (
     load_input_data,
-    filter_segmask_labels, binarize_segmask, merge_segmask_to_3d,
+    binarize_segmask, merge_segmask_to_3d,
     preprocess_mask_for_skeleton,
-    separate_special_label_contacts,
     generate_skeleton_from_mask3d, generate_three_pass_special_skeleton, build_graph_from_points,
     remove_short_terminal_branches,
     segment_vessels_from_graph_and_mask,
@@ -32,8 +39,8 @@ from ..algorithms.flow_seeding import volume_seed_domain
 from ..algorithms.flow_display import pathline_color_style
 from ..algorithms.geometry_grid import measurement_segmentation, QUANTITATIVE_POLICY
 from ..case_types import InputCase
-from ..task_control import TaskCancelled, check_cancelled, report_progress
-from ..plane_io import (build_plane_records, save_planes_h5, save_planes_json, save_pwv_h5,
+from ..task_control import TaskCancelled, check_cancelled, current_cancellation_token, report_progress, task_scope
+from ..plane_io import (assign_plane_names, build_plane_records, save_planes_h5, save_planes_json, save_pwv_h5,
                         load_plane_position_payload, project_planes_to_workspace, save_plane_positions)
 from ..algorithms.label_planes import generate_label_planes
 from ..algorithms.hierarchy import build_workspace_hierarchy
@@ -297,7 +304,7 @@ class PipelineEngine:
                 continue
         return f"label_{int(label_value)}"
 
-    def _build_group_specs(self, ws, labels_3d):
+    def _build_group_specs(self, ws, labels_3d, *, contact_labels=None):
         positive = sorted(int(x) for x in np.unique(labels_3d) if int(x) != 0)
         if not positive:
             return []
@@ -319,6 +326,7 @@ class PipelineEngine:
             specs.append({
                 "name": str(group_name),
                 "labels": sorted(set(labels)),
+                "source_groups": [str(group_name)],
             })
             used.update(labels)
         # A merged label may belong to either field of view. Drop a redundant
@@ -326,9 +334,15 @@ class PipelineEngine:
         # its voxels and graph paths have one owner. Both aortic and cerebral
         # branches can then retain their real shared carotid connection.
         active_sets = [set(spec["labels"]) for spec in specs]
-        specs = [spec for index, spec in enumerate(specs) if not any(
+        all_specs = specs
+        specs = [spec for index, spec in enumerate(all_specs) if not any(
             active_sets[index] < other or (active_sets[index] == other and other_index < index)
             for other_index, other in enumerate(active_sets) if other_index != index)]
+        for spec in all_specs:
+            if any(spec is kept for kept in specs):
+                continue
+            owner = next(kept for kept in specs if set(spec['labels']) <= set(kept['labels']))
+            owner['source_groups'].extend(spec['source_groups'])
         merged_specs = []
         for spec in specs:
             overlaps = [old for old in merged_specs if set(old["labels"]) & set(spec["labels"])]
@@ -337,6 +351,7 @@ class PipelineEngine:
                 continue
             owner = overlaps[0]
             owner["labels"] = sorted(set(spec["labels"]).union(*(old["labels"] for old in overlaps)))
+            owner["source_groups"] = [name for old in overlaps for name in old["source_groups"]] + spec["source_groups"]
             merged_specs = [old for old in merged_specs if old is owner or old not in overlaps]
         specs = merged_specs
         leftovers = [int(x) for x in positive if int(x) not in used]
@@ -344,7 +359,10 @@ class PipelineEngine:
             name = self._label_name_for_value(ws, label_value)
             if any(spec["name"] == name for spec in specs):
                 name = f"{name}_{int(label_value)}"
-            specs.append({"name": name, "labels": [int(label_value)]})
+            specs.append({"name": name, "labels": [int(label_value)], "source_groups": [name]})
+        from ..algorithms.group_contacts import merge_groups_on_contacts
+        specs = merge_groups_on_contacts(specs, configured, ws.skeleton_params.label_map,
+            labels_3d if contact_labels is None else contact_labels, ws.skeleton_params.params_for_group)
         for spec in specs:
             spec["browser_color"] = ws.skeleton_params.browser_color_for_group(spec["name"])
             spec["scene_color"] = ws.skeleton_params.scene_color_for_group(spec["name"])
@@ -433,12 +451,16 @@ class PipelineEngine:
 
 
     def _missing_segmentation_message(self, ws, action):
-        if not ws.input_state.capabilities.has_segmentation:
-            return f"{action} skipped: input has no segmentation"
-        return f"{action} skipped: no segmentation available"
+        return f"{action} requires an active segmentation. Open Preprocessing to run Segment & BGC or import a mask from Edit Segmentation."
 
-    def _output_dir(self, ws):
+    def _output_dir(self, ws, *, reserve=True):
         out_dir = getattr(ws.paths, "output_dir", "") or ""
+        if out_dir and getattr(ws.paths, "output_case_id", "") and getattr(ws.paths, "output_case_name", ""):
+            from ..case_output import case_output_directory
+            return case_output_directory(os.path.dirname(out_dir), ws.paths.output_case_name,
+                                         ws.paths.output_case_id, reserve=reserve)
+        if not reserve:
+            return out_dir or os.path.dirname(ws.paths.segmask_path or ws.paths.flow_path) or "."
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
             return out_dir
@@ -462,7 +484,7 @@ class PipelineEngine:
         return obj
 
     def load_data(self, ws, log, input_source=None, progress_callback=None, reuse_existing_corr=False,
-                  apply_background_correction=False, parameter_overrides=None):
+                  apply_background_correction=False, parameter_overrides=None, prepare_joint_inputs=False):
         path = ws.paths.segmask_path or ws.paths.flow_path
         if input_source is None and not path:
             raise ValueError("data path is empty")
@@ -484,6 +506,9 @@ class PipelineEngine:
         source_metadata = getattr(load_target, "metadata", {}) if not isinstance(load_target, (str, bytes, os.PathLike)) else {}
         if isinstance(source_metadata, dict) and source_metadata.get("dual_venc_mode"):
             load_kwargs["dual_venc_mode"] = str(source_metadata["dual_venc_mode"])
+        joint_stamp = joint_source_stamp(load_target) if (ws._defer_preprocess_qc or prepare_joint_inputs) and not apply_background_correction else None
+        if joint_stamp is not None:
+            load_kwargs["include_joint_magnitude"] = "auto"
         if progress_callback is not None:
             load_kwargs["progress_callback"] = progress_callback
         try:
@@ -508,7 +533,7 @@ class PipelineEngine:
                 reason = "; ".join(str(part.get("skipped_reason", "not applied")) for part in parts)
                 raise RuntimeError(f"Background correction not applied: {reason}")
         ws._loaded_input_source = copy.deepcopy(load_target)
-        ws._loaded_input_kwargs = dict(load_kwargs)
+        ws._loaded_input_kwargs = {key: value for key, value in load_kwargs.items() if key != "progress_callback"}
         ws.pcmra_render_mask = None
         ws.pcmra_render_weight = None
         ws._noise_render_signature = None
@@ -517,7 +542,8 @@ class PipelineEngine:
         ws.measurement_noise_mask = None
         ws.measurement_noise_result = {}
         ws._measurement_noise_signature = None
-        for step in (StepId.BACKGROUND_CORRECTION, StepId.REMOVE_NOISE, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC, StepId.GENERATE_PCMRA):
+        for step in (StepId.SEGMENT_AND_BGC, StepId.BACKGROUND_CORRECTION, StepId.REMOVE_NOISE,
+                     StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC, StepId.GENERATE_PCMRA):
             ws.pipeline.completed.pop(step.value, None)
             ws.pipeline.skipped.pop(step.value, None)
         flow = np.asarray(data.flow, dtype=np.float32)
@@ -560,6 +586,8 @@ class PipelineEngine:
                 "auto_gpu_memory_limit_gb",
                 "auto_ram_memory_limit_gb",
                 "auto_label_map",
+                "transient_island_mode",
+                "transient_island_max_volume_mm3",
                 "cleanup_4d_components",
                 "cleanup_4d_mode",
                 "cleanup_4d_min_volume_mm3",
@@ -621,6 +649,7 @@ class PipelineEngine:
         ws.source_sigma = None if data.sigma is None else np.asarray(data.sigma, dtype=np.float32)
         ws.correction_raw = None if getattr(data, "correction", None) is None else np.asarray(data.correction, dtype=np.float32)
         ws.correction_high_raw = None if getattr(data, "correction_high", None) is None else np.asarray(data.correction_high, dtype=np.float32)
+        retain_joint_inputs(ws, data, joint_stamp)
         ws.source_tke_array = None if data.tke_array is None else np.asarray(data.tke_array, dtype=np.float32)
         ws.derived.tke_array = None
         ws.derived.tke_volume = None
@@ -732,7 +761,7 @@ class PipelineEngine:
         ws._video_union_surface_cache = {}
         ws._pressure_support_surface_cache = {}
         previous_groups = dict(ws.multilabel_groups or {})
-        geometry_filtered = filter_segmask_labels(geometry_temporal)
+        geometry_filtered = geometry_temporal
         if bool(getattr(getattr(ws, "segmentation", None), "cleanup_4d_components", False)) and np.asarray(geometry_filtered).ndim == 4:
             geometry_filtered = filter_4d_labeled_components(
                 geometry_filtered,
@@ -750,9 +779,11 @@ class PipelineEngine:
         ws.group_order = [str(spec["name"]) for spec in specs]
         ws.multilabel_groups = {}
         time_count = max(1, int(ws.time_count()))
-        binary_shape = voted_labels_3d.shape + (time_count,)
-        global_binary = np.zeros(binary_shape, dtype=bool)
+        global_binary = np.moveaxis(
+            np.zeros((time_count,) + voted_labels_3d.shape, dtype=bool), 0, -1)
         global_mask_3d = np.zeros(voted_labels_3d.shape, dtype=bool)
+        from ..algorithms.preprocess import sparse_temporal_foreground, temporal_group_region
+        foreground = sparse_temporal_foreground(geometry_filtered)
         morphology_groups = {}
         for spec_index, spec in enumerate(specs):
             report_progress({"stage": "segmentation_preprocess", "current": spec_index, "total": len(specs),
@@ -761,15 +792,8 @@ class PipelineEngine:
             labels = [int(x) for x in spec["labels"]]
             group_mask_3d = np.isin(voted_labels_3d, labels)
             group_params = ws.skeleton_params.params_for_group(group_name)
-            protected_values = self._special_label_values(ws, group_params, labels)
-            special_handling = str(getattr(group_params, "special_handling", "three_pass_merge") or "three_pass_merge").strip().lower().replace("-", "_")
-            contact_cut = None
-            if special_handling == "contact_surface" and getattr(group_params, "separate_special_label_contacts", True) and len(protected_values) >= 2:
-                contact_cut = lambda mask: separate_special_label_contacts(
-                    mask, voted_labels_3d, protected_values, resolution=geometry_spacing)
             processed_mask_3d, preprocess_details = preprocess_mask_for_skeleton(
-                group_mask_3d, group_params, resolution=geometry_spacing, return_details=True,
-                post_morphology=contact_cut)
+                group_mask_3d, group_params, resolution=geometry_spacing, return_details=True)
             morphology_groups[group_name] = preprocess_details["morphology_mask"]
             group_mask_3d = preprocess_details["retained_source_mask"]
             retained_labels_3d[group_mask_3d] = voted_labels_3d[group_mask_3d]
@@ -778,7 +802,7 @@ class PipelineEngine:
             # skeleton/graph generation, while WSS, pressure and plane flow
             # use the actual per-frame lumen where a 4D segmentation exists.
             if np.asarray(geometry_filtered).ndim == 4:
-                group_binary = np.isin(geometry_filtered, labels).astype(bool)
+                region, group_binary = temporal_group_region(geometry_filtered, labels, foreground)
                 if group_params.remove_small_cc:
                     # Filter merged labels per frame to preserve lumen motion.
                     for frame in range(group_binary.shape[3]):
@@ -788,13 +812,21 @@ class PipelineEngine:
                             min_volume_mm3=group_params.min_cc_volume_mm3,
                             rel_min_ratio=group_params.cc_rel_min_ratio,
                         )
+                global_binary[region] |= group_binary
+                if group_binary.shape != geometry_filtered.shape:
+                    padded = np.moveaxis(
+                        np.zeros((geometry_filtered.shape[3],) + geometry_filtered.shape[:3], dtype=bool),
+                        0, -1)
+                    padded[region] = group_binary
+                    group_binary = padded
             else:
                 group_binary = self._repeat_mask_to_time(group_mask_3d, time_count)
+                global_binary |= group_binary
             previous_state = dict(previous_groups.get(group_name, {})) if isinstance(previous_groups.get(group_name, {}), dict) else {}
-            global_binary |= np.asarray(group_binary, dtype=bool)
             global_mask_3d |= np.asarray(processed_mask_3d, dtype=bool)
             ws.multilabel_groups[group_name] = {
                 "labels": labels,
+                "contact_merge": copy.deepcopy(spec.get("contact_merge", {})),
                 "browser_color": str(spec["browser_color"]),
                 "scene_color": str(spec["scene_color"]),
                 "geometry_labels_3d": retained_labels_3d,
@@ -836,7 +868,7 @@ class PipelineEngine:
         ws.segmentation_preprocess_qc = {"schema": "autoflow.segmentation_preprocess_qc.v1",
                                         "status": "not_generated"}
         ws.segmentation_preprocess_qc["preprocessing_order"] = [
-            "merge_group_labels", "morphology_and_gaussian", "optional_special_contact_separation",
+            "merge_group_labels", "morphology_and_gaussian",
             "connected_component_filter", "skeleton", "graph"]
         ws.segmentation_preprocess_qc["cleanup_4d"] = {
             "enabled": bool(getattr(getattr(ws, "segmentation", None), "cleanup_4d_components", False)),
@@ -852,7 +884,7 @@ class PipelineEngine:
         # for the model's exported native prediction.
         from ..algorithms.geometry_grid import retain_native_measurement_masks
         native_vote = majority_vote_labels_3d(ws.segmask_raw)
-        native_specs = self._build_group_specs(ws, native_vote)
+        native_specs = self._build_group_specs(ws, native_vote, contact_labels=voted_labels_3d)
         retain_native_measurement_masks(ws, native_specs, voted_labels=native_vote)
         # Most groups just received their native masks. Only geometry-only
         # groups need these adapters; do not build projections then overwrite
@@ -880,8 +912,8 @@ class PipelineEngine:
                 group_name=group_name,
                 browser_color=str(group_state.get("browser_color", "") or ""),
                 visible=True,
-                opacity=render_style_settings(ws)["context"]["opacity"],
-                color=ws.skeleton_params.scene_color_for_group(group_name, "scene"),
+                opacity=.14,
+                color=group_wireframe_color(ws.skeleton_params.scene_color_for_group(group_name, "scene")),
             )
         check_cancelled()
         ws._preprocess_signature = signature
@@ -950,6 +982,9 @@ class PipelineEngine:
         for name in previous_order:
             for key in ("geometry_mask_3d", "geometry_clean_mask_3d"):
                 ws.multilabel_groups[name][key] = previous_groups[name][key]
+            native_mask = previous_groups[name].get("segmask_3d")
+            if native_mask is not None and np.array_equal(native_mask, ws.multilabel_groups[name].get("segmask_3d")):
+                ws.multilabel_groups[name]["segmask_3d"] = native_mask
         if (np.array_equal(previous_labels, ws.segmentation_analysis_labels)
                 and np.array_equal(previous_binary, ws.segmentation_analysis_binary)
                 and np.array_equal(previous_native_labels, ws.segmask_labels)
@@ -971,10 +1006,14 @@ class PipelineEngine:
                 ws.scene_objects.pop(key)
         return "geometry"
 
-    def run_step(self, ws, step, log, progress_callback=None, force_recompute_corr=False):
+    def run_step(self, ws, step, log, progress_callback=None, force_recompute_corr=False,
+                 bgc_method=None, exclude_vessels=False):
         dispatch = {
+            StepId.SEGMENT_AND_BGC: lambda workspace: self._step_segment_and_bgc(
+                workspace, progress_callback=progress_callback),
             StepId.BACKGROUND_CORRECTION: lambda workspace: self._step_background_correction(
-                workspace, progress_callback=progress_callback, force_recompute=force_recompute_corr),
+                workspace, progress_callback=progress_callback, force_recompute=force_recompute_corr,
+                method=bgc_method, exclude_vessels=exclude_vessels),
             StepId.REMOVE_NOISE: self._step_remove_noise,
             StepId.GENERATE_PCMRA: self._step_generate_pcmra,
             StepId.UNWRAP_PHASE: self._step_unwrap_phase,
@@ -994,7 +1033,8 @@ class PipelineEngine:
         if not hasattr(ws.pipeline, "errors"):
             ws.pipeline.errors = {}
         try:
-            correction_steps = {StepId.BACKGROUND_CORRECTION, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC}
+            correction_steps = {StepId.SEGMENT_AND_BGC, StepId.BACKGROUND_CORRECTION,
+                                StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC}
             if ws.needs_dual_venc_reconstruction() and step not in correction_steps:
                 result = StepResult(step, False, False, "Run Dual-VENC Reconstruction before Noise Removal, analysis or PC-MRA")
             else:
@@ -1012,49 +1052,133 @@ class PipelineEngine:
                 "error_type": "StepFailed", "output_status": "skipped" if result.skipped else "failed"}
         return result
 
-    def _step_background_correction(self, ws, progress_callback=None, force_recompute=False):
+    def _step_segment_and_bgc(self, ws, progress_callback=None, *, force=False, exclude_vessels=False):
+        step = StepId.BACKGROUND_CORRECTION if force else StepId.SEGMENT_AND_BGC
+        if not ws.data_loaded or ws.flow_raw is None:
+            return StepResult(step, False, False, "Load a case before preprocessing")
+        if not force and not supports_joint_model(ws):
+            outputs = []
+            if missing_background_correction(ws):
+                result = self._step_background_correction(ws, progress_callback, force_recompute=True,
+                    method=ws.loader_params.background_phase_correction.method)
+                if not result.success:
+                    return StepResult(step, False, False, result.message)
+                outputs = result.outputs
+            message = ("Existing segmentation reused" if ws.has_segmentation()
+                       else "Import a segmentation in Edit Segmentation. This source has no complex encodings.")
+            ws.pipeline.mark_done(step, skipped=not outputs)
+            return StepResult(step, True, not outputs, message, outputs)
+        labels, fields, provenance = joint_preprocess(
+            ws, force=force, exclude_vessels=exclude_vessels, progress=progress_callback,
+        )
+        if labels is None and not fields:
+            ws.pipeline.mark_done(step, skipped=True)
+            return StepResult(step, True, True, "Existing segmentation and background correction reused")
+        if labels is not None:
+            ws.segmentation.label_names.update(provenance["label_names"])
+            ws.set_segmentation_source("auto", labels, provenance=provenance)
+            ws.activate_segmentation_source("auto")
+            self.refresh_segmentation_dependents(ws)
+        outputs = []
+        if fields:
+            self._install_joint_fields(ws, fields, provenance)
+            report = ws.input_state.metadata["background_phase_correction"]
+            arrays = {"corr_low" if name == "lv" else "corr_high" if name == "hv" else "corr": field[0]
+                      for name, field in fields.items()}
+            outputs.append(preprocessing_output(ws, self._output_dir(ws), "bgc", arrays, report))
+            ws.input_state.metadata["bgc_output_file"] = outputs[-1]
+        if labels is not None:
+            outputs.append(preprocessing_output(ws, self._output_dir(ws), "joint_segmentation",
+                                                {"segmentation": labels}, provenance))
+            ws.segmentation.auto.provenance["output_file"] = outputs[-1]
+        ws.pipeline.mark_done(step)
+        pieces = []
+        if labels is not None:
+            pieces.append(f"segmentation saved ({provenance['removed_voxels']} transient voxels removed)")
+        if fields:
+            pieces.append("background correction applied to " + "/".join(name.upper() for name in fields))
+        return StepResult(step, True, False, "; ".join(pieces), outputs=outputs)
+
+    def _install_joint_fields(self, ws, fields, provenance):
+        meta = ws.input_state.metadata
+        report = copy.deepcopy(meta.get("background_phase_correction", {}))
+        dual = ws.uses_dual_venc_reconstruction()
+        mode = meta.get("dual_venc", {}).get("selected_mode") or "selected"
+        if dual:
+            self._restore_corrected_dv_sides(ws)
+        for name, (field, phase, flow, coefficients) in fields.items():
+            part = {"applied": True, "enabled": True, "corr_algorithm": "dataset7020_joint",
+                    "corr_source": "model", "checkpoint": provenance["checkpoint"],
+                    "coefficients_model_grid": coefficients, "units": "rad",
+                    "fit_excludes_vessels": provenance["fit_excludes_vessels"]}
+            if name in {"lv", "hv"}:
+                report["dual_venc_low" if name == "lv" else "dual_venc_high"] = part
+                info = meta["dual_venc"]
+                info.setdefault("display_correction", {})["low" if name == "lv" else "high"] = True
+            else:
+                report = part
+            if name == "hv":
+                ws.correction_high_raw = field
+                ws.phase_wrapped_high = phase
+                if dual:
+                    ws.flow_high = flow
+            else:
+                ws.correction_raw = field
+                ws.phase_wrapped = phase
+                if dual:
+                    ws.flow_low = flow
+            if not dual and name == mode:
+                ws.phase_wrapped = phase
+                ws.flow_raw = flow
+        meta["background_phase_correction"] = report
+        ws.flow_input = ws.flow_high if dual else ws.flow_raw
+        self._finish_background_correction(ws)
+
+    def _finish_background_correction(self, ws, *, invalidate_velocity=True):
+        if ws.uses_dual_venc_reconstruction():
+            self._invalidate_dual_venc_reconstruction(ws)
+        elif invalidate_velocity:
+            self._mark_velocity_downstream_pending(ws)
+        ws.phase_unwrap_result = {}
+        for key in ("phase_wrap_mask", "phase_wrap_count"):
+            ws.remove_object_by_data_key(key)
+        ws.pipeline.completed.pop(StepId.UNWRAP_PHASE.value, None)
+        ws.pipeline.skipped.pop(StepId.UNWRAP_PHASE.value, None)
+        ws.pipeline.mark_done(StepId.BACKGROUND_CORRECTION)
+
+    def _step_background_correction(self, ws, progress_callback=None, force_recompute=False, *,
+                                    method=None, exclude_vessels=False):
         """Correct source encoding, retaining all manually generated downstream artifacts."""
         if not ws.data_loaded or ws.flow_raw is None:
             return StepResult(StepId.BACKGROUND_CORRECTION, False, False, "Load data before background correction")
-        source = getattr(ws, "_loaded_input_source", None)
-        if source is None:
-            path = ws.paths.flow_path or ws.paths.segmask_path
-            if not path:
-                return StepResult(StepId.BACKGROUND_CORRECTION, False, False, "Source input is unavailable")
-            source = InputCase(path, "dicom" if "dicom" in ws.input_state.source_format else "h5",
-                               source_group=ws.input_state.source_group, metadata=dict(ws.input_state.metadata))
+        if method == "joint":
+            return self._step_segment_and_bgc(ws, progress_callback, force=True, exclude_vessels=exclude_vessels)
+        if ws.input_state.metadata.get("phase_is_corrected"):
+            return StepResult(StepId.BACKGROUND_CORRECTION, False, False,
+                              "Reload the original phase to regenerate BGC for an already-corrected source")
         cfg = copy.deepcopy(ws.loader_params.background_phase_correction)
         cfg.enabled = True
-        cfg.force_recompute = bool(force_recompute or cfg.force_recompute)
-        kwargs = dict(getattr(ws, "_loaded_input_kwargs", {}) or {})
-        kwargs.pop("progress_callback", None)
-        kwargs.pop("dicom_read_workers", None)
-        kwargs.pop("reuse_existing_corr", None)
-        if progress_callback is not None:
-            kwargs["progress_callback"] = progress_callback
+        if method is not None:
+            cfg.method = method
+            cfg.write_cache = False
+        cfg.force_recompute = bool(force_recompute or exclude_vessels or cfg.force_recompute)
+        kwargs = case_loader_options(ws)
         kwargs.update(correction_config=cfg, ignore_embedded_segmentation=True, force_recompute_seg=False)
-        if not getattr(ws, "_loaded_input_kwargs", None):
-            if ws.input_state.metadata.get("input_parameter_overrides"):
-                kwargs["parameter_overrides"] = copy.deepcopy(ws.input_state.metadata["input_parameter_overrides"])
-            kwargs["dicom_backend"] = ws.loader_params.dicom_backend
-            kwargs["dicom_h5_dir"] = ws.loader_params.dicom_h5_dir
-            dual_info = ws.input_state.metadata.get("dual_venc", {})
-            if isinstance(dual_info, dict) and dual_info.get("selected_mode"):
-                kwargs["dual_venc_mode"] = dual_info["selected_mode"]
+        if exclude_vessels:
+            kwargs["correction_exclusion"] = vessels_for_fit(ws)
+            cfg.write_cache = False
         try:
-            data = load_input_data(source, **kwargs)
+            data = load_input_data(case_source(ws), progress_callback=progress_callback, **kwargs)
             flow = np.asarray(data.flow, dtype=np.float32)
-            if flow.shape != ws.flow_raw.shape:
-                raise ValueError("corrected source dimensions differ from the loaded input")
-            for field in ("resolution", "origin", "venc"):
-                if not np.allclose(np.asarray(getattr(data, field)), np.asarray(getattr(ws, field))):
-                    raise ValueError(f"source {field} differs from the loaded input; reload before correction")
+            assert_same_input(ws, data)
         except TaskCancelled:
             raise
         except Exception as exc:
             return StepResult(StepId.BACKGROUND_CORRECTION, False, False, f"Background correction failed: {exc}")
         report = dict(data.metadata.get("background_phase_correction", {}) or {})
-        parts = [report.get("dual_venc_low", {}), report.get("dual_venc_high", {})] if "dual_venc_low" in report else [report]
+        mode = ws.input_state.metadata.get("dual_venc", {}).get("selected_mode")
+        parts = ([correction_report(report, side) for side in ("lv", "hv")]
+                 if ws.uses_dual_venc_reconstruction() else [correction_report(report, mode)])
         if not all(part.get("applied", False) for part in parts):
             reason = "; ".join(str(part.get("skipped_reason", "not applied")) for part in parts)
             return StepResult(StepId.BACKGROUND_CORRECTION, False, False, f"Background correction not applied: {reason}")
@@ -1074,16 +1198,20 @@ class PipelineEngine:
         for key in ("background_phase_correction", "dual_venc"):
             if key in data.metadata:
                 ws.input_state.metadata[key] = copy.deepcopy(data.metadata[key])
-        self._invalidate_dual_venc_reconstruction(ws)
-        ws.loader_params.background_phase_correction.enabled = True
-        ws.phase_unwrap_result = {}
-        ws.remove_object_by_data_key("phase_wrap_mask")
-        ws.remove_object_by_data_key("phase_wrap_count")
-        ws.pipeline.completed.pop(StepId.UNWRAP_PHASE.value, None)
-        ws.pipeline.skipped.pop(StepId.UNWRAP_PHASE.value, None)
-        ws.pipeline.mark_done(StepId.BACKGROUND_CORRECTION)
+        outputs = []
+        if method is not None:
+            fields = ({"corr_low": ws.correction_raw, "corr_high": ws.correction_high_raw}
+                      if mode in {"lv", "hv", "dv"} else {"corr": ws.correction_raw})
+            fields = {name: value for name, value in fields.items() if value is not None}
+            if fields:
+                payload = dict(report, fit_excludes_vessels=bool(exclude_vessels))
+                outputs.append(preprocessing_output(ws, self._output_dir(ws), "bgc", fields, payload))
+                ws.input_state.metadata["bgc_output_file"] = outputs[-1]
+        else:
+            ws.loader_params.background_phase_correction.enabled = True
+        self._finish_background_correction(ws, invalidate_velocity=method is not None)
         return StepResult(StepId.BACKGROUND_CORRECTION, True, False,
-                          "Background correction applied to working flow; existing downstream results retained. Rerun them manually.")
+                          "Background correction applied. Rerun velocity-dependent results.", outputs)
 
     def _invalidate_dual_venc_reconstruction(self, ws):
         if not ws.uses_dual_venc_reconstruction():
@@ -1092,12 +1220,12 @@ class PipelineEngine:
         info.update(reconstructed=False, working_source="hv")
         info.pop("alias_shift_unique_cm_s", None)
         ws.flow_raw = ws.flow_high
-        self._mark_dual_venc_downstream_pending(ws, include_reconstruction=True)
+        self._mark_velocity_downstream_pending(ws, include_reconstruction=True)
 
-    def _mark_dual_venc_downstream_pending(self, ws, *, include_reconstruction=False):
+    def _mark_velocity_downstream_pending(self, ws, *, include_reconstruction=False):
         # Preserve reviewed segmentation/geometry and measurements, but do not
         # present results from a previous velocity field as completed analysis.
-        steps = [StepId.GENERATE_PCMRA, StepId.COMPUTE_PLANE_METRICS,
+        steps = [StepId.REMOVE_NOISE, StepId.GENERATE_PCMRA, StepId.COMPUTE_PLANE_METRICS,
                  StepId.COMPUTE_DERIVED_METRICS, StepId.COMPUTE_PWV,
                  StepId.GENERATE_STREAMLINES, StepId.PLANE_STREAMLINES]
         if include_reconstruction:
@@ -1108,13 +1236,43 @@ class PipelineEngine:
             ws.pipeline.skipped.pop(step.value, None)
             pending.add(step.value)
         ws.input_state.metadata["gui_pending_settings"] = sorted(pending)
+        ws.pcmra_array = ws.pcmra_render_mask = ws.pcmra_render_weight = None
+        ws.measurement_noise_mask = None
+        ws.noise_removal_result = ws.measurement_noise_result = {}
+        ws._noise_render_signature = ws._measurement_noise_signature = None
+        ws.remove_object_by_data_key("pcmra_volume")
+        ws.remove_object_by_data_key("noise_region")
+        ws.clear_streamlines()
+        ws.clear_pathlines()
         for plane in ws.planes:
             if plane.metrics:
-                plane.metrics = dict(plane.metrics, validity="stale", stale_reason="DV velocity changed")
+                plane.metrics = dict(plane.metrics, validity="stale", stale_reason="Working velocity changed")
         ws.derived.plane_metrics = [dict(plane.metrics) for plane in ws.planes]
         for result in ws.derived.pwv_results:
-            result.update(validity="stale", stale_reason="DV velocity changed")
+            result.update(validity="stale", stale_reason="Working velocity changed")
         ws.analysis_revision += 1
+
+    @staticmethod
+    def _active_dv_unwrap(ws):
+        result = ws.phase_unwrap_result or {}
+        active = result.get("active", ws.pipeline.is_done(StepId.UNWRAP_PHASE))
+        return str(result.get("target", "none")) if active and "flow_unwrapped" in result else "none"
+
+    @staticmethod
+    def _recovered_lv_mask(ws, target):
+        if target not in {"lv", "both"}:
+            return None
+        result = ws.phase_unwrap_result
+        fallback = "mask_used_lv" if target == "both" else "mask_used"
+        return result.get("dv_lv_recovered_mask", result.get(fallback))
+
+    def _restore_corrected_dv_sides(self, ws, *, except_targets=()):
+        active = self._active_dv_unwrap(ws)
+        info = ws.input_state.metadata["dual_venc"]
+        if active in {"lv", "both"} and "lv" not in except_targets:
+            ws.flow_low = (ws.phase_wrapped / np.pi) * np.asarray(info["lv_venc"], dtype=np.float32)
+        if active in {"hv", "both"} and "hv" not in except_targets:
+            ws.flow_high = ws.flow_input
 
     def _step_reconstruct_dual_venc(self, ws):
         if not ws.uses_dual_venc_reconstruction():
@@ -1131,30 +1289,63 @@ class PipelineEngine:
         ratio2 = np.full(3, float(cfg.dual_venc_ratio2), dtype=np.float32)
         if not np.all(np.isfinite(np.r_[lv, ratio1, ratio2])) or np.any(lv <= 0):
             return StepResult(StepId.RECONSTRUCT_DUAL_VENC, False, False, "DV ratios must be finite and LV VENC positive")
-        result, shifts, backend = _reconstruct_dual_venc(low, high, lv, ratio1, ratio2)
+        target = self._active_dv_unwrap(ws)
+        lv_mask = self._recovered_lv_mask(ws, target)
+        if lv_mask is None:
+            result, shifts, backend = _reconstruct_dual_venc(low, high, lv, ratio1, ratio2)
+        else:
+            # The unwrapping step already selected the LV branch inside this mask.
+            # Use the normal relative alias correction elsewhere.
+            lv_mask = np.asarray(lv_mask, dtype=bool)
+            wrapped_lv = (ws.phase_wrapped / np.pi) * lv
+            result, shifts, backend = _reconstruct_dual_venc(
+                np.where(lv_mask[..., None], low, wrapped_lv),
+                np.where(lv_mask[..., None], low, high), lv, ratio1, ratio2,
+            )
+            np.copyto(result, low, where=lv_mask[..., None])
         check_cancelled()
         ws.flow_raw = result
         info.update(reconstructed=True, working_source="dv", ratio1=ratio1.astype(float).tolist(),
                     ratio2=ratio2.astype(float).tolist(),
                     alias_shift_unique_cm_s=shifts, reconstruction_backend=backend,
-                    unwrap_target="hv")
-        self._mark_dual_venc_downstream_pending(ws)
+                    unwrap_target=target)
+        self._mark_velocity_downstream_pending(ws)
         ws.pipeline.mark_done(StepId.RECONSTRUCT_DUAL_VENC)
         return StepResult(StepId.RECONSTRUCT_DUAL_VENC, True, False,
-                          "Dual-VENC reconstructed from LV and current HV; rerun downstream results manually")
+                          "Dual-VENC reconstructed using the current LV and HV velocity fields")
 
     def _step_remove_noise(self, ws):
         if not ws.data_loaded or ws.mag_raw is None or ws.flow_raw is None:
             return StepResult(StepId.REMOVE_NOISE, False, False, "Load magnitude and velocity before noise removal")
         cfg = ws.noise_removal_params
-        try:
+        token = current_cancellation_token()
+
+        def render_mask():
             if cfg.enabled:
-                mask, report = pcmra_render_mask(ws.mag_raw, ws.flow_raw, ws.venc,
+                return pcmra_render_mask(ws.mag_raw, ws.flow_raw, ws.venc,
                     spacing=ws.resolution, **noise_mask_arguments(cfg))
+            return None, {"enabled": False, "parameters": cfg.to_dict(), "scope": "pcmra_rendering_only"}
+
+        def measurement_mask_for_case():
+            with task_scope(token):
+                return build_measurement_noise_mask(
+                    ws.mag_raw, ws.flow_raw, ws.venc, ws.measurement_noise_params, spacing=ws.resolution)
+
+        parallel = (
+            cfg.enabled and ws.measurement_noise_params.enabled and ws.flow_raw.size >= 3_000_000
+            and available_cpu_threads() >= 2 and bounded_workers(2, 3 * ws.flow_raw.nbytes) == 2
+        )
+        try:
+            if parallel:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(measurement_mask_for_case)
+                    mask, report = render_mask()
+                    measurement_mask, measurement_report = future.result()
             else:
-                mask, report = None, {"enabled": False, "parameters": cfg.to_dict(), "scope": "pcmra_rendering_only"}
-            measurement_mask, measurement_report = build_measurement_noise_mask(
-                ws.mag_raw, ws.flow_raw, ws.venc, ws.measurement_noise_params, spacing=ws.resolution)
+                mask, report = render_mask()
+                measurement_mask, measurement_report = measurement_mask_for_case()
+        except TaskCancelled:
+            raise
         except Exception as exc:
             return StepResult(StepId.REMOVE_NOISE, False, False, f"Noise removal failed: {exc}")
         old_mask = ws.measurement_noise_mask
@@ -1205,19 +1396,52 @@ class PipelineEngine:
             result = self._step_remove_noise(ws)
             if not result.success:
                 return StepResult(StepId.GENERATE_PCMRA, False, False, result.message)
-        pcmra = np.empty(flow.shape[:4], dtype=np.float32)
-        for tidx in range(flow.shape[3]):
-            report_progress({"stage": "pcmra", "current": tidx, "total": flow.shape[3],
-                             "message": f"Generating PC-MRA phase {tidx + 1}/{flow.shape[3]}"})
+        pcmra_frames = np.empty((flow.shape[3], *flow.shape[:3]), dtype=np.float32)
+        token = current_cancellation_token()
+
+        def compute_phase(tidx, scratch):
+            frame = pcmra_frames[tidx]
             mag_t = np.asarray(magnitude[..., min(tidx, magnitude.shape[3] - 1)], dtype=np.float32)
-            speed = np.linalg.norm(np.asarray(flow[..., tidx, :], dtype=np.float32), axis=-1)
-            pcmra[..., tidx] = np.nan_to_num(mag_t * speed, nan=0.0, posinf=0.0, neginf=0.0)
+            velocity = np.asarray(flow[..., tidx, :], dtype=np.float32)
+            np.square(velocity[..., 0], out=frame)
+            for component in (1, 2):
+                np.square(velocity[..., component], out=scratch)
+                np.add(frame, scratch, out=frame)
+            np.sqrt(frame, out=frame)
+            np.multiply(mag_t, frame, out=frame)
+            np.nan_to_num(frame, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+
+        def phase_worker(tidx):
+            with task_scope(token):
+                compute_phase(tidx, np.empty(flow.shape[:3], dtype=np.float32))
+
+        def progress(tidx):
+            report_progress({"stage": "pcmra", "current": tidx + 1, "total": flow.shape[3],
+                             "message": f"Generated PC-MRA phase {tidx + 1}/{flow.shape[3]}"})
+
+        workers = 1
+        if pcmra_frames.size >= 8_000_000 and len(pcmra_frames) > 1:
+            workers = bounded_workers(min(16, len(pcmra_frames), available_cpu_threads()),
+                                      int(pcmra_frames[0].size) * 16)
+        if workers == 1:
+            scratch = np.empty(flow.shape[:3], dtype=np.float32)
+            for tidx in range(len(pcmra_frames)):
+                check_cancelled()
+                compute_phase(tidx, scratch)
+                progress(tidx)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for tidx, _ in enumerate(pool.map(phase_worker, range(len(pcmra_frames)))):
+                    progress(tidx)
         check_cancelled()
-        ws.pcmra_array = pcmra
+        ws.pcmra_array = np.moveaxis(pcmra_frames, 0, -1)
         obj = next((obj for obj in ws.scene_objects.values() if obj.data_key == "pcmra_volume"), None)
         if obj is None:
+            from ..rendering.style import pcmra_colormap
+
             ws.add_object(name="PC-MRA (4D)", kind=ObjectKind.AUX, data_key="pcmra_volume", group_name="Global",
-                          visible=True, opacity=0.85, scalars="PC-MRA", cmap="gray", dynamic=True, show_scalar_bar=False)
+                          visible=True, opacity=0.85, scalars="PC-MRA", cmap=pcmra_colormap(ws),
+                          dynamic=True, show_scalar_bar=False)
         else:
             obj.visible = True
             obj.dynamic = True
@@ -1226,25 +1450,82 @@ class PipelineEngine:
                           "Generated unweighted PC-MRA; display mask applies only to rendering")
 
     def _step_unwrap_phase(self, ws):
-        """Optional traditional or learned phase unwrapping with diagnostics."""
-        cfg = getattr(ws, "phase_unwrap_params", None)
-        method = str(getattr(cfg, "method", "") or "").strip()
-        # Method selection is the single enable switch.  ``enabled`` and the
-        # old ``none`` method are accepted only for backwards-compatible
-        # workspace/config loading and no longer control the GUI.
-        if cfg is None or method.lower() in {"", "none", "disabled"}:
+        """Run the selected method on the requested acquisition encodings."""
+        cfg = ws.phase_unwrap_params
+        dual = ws.uses_dual_venc_reconstruction()
+        target = str(cfg.dv_target).lower() if dual else "selected"
+        if target not in {"selected", "none", "lv", "hv", "both"}:
+            return StepResult(StepId.UNWRAP_PHASE, False, False, "DV unwrapping target must be Off, LV, HV or Both")
+        if (str(cfg.method or "").lower() in {"", "none", "disabled"} or target == "none"):
+            if dual and self._active_dv_unwrap(ws) != "none":
+                self.revert_phase_unwrap(ws)
+            elif not dual and ws.phase_unwrap_result.get("active", ws.pipeline.is_done(StepId.UNWRAP_PHASE)):
+                self.revert_phase_unwrap(ws)
             ws.phase_unwrap_result = {"skipped": True, "reason": "disabled"}
+            for key in ("phase_wrap_mask", "phase_wrap_count"):
+                ws.remove_object_by_data_key(key)
             ws.pipeline.mark_done(StepId.UNWRAP_PHASE, skipped=True)
             return StepResult(StepId.UNWRAP_PHASE, True, True, "Phase unwrapping skipped: disabled")
-        dual = ws.uses_dual_venc_reconstruction()
-        phase_input = ws.phase_wrapped_high if dual else ws.phase_wrapped
-        current_flow = ws.flow_high if dual else ws.flow_raw
-        if phase_input is None or (dual and current_flow is None):
-            ws.phase_unwrap_result = {"skipped": True, "reason": "wrapped_phase_unavailable"}
-            ws.pipeline.mark_done(StepId.UNWRAP_PHASE, skipped=True)
-            return StepResult(StepId.UNWRAP_PHASE, True, True, "Phase unwrapping skipped: wrapped phase unavailable")
+        sides = ("lv", "hv") if target == "both" else (target,)
+        info = ws.input_state.metadata.get("dual_venc", {})
+        results = {}
+        for side in sides:
+            phase = ws.phase_wrapped_high if side == "hv" else ws.phase_wrapped
+            current = ws.flow_high if side == "hv" else ws.flow_low if side == "lv" else ws.flow_raw
+            venc = np.asarray(info[side + "_venc"] if dual else ws.venc, dtype=np.float32)
+            if phase is None or (dual and current is None):
+                ws.phase_unwrap_result = {"skipped": True, "reason": "wrapped_phase_unavailable"}
+                ws.pipeline.mark_done(StepId.UNWRAP_PHASE, skipped=True)
+                return StepResult(StepId.UNWRAP_PHASE, True, True,
+                                  f"Phase unwrapping skipped: wrapped phase unavailable for {side.upper()}")
+            result = self._unwrap_encoding(ws, phase, current, venc)
+            if isinstance(result, StepResult):
+                if result.skipped:
+                    if "flow_unwrapped" not in ws.phase_unwrap_result:
+                        ws.phase_unwrap_result = {"skipped": True, "reason": "empty_mask"}
+                    ws.pipeline.mark_done(StepId.UNWRAP_PHASE, skipped=True)
+                return result
+            results[side] = result
+        check_cancelled()
+        result = results[sides[-1]]
+        result["target"] = target
+        result["active"] = True
+        if target == "both":
+            result["mask_used_lv"] = results["lv"]["mask_used"]
+            result["encodings"] = {side: {"statistics": value.get("statistics", {}),
+                                            "elapsed_sec": value.get("elapsed_sec")}
+                                    for side, value in results.items()}
+        if dual:
+            self._restore_corrected_dv_sides(ws, except_targets=sides)
+            if "lv" in results:
+                prior_mask = self._recovered_lv_mask(ws, self._active_dv_unwrap(ws))
+                latest_mask = np.asarray(results["lv"]["mask_used"], dtype=bool)
+                result["dv_lv_recovered_mask"] = (latest_mask if prior_mask is None
+                                                   else np.logical_or(prior_mask, latest_mask))
+                ws.flow_low = results["lv"]["flow_unwrapped"]
+            if "hv" in results:
+                ws.flow_high = results["hv"]["flow_unwrapped"]
+            self._invalidate_dual_venc_reconstruction(ws)
+        else:
+            if ws.flow_input is None:
+                ws.flow_input = np.array(ws.flow_raw if ws.flow_raw is not None else
+                                         ws.phase_wrapped * (np.asarray(ws.venc) / np.pi), dtype=np.float32)
+            ws.flow_raw = result["flow_unwrapped"]
+        ws.phase_unwrap_result = result
+        ws.remove_object_by_data_key("phase_wrap_mask")
+        ws.remove_object_by_data_key("phase_wrap_count")
+        ws.add_object(name="Estimated Wrap Locations", kind=ObjectKind.AUX, data_key="phase_wrap_mask", visible=False,
+                      opacity=0.65, scalars="wrap_mask", cmap="Reds", clim=(0, 1), dynamic=True)
+        ws.add_object(name="Phase Wrap Count", kind=ObjectKind.AUX, data_key="phase_wrap_count", visible=False,
+                      opacity=0.7, scalars="wrap_count", cmap="coolwarm", clim=(-2, 2), dynamic=True)
+        ws.pipeline.mark_done(StepId.UNWRAP_PHASE)
+        return StepResult(StepId.UNWRAP_PHASE, True, False,
+                          f"Phase unwrapping applied to {target.upper()} with {cfg.method}")
+
+    def _unwrap_encoding(self, ws, phase_input, current_flow, venc):
+        cfg = ws.phase_unwrap_params
         try:
-            mask_source = resolve_mask_source(method, getattr(cfg, "mask_source", "auto"))
+            mask_source = resolve_mask_source(cfg.method, cfg.mask_source)
         except ValueError as exc:
             return StepResult(StepId.UNWRAP_PHASE, False, False, str(exc))
         phase = np.asarray(phase_input, dtype=np.float32)
@@ -1307,58 +1588,39 @@ class PipelineEngine:
             )
         try:
             result = unwrap_phase(
-                phase_input, mask, ws.venc, str(cfg.method),
+                phase_input, mask, venc, str(cfg.method),
                 params=params, device=str(getattr(cfg, "device", "auto")),
                 backend_weightmask=backend_weightmask,
                 backend_center_confidence=backend_center_confidence,
             )
             result["mask_source"] = mask_source
+        except TaskCancelled:
+            raise
         except Exception as exc:
-            ws.phase_unwrap_result = {"skipped": False, "error": str(exc)}
-            ws.pipeline.completed.pop(StepId.UNWRAP_PHASE.value, None)
-            ws.pipeline.skipped.pop(StepId.UNWRAP_PHASE.value, None)
             return StepResult(StepId.UNWRAP_PHASE, False, False, f"Phase unwrapping failed: {exc}")
         if current_flow is None:
-            current_flow = phase * np.asarray(ws.venc, dtype=np.float32) / np.pi
-        if ws.flow_input is None:
-            ws.flow_input = np.array(current_flow, copy=True)
+            current_flow = phase * (venc / np.pi)
+        result["mask_used"] = np.asarray(result.get("mask_used", mask), dtype=bool)
         result["flow_unwrapped"] = np.where(mask[..., None], result["flow_unwrapped"], current_flow).astype(np.float32)
-        venc = np.asarray(ws.venc, dtype=np.float32).reshape(1, 1, 1, 1, 3)
         result["phase_unwrapped"] = result["flow_unwrapped"] * np.pi / venc
         result["diagnostic_scope"] = "latest_masked_run"
-        result["target"] = "hv" if dual else "selected"
-        if dual:
-            ws.flow_high = result["flow_unwrapped"]
-            self._invalidate_dual_venc_reconstruction(ws)
-        else:
-            ws.flow_raw = result["flow_unwrapped"]
-        ws.phase_unwrap_result = result
-        # Existing segmentation, geometry, metrics and trajectories remain until manually rerun.
-        ws.remove_object_by_data_key("phase_wrap_mask")
-        ws.remove_object_by_data_key("phase_wrap_count")
-        ws.add_object(name="Estimated Wrap Locations", kind=ObjectKind.AUX, data_key="phase_wrap_mask", visible=False,
-                      opacity=0.65, scalars="wrap_mask", cmap="Reds", clim=(0, 1), dynamic=True)
-        ws.add_object(name="Phase Wrap Count", kind=ObjectKind.AUX, data_key="phase_wrap_count", visible=False,
-                      opacity=0.7, scalars="wrap_count", cmap="coolwarm", clim=(-2, 2), dynamic=True)
-        ws.pipeline.mark_done(StepId.UNWRAP_PHASE)
-        stats = result.get("statistics", {})
-        msg = (f"Phase unwrapping: method={result.get('method')} device={result.get('device')} "
-               f"wrapped_voxels={stats.get('wrapped_voxels_any', 0)} max|k|={stats.get('max_abs_k', 0)} "
-               f"elapsed={result.get('elapsed_sec', 0.0):.2f}s; rerun downstream results manually")
-        return StepResult(StepId.UNWRAP_PHASE, True, False, msg)
+        return result
 
     def revert_phase_unwrap(self, ws):
-        """Restore loaded flow without discarding wrap diagnostics for review."""
-        if ws.flow_input is None or "flow_unwrapped" not in (ws.phase_unwrap_result or {}):
+        """Restore corrected velocity and leave the wrap diagnostics available."""
+        result = ws.phase_unwrap_result or {}
+        active = result.get("active", ws.pipeline.is_done(StepId.UNWRAP_PHASE))
+        if ws.flow_input is None or not active or "flow_unwrapped" not in result:
             return StepResult(StepId.UNWRAP_PHASE, True, True, "Revert skipped: no active phase-unwrapping result")
         if ws.uses_dual_venc_reconstruction():
-            ws.flow_high = np.asarray(ws.flow_input, dtype=np.float32).copy()
+            self._restore_corrected_dv_sides(ws)
             self._invalidate_dual_venc_reconstruction(ws)
         else:
             ws.flow_raw = np.asarray(ws.flow_input, dtype=np.float32).copy()
         ws.pipeline.completed.pop(StepId.UNWRAP_PHASE.value, None)
         ws.pipeline.skipped.pop(StepId.UNWRAP_PHASE.value, None)
-        return StepResult(StepId.UNWRAP_PHASE, True, False, "Restored pre-unwrapping flow; diagnostics and downstream results retained")
+        ws.phase_unwrap_result["active"] = False
+        return StepResult(StepId.UNWRAP_PHASE, True, False, "Restored pre-unwrapping velocity; diagnostics retained")
 
     def _step_generate_skeleton(self, ws):
         if ws.segmask_raw is None:
@@ -1377,15 +1639,8 @@ class PipelineEngine:
         ws.segmentation_preprocess_qc["skeleton_geometry"] = dict(geometry_info,
             spacing_mm=geometry_spacing.tolist(), native_spacing_mm=np.asarray(ws.resolution).tolist(),
             native_counts_scope="shared 1-mm segmentation preprocessing; velocity-grid masks are sampling adapters")
-        for spec in self._build_group_specs(ws, geometry_labels):
-            name = spec["name"]
-            if name not in ws.multilabel_groups:
-                ws.group_order.append(name)
-                ws.multilabel_groups[name] = dict(labels=[], browser_color=spec["browser_color"],
-                    scene_color=spec["scene_color"], segmask_3d=np.zeros_like(ws.segmask_3d),
-                    segmask_binary=np.zeros_like(ws.segmask_binary), graph=GraphData())
-            state = ws.multilabel_groups[name]
-            state["labels"] = sorted(set(state["labels"]) | set(spec["labels"]))
+        # Preprocessing owns group resolution. Do not split a contact-merged
+        # group by re-evaluating interfaces after component cleanup.
         points_all = []
         skeleton_mask = np.zeros(geometry_labels.shape, dtype=bool)
         ws.remove_object_by_data_key("willis_ring_graph")
@@ -1399,26 +1654,26 @@ class PipelineEngine:
             group_state = ws.multilabel_groups.get(group_name, {})
             group_params = ws.skeleton_params.params_for_group(group_name)
             native_grid = float(getattr(ws.skeleton_params, "geometry_spacing_mm", 1.0)) == 0
-            protected_geometry = self._special_label_values(ws, group_params, group_state.get("labels", []))
-            cut_geometry = None
-            if group_params.special_handling == "contact_surface" and group_params.separate_special_label_contacts and len(protected_geometry) >= 2:
-                cut_geometry = lambda m: separate_special_label_contacts(m, geometry_labels, protected_geometry, resolution=geometry_spacing)
             processed = group_state.get("geometry_mask_3d")
             if processed is None:
                 processed = preprocess_mask_for_skeleton(
-                    np.isin(geometry_labels, group_state.get("labels", [])), group_params, resolution=geometry_spacing,
-                    post_morphology=cut_geometry)
+                    np.isin(geometry_labels, group_state.get("labels", [])), group_params, resolution=geometry_spacing)
+            blocked_pairs = group_state.get("contact_merge", {}).get("blocked_label_pairs", [])
+            contact_merged = bool(group_state.get("contact_merge"))
+            if contact_merged:
+                from ..algorithms.group_contacts import cut_label_pair_contacts
+                # Morphology cannot invent a new cross-group bridge through
+                # background in a conditionally merged topology mask.
+                processed = cut_label_pair_contacts(processed & (geometry_labels > 0),
+                    geometry_labels, blocked_pairs, group_params.graph_connectivity)
             group_state["skeleton_geometry_mask"] = processed
             group_state["skeleton_geometry_labels"] = geometry_labels
-            special_handling = str(getattr(group_params, "special_handling", "three_pass_merge") or "three_pass_merge").strip().lower().replace("-", "_")
-            if special_handling == "three_pass_merge":
-                protected_values = self._special_label_values(ws, group_params, group_state.get("labels", []))
-                if len(protected_values) >= 2 and set(group_state.get("labels", [])) - set(protected_values):
-                    pts, mask = generate_three_pass_special_skeleton(
-                        geometry_labels, group_state.get("labels", []),
-                        protected_values, group_params, geometry_spacing, exact_union=not native_grid)
-                else:
-                    pts, mask = generate_skeleton_from_mask3d(processed, geometry_spacing)
+            group_labels = group_state.get("labels", [])
+            protected_values = self._special_label_values(ws, group_params, group_labels)
+            if len(protected_values) >= 2 and set(group_labels) - set(protected_values):
+                pts, mask = generate_three_pass_special_skeleton(
+                    geometry_labels, group_labels, protected_values, group_params, geometry_spacing,
+                    exact_union=not native_grid, support_mask=processed if contact_merged else None)
             else:
                 pts, mask = generate_skeleton_from_mask3d(processed, geometry_spacing)
             group_state["skeleton_points"] = np.asarray(pts, dtype=float)
@@ -1497,9 +1752,7 @@ class PipelineEngine:
             group_state = ws.multilabel_groups.get(group_name, {})
             group_params = ws.skeleton_params.params_for_group(group_name)
             local_points = np.asarray(group_state.get("skeleton_points"), dtype=float).reshape(-1, 3) if group_state.get("skeleton_points") is not None else np.empty((0, 3), dtype=float)
-            protect_contacts = (group_params.special_handling == "three_pass_merge" or
-                                group_params.separate_special_label_contacts)
-            separated_values = self._special_label_values(ws, group_params, group_state.get("labels", [])) if protect_contacts else []
+            separated_values = self._special_label_values(ws, group_params, group_state.get("labels", []))
             geometry_labels = getattr(ws, "skeleton_labels", None)
             if geometry_labels is None:
                 geometry_labels = ws.segmask_labels_3d
@@ -1509,6 +1762,7 @@ class PipelineEngine:
                 review_stages = {}
                 local_graph = build_graph_from_points(local_points, geometry_spacing, connectivity=group_params.graph_connectivity,
                     segmentation_labels=geometry_labels, separated_label_values=separated_values, triangle_records=triangle_records,
+                    blocked_label_pairs=group_state.get("contact_merge", {}).get("blocked_label_pairs", []),
                     review_stages=review_stages)
                 review_stages["Triangle contraction"] = local_graph
                 local_graph, junction_cleanup = simplify_junction_clusters(local_graph, geometry_labels,
@@ -1519,18 +1773,40 @@ class PipelineEngine:
                 review_stages["Junction routing"] = local_graph
                 junction_cleanup["triangle_records"] = triangle_records
                 group_state["junction_cluster_cleanup"] = junction_cleanup
-                from ..algorithms.graph_mask_flow import clip_graph_to_masks
+                from ..algorithms.graph import remove_terminal_rings
+                local_graph, terminal_rings = remove_terminal_rings(local_graph)
+                junction_cleanup["terminal_rings"] = terminal_rings
+                review_stages["Terminal ring removal"] = local_graph
+                from ..algorithms.graph_mask_flow import clip_graph_to_working_mask
+                working_mask = group_state.get("skeleton_geometry_mask")
+                if working_mask is None:
+                    working_mask = group_state.get("geometry_mask_3d")
+                local_graph, mask_clip = clip_graph_to_working_mask(local_graph, working_mask, geometry_spacing)
                 native_group = group_state.get("segmask_binary")
-                first_phase = native_group[..., 0] if native_group is not None and native_group.ndim == 4 else native_group
-                local_graph, mask_clip = clip_graph_to_masks(
-                    local_graph, first_phase, ws.resolution, group_state.get("skeleton_geometry_mask"), geometry_spacing)
                 review_stages["Mask clipping"] = local_graph
+                from ..algorithms.cycle_opening import open_redundant_cycles
+                local_graph, opening = open_redundant_cycles(local_graph,
+                    group_state.get("skeleton_geometry_mask", group_state.get("geometry_mask_3d")), geometry_spacing)
+                review_stages["Loop opening"] = local_graph
                 local_graph, cycle_cleanup = remove_intralabel_cycles(local_graph, geometry_labels,
                     geometry_spacing, flow_spacing=ws.resolution, support_mask=group_state.get("skeleton_geometry_mask"), flow=ws.flow_raw,
                     temporal_mask=native_group, native_labels=ws.segmask_labels,
                     boundary_nodes=mask_clip.get("boundary_nodes", ()), flow_threshold=group_params.cycle_flow_threshold,
                     preserve_connectivity=group_params.cycle_preserve_connectivity)
                 review_stages["Flow-C filtering"] = local_graph
+                if group_params.loop_path_cleanup_enabled:
+                    from ..algorithms.graph_loop_paths import remove_lowest_flow_loop_paths, resolve_loop_path_exclusions
+
+                    excluded = resolve_loop_path_exclusions(ws.skeleton_params.label_map,
+                                                            group_params.loop_path_excluded_labels)
+                    local_graph, loop_paths = remove_lowest_flow_loop_paths(
+                        local_graph, geometry_labels, geometry_spacing, flow=ws.flow_raw,
+                        native_labels=ws.segmask_labels, temporal_mask=native_group,
+                        flow_spacing=ws.resolution, excluded_labels=excluded,
+                        flow_threshold=group_params.loop_path_flow_threshold,
+                        preserve_label_contacts=group_params.loop_path_preserve_label_contacts)
+                    cycle_cleanup["loop_path_cleanup"] = loop_paths
+                    review_stages["Loop path cleanup"] = local_graph
                 cycle_cleanup["mask_clip"] = mask_clip
                 group_state["cycle_cleanup"] = cycle_cleanup
                 min_edge_points = max(0, int(getattr(group_params, "min_edge_points", 9)))
@@ -1539,10 +1815,9 @@ class PipelineEngine:
                                                               records=terminal_records)
                 review_stages["Terminal pruning"] = local_graph
                 cycle_cleanup["terminal_records"] = terminal_records
-                from ..algorithms.cycle_opening import open_redundant_cycles
-                local_graph, opening = open_redundant_cycles(local_graph,
-                    group_state.get("skeleton_geometry_mask", group_state.get("geometry_mask_3d")), geometry_spacing)
-                review_stages["Loop opening"] = local_graph
+                local_graph, post_pruning_rings = remove_terminal_rings(local_graph)
+                cycle_cleanup["terminal_rings_after_pruning"] = post_pruning_rings
+                review_stages["Post-pruning ring removal"] = local_graph
                 group_state["graph_review_outputs"] = _pack_review_stages(review_stages)
                 group_state["cycle_cleanup"]["lumen_cycle_opening"] = opening
             else:
@@ -1964,14 +2239,16 @@ class PipelineEngine:
         from ..algorithms.metrics.sampling import PlaneSamplingContext
         from .plane_state import stamp_metric, workspace_signature
         sampling_context = None
-        # Preserve isolated-process dispatch for large jobs. Small jobs already
-        # run serially; their two passes can now share one geometry context.
-        if ws.planes and (not use_multithread or len(ws.planes) * ws.time_count() < 512):
+        from ..algorithms.metrics.planes import plane_metric_worker_count
+        workers = (plane_metric_worker_count(
+            len(ws.planes), ws.time_count(), ws.flow_raw.nbytes + geometry.binary.nbytes,
+            worker_limit=ws.derived_params.plane_metric_worker_limit) if use_multithread else 1)
+        if ws.planes and workers == 1:
             sampling_context = PlaneSamplingContext(
                 geometry.binary, geometry.spacing, ws.origin, ws.planes,
                 branch_labels_3d=geometry.branches, segmentation_labels_3d=geometry.labels_3d,
                 segmentation_labels_4d=geometry.labels, voxel_centered=True)
-        if use_multithread and sampling_context is None:
+        if workers > 1:
             metrics, qc = compute_plane_metrics_multithread(
                 ws.flow_raw, geometry.binary, geometry.spacing, ws.origin, ws.planes,
                 RR=ws.rr, branch_labels_3d=geometry.branches,
@@ -1979,7 +2256,7 @@ class PipelineEngine:
                 return_qc=True, segmentation_labels_3d=geometry.labels_3d,
                 segmentation_labels_4d=geometry.labels,
                 progress_callback=progress_callback, flow_spacing=ws.resolution,
-                noise_keep_mask=measurement_mask)
+                noise_keep_mask=measurement_mask, max_workers=workers)
         else:
             metrics, qc = compute_plane_metrics(
                 ws.flow_raw, geometry.binary, geometry.spacing, ws.origin, ws.planes,
@@ -2121,6 +2398,7 @@ class PipelineEngine:
         check_cancelled()
         self._clear_plane_state(ws, preserve_paths=True)
         ws.planes = planes
+        assign_plane_names(ws)
         ws.analysis_revision += 1
         for index, plane in enumerate(planes):
             group = ws.multilabel_groups.get(plane.group_name, {})
@@ -2128,7 +2406,7 @@ class PipelineEngine:
                 if not group["planes"]:
                     group["plane_index_offset"] = index
                 group["planes"].append(plane)
-            ws.add_object(name=self._indexed_object_name("plane", index), kind=ObjectKind.PLANE,
+            ws.add_object(name=plane.display_name, kind=ObjectKind.PLANE,
                 data_key=self._group_data_key("plane", plane.group_name, index), group_name=plane.group_name,
                 browser_color=str(group.get("browser_color", "") or ""), visible=True, opacity=.6,
                 color=ws.skeleton_params.scene_color_for_group(plane.group_name, "plane"), line_width=2)
@@ -2169,10 +2447,14 @@ class PipelineEngine:
         if pgp.smoothing_method == 'radius_adaptive':
             for group_name in ws.group_order:
                 group = ws.multilabel_groups.get(group_name,{})
-                mask = group.get('skeleton_geometry_mask',group.get('geometry_mask_3d'))
+                mask = group.get('segmask_3d')
                 if mask is None:
-                    mask = ws.segmentation_analysis_mask
-                context = PathSmoothingContext(mask, ws.segmentation_spacing)
+                    mask = ws.segmask_3d
+                if mask is None and measurement.labels_3d is not None:
+                    mask = np.asarray(measurement.labels_3d) != 0
+                if mask is None:
+                    continue
+                context = PathSmoothingContext(mask, measurement.spacing)
                 offset = int(group.get('path_index_offset',0))
                 for index in range(offset,offset+len(group.get('centerline_paths',[]))):
                     smoothing_contexts[index] = context
@@ -2204,13 +2486,14 @@ class PipelineEngine:
                 "Planes: 0 | QC error: label_map_unavailable; see plane_qc.json")
         if by_label:
             label_plan = generate_label_planes(
-                ws.centerline_paths, ws.segmentation_analysis_labels_3d, ws.skeleton_params.label_map, pgp.label_rules,
-                spacing=ws.segmentation_spacing, path_info=ws.path_info,
-                branch_labels_3d=ws.geometry_branch_labels,
+                ws.centerline_paths, measurement.labels_3d, ws.skeleton_params.label_map, pgp.label_rules,
+                source_segmentation=ws.segmask_raw,
+                spacing=measurement.spacing, path_info=ws.path_info,
+                branch_labels_3d=measurement.branches,
                 filter_defaults={"segmentation_filter": pgp.segmentation_filter, "voxel_centered": True,
                                  "fov_boundary_filter": pgp.fov_boundary_filter,
                                  "fov_boundary_max_fraction": pgp.fov_boundary_max_fraction},
-                flow_xyzt3=ws.flow_raw, segmask_binary_4d=ws.segmentation_analysis_binary, flow_spacing=ws.resolution,
+                flow_xyzt3=ws.flow_raw, segmask_binary_4d=measurement.binary, flow_spacing=ws.resolution,
                 **smoothing, smoothing_contexts=smoothing_contexts,
                 smoothing_window=pgp.smoothing_window * pgp.inter_time,
                 smoothing_polyorder=pgp.smoothing_polyorder, inter_time=pgp.inter_time,
@@ -2261,10 +2544,10 @@ class PipelineEngine:
                     direction=getattr(pgp, "direction", "both"),
                     spacing_mode=getattr(pgp, "spacing_mode", "fraction"),
                     spacing_ratio=getattr(pgp, "spacing_ratio", 0.25),
-                    segmentation_labels=ws.segmentation_analysis_labels_3d,
+                    segmentation_labels=measurement.labels_3d,
                     segmentation_filter=bool(getattr(pgp, "segmentation_filter", True)),
                     path_info=group_state.get("path_info", []),
-                    segmentation_spacing=ws.segmentation_spacing,
+                    segmentation_spacing=measurement.spacing,
                     segmentation_origin=np.zeros(3),
                     return_qc=True,
                     fork_points=fork_points,
@@ -2276,7 +2559,7 @@ class PipelineEngine:
             # the graph/path topology and all paths themselves intact.
             if (
                 (by_label or bool(getattr(pgp, "segmentation_filter", True)) or pgp.fov_boundary_filter)
-                and ws.segmentation_analysis_binary is not None
+                and measurement.binary is not None
             ):
                 batches = {}
                 for candidate_index, plane in enumerate(local_planes):
@@ -2555,6 +2838,7 @@ class PipelineEngine:
                 browser_color=ws.skeleton_params.browser_color_for_group(group_name) if group_name else "",
                 visible=True, opacity=1.0,
                 dynamic=True, **pathline_color_style(ws, plane_idx),
+                point_size=3., line_width=1.,
                 tube_radius=ws.streamline_params.pathline_tube_radius)
         ws.pipeline.mark_done(StepId.PLANE_STREAMLINES)
         p = ws.streamline_params

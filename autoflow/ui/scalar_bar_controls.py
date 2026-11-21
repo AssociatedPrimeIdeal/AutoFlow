@@ -1,4 +1,4 @@
-"""Qt context menu for the continuous colorbar in native and remote 3D views."""
+"""Color-limit dialog and 3D scalar-bar context actions."""
 
 from .theme import SemanticButtonBox
 import math
@@ -6,6 +6,40 @@ import math
 from PySide6 import QtCore, QtWidgets
 
 from ..core.models import ObjectKind
+
+
+def edit_color_limits(parent, limits, on_apply, *, title="Color limits"):
+    dialog = QtWidgets.QDialog(parent)
+    dialog.setWindowTitle(title)
+    form = QtWidgets.QFormLayout(dialog)
+    low = QtWidgets.QLineEdit(f"{float(limits[0]):.10g}")
+    high = QtWidgets.QLineEdit(f"{float(limits[1]):.10g}")
+    low.setObjectName("climMinimum")
+    high.setObjectName("climMaximum")
+    form.addRow("Minimum", low)
+    form.addRow("Maximum", high)
+    error = QtWidgets.QLabel()
+    form.addRow(error)
+    buttons = SemanticButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+    form.addRow(buttons)
+
+    def apply():
+        try:
+            lower, upper = float(low.text()), float(high.text())
+            if not math.isfinite(lower) or not math.isfinite(upper) or lower >= upper:
+                raise ValueError
+            on_apply((lower, upper))
+        except (ValueError, TypeError):
+            error.setText("Enter finite values with minimum < maximum.")
+            return
+        dialog.accept()
+
+    buttons.accepted.connect(apply)
+    buttons.rejected.connect(dialog.reject)
+    try:
+        dialog.exec()
+    finally:
+        dialog.deleteLater()
 
 
 class ScalarBarControlsMixin:
@@ -89,33 +123,10 @@ class ScalarBarControlsMixin:
             return
         limits = (self._volume_scalar_range(obj, self._build_dataset(obj.data_key)) if self._is_volume_object(obj)
                   else obj.clim if obj.clim is not None else obj.actor.GetMapper().GetScalarRange())
-        dialog = QtWidgets.QDialog(self.plotter.window())
         scale = 1e-3 if obj.data_key == "pressure_gradient_volume" else 1.0
         limits = tuple(float(value)*scale for value in limits)
-        dialog.setWindowTitle("Color limits (kPa/m)" if scale != 1.0 else "Color limits")
-        form = QtWidgets.QFormLayout(dialog)
-        low = QtWidgets.QLineEdit(f"{float(limits[0]):.10g}")
-        high = QtWidgets.QLineEdit(f"{float(limits[1]):.10g}")
-        low.setObjectName("climMinimum")
-        high.setObjectName("climMaximum")
-        form.addRow("Minimum", low)
-        form.addRow("Maximum", high)
-        error = QtWidgets.QLabel()
-        form.addRow(error)
-        buttons = SemanticButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
-        form.addRow(buttons)
-
-        def apply():
-            try:
-                self._set_scalar_bar_clim(uid, (float(low.text())/scale, float(high.text())/scale))
-            except (ValueError, TypeError) as exc:
-                error.setText(str(exc))
-                return
-            dialog.accept()
-
-        buttons.accepted.connect(apply)
-        buttons.rejected.connect(dialog.reject)
-        try:
-            dialog.exec()
-        finally:
-            dialog.deleteLater()
+        edit_color_limits(
+            self.plotter.window(), limits,
+            lambda values: self._set_scalar_bar_clim(uid, tuple(value / scale for value in values)),
+            title="Color limits (kPa/m)" if scale != 1.0 else "Color limits",
+        )

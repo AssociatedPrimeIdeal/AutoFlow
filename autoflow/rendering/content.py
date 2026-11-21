@@ -41,6 +41,52 @@ class ScalarContentSource:
                 return obj.cmap or default_cmap, obj.clim if obj.clim else default_clim
         return default_cmap, default_clim
 
+    def frame_source_key(self, content, plane_index=None):
+        """Dependencies for the cached values and display range of a 3D Content layer."""
+        ws = self.workspace
+        derived = ws.derived
+        if content in (0, 1, 2, 5, 27):
+            normal = None
+            if content == 27 and plane_index is not None and 0 <= plane_index < len(ws.planes):
+                normal = tuple(ws.planes[plane_index].normal)
+            return id(ws.flow_raw), normal
+        if content == 3:
+            return (id(ws.mag_raw),)
+        if content == 4:
+            return (id(ws.pcmra_array),)
+        if content == 6:
+            clim = self._scene_style("wss_surface_live", "viridis")[1]
+            return (id(derived.wss_volume), tuple(id(mesh) for mesh in derived.wss_surfaces),
+                    self._get_volume_shape(), repr(clim))
+        if content == 7:
+            clim = self._scene_style("tke_volume", "viridis")[1]
+            return (id(derived.tke_array), id(derived.tke_volume), id(ws.segmask_binary),
+                    ws.segmentation.revision, self._get_volume_shape(), repr(clim))
+        if content in range(8, 12):
+            sources = (id(derived.pressure_gradient_array), id(derived.pressure_gradient_support_mask))
+            if content == 11:
+                clim = self._scene_style("pressure_gradient_volume", "magma")[1]
+                sources += (id(derived.pressure_gradient_magnitude), repr(clim),
+                            repr(derived.pressure_gradient_display_clim))
+            return sources
+        if content == 12:
+            clim = self._scene_style("relative_pressure_volume", "RdBu_r")[1]
+            return (id(derived.relative_pressure_array), id(ws.segmask_binary), ws.segmentation.revision,
+                    repr(clim), repr(derived.relative_pressure_display_clim))
+        if content in (13, 14, 15):
+            fields = (derived.vorticity_magnitude, derived.q_criterion_array, derived.swirling_strength_array)
+            return id(fields[content - 13]), id(derived.vortex_support_mask)
+        if content in range(16, 22):
+            return (id(ws.correction_high_raw if content >= 19 else ws.correction_raw),)
+        result = ws.phase_unwrap_result or {}
+        if content == 22:
+            return (id(result.get("wrap_mask")),)
+        if content in (23, 24, 25):
+            return (id(result.get("wrap_count")),)
+        if content == 26:
+            return id(result.get("flow_unwrapped")), id(result.get("flow_wrapped"))
+        return (ws.analysis_revision,)
+
     def _get_wss_volume(self, t):
         ws = self.workspace
         if ws.derived.wss_volume is not None:
@@ -366,7 +412,7 @@ class ScalarContentSource:
             if plane_idx is None or not (0 <= int(plane_idx) < len(ws.planes)):
                 return None, "Through-plane Flow (select a plane)", {"cmap": "RdBu_r", "clim": None}
             plane = ws.planes[int(plane_idx)]
-            normal = np.asarray(plane.normal, dtype=np.float32).reshape(3)
+            normal = np.array(plane.normal, dtype=np.float32, copy=True).reshape(3)
             normal /= np.linalg.norm(normal) + 1e-12
             key = (
                 id(ws.flow_raw),

@@ -3,9 +3,10 @@ import numpy as np
 from ..config import METRIC_DATA_KEYS
 from ..algorithms.noise_removal import pcmra_display_frame
 from ..rendering.style import configured_metric_style, metric_colormap
-from ..rendering.datasets import metric_display_mesh
+from ..rendering.datasets import metric_display_mesh, metric_display_source_key
 import hashlib
 import weakref
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from typing import NamedTuple, Optional
 import pyvista as pv
@@ -13,8 +14,9 @@ from pyvista import _vtk
 
 from ..core.models import ObjectKind
 from ..core.cache import ByteLRUCache
-from ..algorithms.flow_display import clip_flow_lines, pathline_display, pathline_color_style
-from ..algorithms.flow_seeding import plane_seed_points, volume_seed_domain, phase_mask
+from ..algorithms.flow_display import (clip_flow_lines, pathline_display, pathline_color_style,
+                                      pathline_fixed_color, pathline_render_kwargs)
+from ..algorithms.flow_seeding import plane_seed_points, phase_mask
 from ..config import BACKGROUND_COLOR
 from ..rendering.style import (
     configure_plotter, scalar_bar_args, style_scalar_bar, surface_style, plane_display_size,
@@ -149,7 +151,9 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         self._plane_pick_obs_id = None
         self._path_pick_obs_id = None
         self._plane_pick_callback = None
+        self._plane_menu_callback = None
         self._path_pick_callback = None
+        self._path_menu_callback = None
         self._shared_pick_obs_id = None
         self._plane_selection_locked = False
         self._active_scalar_bar_uid = None
@@ -921,17 +925,19 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         self._display_center = None
         self._display_transform_cache.clear()
 
-    def invalidate_cache(self, prefix=None):
-        for key in list(self._render_cycles):
-            if prefix is None or key.startswith(prefix):
-                del self._render_cycles[key]
+    def invalidate_cache(self, prefix=None, *, keep_prepared=False):
+        if not keep_prepared:
+            for key in list(self._render_cycles):
+                if prefix is None or key.startswith(prefix):
+                    del self._render_cycles[key]
         manager = getattr(self, "_streamline_requests", None)
-        if manager is not None and (prefix is None or str(prefix).startswith("streamlines")):
+        if not keep_prepared and manager is not None and (prefix is None or str(prefix).startswith("streamlines")):
             manager.invalidate()
         self._content_source._cache.clear()
         if prefix is None or str(prefix).startswith("segmask"):
             self._phase_lookup_cache.clear()
-        self._automatic_clim_cache.clear()
+        if not keep_prepared and (prefix is None or str(prefix).startswith("streamlines")):
+            self._automatic_clim_cache.clear()
         self._volume_range_cache.clear()
         self._volume_scalar_range_cache.clear()
         self._display_transform_cache.clear()
@@ -996,6 +1002,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         live = {obj.data_key for obj in self.workspace.scene_objects.values() if obj.dynamic}
         for key in self._render_cycles.keys() - live:
             del self._render_cycles[key]
+        previous_cycles = self._render_cycles.copy()
         self.prepare_render_cycles(self.workspace.scene_objects.values())
         if self._highlight_plane_uid is not None and self._highlight_plane_uid not in current_uids:
             self._remove_plane_highlight()
@@ -1008,7 +1015,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             self._detach_actor(actor)
         for obj in self.workspace.scene_objects.values():
             rebuild = prefixes is None or any(obj.data_key.startswith(prefix) for prefix in prefixes)
-            if obj.actor is None or rebuild:
+            frames_changed = previous_cycles.get(obj.data_key) is not self._render_cycles.get(obj.data_key)
+            if obj.actor is None or rebuild or frames_changed:
                 self._render_object(obj, refresh_scalar_bar=False)
             else:
                 self._apply_basic_properties_only(obj)
@@ -1043,21 +1051,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             pass
 
     def render_all(self):
-        self.prepare_render_cycles(self.workspace.scene_objects.values())
-        had_rendered_scene = bool(self._tracked_actors)
-        for obj in self.workspace.scene_objects.values():
-            if obj.actor is None:
-                self._render_object(obj, refresh_scalar_bar=False)
-            else:
-                self._apply_basic_properties_only(obj)
-        self._refresh_secondary_plane_highlights()
-        self._refresh_shared_scalar_bar(render=False)
-        if not had_rendered_scene and self._tracked_actors:
-            self.reset_camera(render=False)
-        try:
-            self.request_render()
-        except Exception:
-            pass
+        self.sync_from_workspace(rebuild_prefixes=())
 
     def update_time(self, t):
         self.workspace.current_t = int(t)
@@ -1098,7 +1092,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             self._remove_actor(obj)
             return
         if obj.actor is None:
-            self._render_object(obj, refresh_scalar_bar=False)
+            self._render_object(obj, refresh_scalar_bar=False, prepare_dynamic=False)
             return
         try:
             data_show = self._prepared_display(obj, data)
@@ -1115,7 +1109,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             # Raw VTK SetInputData leaves the mapper's scalar texture connected
             # to the previous dataset and renders much of the new mesh black.
             mapper.dataset = data_show
-            mapper.Update()
+            if not obj.data_key.startswith("pathline_"):
+                mapper.Update()
             if self._is_volume_object(obj):
                 self._set_volume_opacity(obj, data_show)
                 self._apply_interaction_mapper_quality(obj)
@@ -1201,6 +1196,10 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             prop.SetOpacity(float(obj.opacity))
             prop.SetLineWidth(max(float(obj.line_width), 4.0) if obj.kind == ObjectKind.PLANE else float(obj.line_width))
             prop.SetPointSize(float(obj.point_size))
+            if obj.data_key.startswith("segmask_group_"):
+                prop.SetRepresentationToWireframe()
+                prop.SetLighting(False)
+                prop.SetLineWidth(0.6)
             if obj.kind == ObjectKind.PLANE:
                 prop.SetRepresentationToWireframe()
                 prop.SetLighting(False)
@@ -1574,8 +1573,9 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         obj.actor = None
         obj.label_actor = None
 
-    def _render_object(self, obj, refresh_scalar_bar=True):
-        if obj.dynamic and self.prepare_cycle_task and not self.prepare_render_cycles([obj]):
+    def _render_object(self, obj, refresh_scalar_bar=True, *, prepare_dynamic=True):
+        if (prepare_dynamic and obj.dynamic and self.prepare_cycle_task
+                and not self.prepare_render_cycles([obj])):
             return
         if not self._object_visible_in_view(obj):
             if obj.actor is not None:
@@ -1636,6 +1636,10 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             prop.SetOpacity(float(obj.opacity))
             prop.SetLineWidth(max(float(obj.line_width), 4.0) if obj.kind == ObjectKind.PLANE else float(obj.line_width))
             prop.SetPointSize(float(obj.point_size))
+            if obj.data_key.startswith("segmask_group_"):
+                prop.SetRepresentationToWireframe()
+                prop.SetLighting(False)
+                prop.SetLineWidth(0.6)
             if obj.kind == ObjectKind.PLANE:
                 prop.SetRepresentationToWireframe()
                 prop.SetLighting(False)
@@ -1644,6 +1648,9 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             pass
 
     def _mesh_kwargs(self, obj, data):
+        if obj.data_key.startswith('pathline_') and 'PathlineRGBA' in data.point_data and not obj.scalars:
+            return dict(pathline_render_kwargs(data, point_size=obj.point_size, line_width=obj.line_width),
+                        opacity=float(obj.opacity), render=False, reset_camera=False)
         anatomy = (self.content_render_settings(obj.data_key) if self.is_content_render(obj) else None)
         if anatomy and anatomy["mode"] == "slices":
             # An explicit LUT uses byte alpha, not normalized 0–1 values.
@@ -1720,6 +1727,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         else:
             kw["color"] = obj.color
         kw.update(surface_style(quantitative=use_scalars and obj.kind != ObjectKind.SEGMENTATION, workspace=self.workspace))
+        if obj.data_key.startswith("segmask_group_"):
+            kw.update(style="wireframe", lighting=False, smooth_shading=False, line_width=0.6)
         if obj.data_key == "pwv_planes":
             kw["show_edges"] = True
             kw["edge_color"] = "black"
@@ -1733,7 +1742,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             kw["render_lines_as_tubes"] = True
         if obj.data_key.startswith("pathline_") and (getattr(data, "n_lines", 0) == 0 or self.workspace.streamline_params.pathline_display_style in {"particles", "trails"}):
             kw["render_points_as_spheres"] = True
-            kw["point_size"] = max(float(obj.point_size), 6.0)
+            kw["point_size"] = max(float(obj.point_size), 1.0)
         if obj.kind == ObjectKind.FLOW and use_scalars:
             # Quantitative streamline colors must match the scalar bar instead
             # of being darkened by the tube surface orientation.
@@ -1752,8 +1761,11 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         ws = self.workspace
         flow = ws.flow_raw
         region = ws.streamline_params.seed_region
-        mask = (ws.segmask_binary if ws.segmask_binary is not None else ws.segmask_3d) if region == "segmentation" else (ws.pcmra_render_mask if region == "noise_free" else None)
-        key = (id(flow), id(mask))
+        from .streamline_jobs import streamline_segmentation
+        mask = streamline_segmentation(ws) if region == "segmentation" else None
+        if region == "noise_free":
+            mask = ws.pcmra_render_mask
+        key = (id(flow), id(mask), ws.segmentation.revision if region == "segmentation" else None)
         clim = self._automatic_clim_cache.get(key)
         if clim is None:
             clim = automatic_streamline_clim(flow, mask)
@@ -1796,46 +1808,65 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
     def _cycle_key(self, obj):
         ws = self.workspace
         key = obj.data_key
-        source = ()
         if self.is_content_render(obj):
             cfg = self.content_render_settings(key)
-            source = (repr(cfg), id(ws.mag_raw), id(ws.flow_raw), id(ws.pcmra_array),
-                      id(ws.pcmra_render_mask), id(ws.pcmra_render_weight))
-            if cfg.get("content") == 27 and cfg.get("plane_index") is not None:
-                idx = cfg["plane_index"]
-                if 0 <= idx < len(ws.planes):
-                    source += (tuple(ws.planes[idx].normal),)
+            geometry = (tuple(cfg['planes']), tuple(cfg['positions'])) if cfg['mode'] == 'slices' else ()
+            source = (geometry,
+                      self._ensure_content_source().frame_source_key(cfg['content'], cfg.get('plane_index')))
+            if key == "pcmra_volume":
+                source += (id(ws.pcmra_render_mask), id(ws.pcmra_render_weight))
         elif key == "streamlines_live":
             from .streamline_jobs import _context
-            source = (repr(ws.streamline_params.to_dict()), _context(ws))
+            params = ws.streamline_params
+            return (_context(ws), params.display_style, params.display_min_speed_cm_s,
+                    obj.scalars, obj.tube_radius, tuple(self._display_axis_signs))
         elif key.startswith("pathline_"):
             from ..core.plane_state import plane_signature
             idx = _parse_indexed_data_key(key, "pathline")
             geometry = plane_signature(ws.planes[idx]) if idx is not None and 0 <= idx < len(ws.planes) else None
-            source = (repr(ws.streamline_params.to_dict()), geometry, ws.rr,
-                      tuple((t, id(mesh)) for t, mesh in ws.pathline_cache.get(idx, {}).items()))
+            p = ws.streamline_params
+            source = (geometry, ws.rr, p.pathline_display_style, p.pathline_trail_duration_ms,
+                      p.pathline_display_min_speed_cm_s, p.pathline_visible_seed_fraction,
+                      p.pathline_trail_length_mm, p.pathline_head_style, p.pathline_arrow_length_mm,
+                      tuple((t, id(mesh)) for t, mesh in ws.pathline_cache.get(idx, {}).items()),
+                      pathline_fixed_color(ws, idx) if idx is not None else None)
         elif key == "derived_streamlines_live":
             source = tuple(id(mesh) for mesh in (ws.derived.streamlines or []))
         elif key in {"phase_wrap_mask", "phase_wrap_count"}:
-            source = id(ws.phase_unwrap_result)
+            source = id((ws.phase_unwrap_result or {}).get(key.removeprefix('phase_')))
+        elif key == "noise_region":
+            threshold = (ws.noise_removal_result or {}).get('magnitude_threshold')
+            source = (id(ws.pcmra_render_mask), id(ws.mag_raw), threshold)
+        elif key == "segmask_raw_surface":
+            source = (id(ws.segmask_raw), ws.segmentation.revision, ws.segmentation.active_source,
+                      ws.segmentation.surface_grid_3d)
+        elif key == "segmask_pre_surface":
+            source = (id(ws.segmask_labels), id(ws.segmentation_analysis_labels),
+                      ws.segmentation.revision, ws.segmentation.surface_grid_3d)
         elif key in METRIC_DATA_KEYS:
-            source = (repr(configured_metric_style(ws, key)), tuple(sorted(ws.derived.artifact_signatures.items())))
-        dependencies = (id(ws.mag_raw), id(ws.flow_raw), id(ws.pcmra_array),
-                        id(ws.pcmra_render_mask), id(ws.segmask_raw), id(ws.segmask_binary),
-                        id(ws.derived.tke_array), id(ws.derived.relative_pressure_array),
-                        id(ws.derived.pressure_gradient_array), id(ws.derived.q_criterion_array),
-                        id(ws.derived.swirling_strength_array), id(ws.derived.vorticity_magnitude))
-        return (obj.uid, dependencies, ws.time_count(), ws.segmentation.revision, obj.scalars, obj.tube_radius,
+            source = metric_display_source_key(ws, key)
+        else:
+            source = ws.analysis_revision
+        return (ws.time_count(), obj.scalars, obj.tube_radius,
                 tuple(ws.resolution), tuple(ws.origin), tuple(self._display_axis_signs), source)
+
+    def unprepared_visible_layers(self):
+        if self.prepare_cycle_task is None:
+            return []
+        missing = []
+        for obj in self.workspace.scene_objects.values():
+            if obj.dynamic and obj.visible:
+                cycle = self._render_cycles.get(obj.data_key)
+                if cycle is None or cycle[1] is None or cycle[0] != self._cycle_key(obj):
+                    missing.append(obj.name)
+        return missing
 
     def prepare_render_cycles(self, objects, *, retry=False):
         if self.prepare_cycle_task is None or self._preparing_cycles:
             return True
-        objects = tuple(objects)
+        objects = tuple(obj for obj in objects if obj.dynamic)
         targets = []
         for obj in objects:
-            if not obj.dynamic:
-                continue
             stamp = self._cycle_key(obj)
             old = self._render_cycles.get(obj.data_key)
             if old is None or old[0] != stamp or (retry and old[1] is None):
@@ -1844,41 +1875,52 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             return all(self._render_cycles[o.data_key][1] is not None for o in objects if o.dynamic)
 
         from ..task_control import check_cancelled
+        from .streamline_jobs import streamline_requests
         ws = self.workspace
+        prepares_streamlines = any(obj.data_key == "streamlines_live" for obj, _ in targets)
+        manager = streamline_requests(ws) if prepares_streamlines else None
+        reuse_streamlines = manager is not None and manager.cache_is_current()
         def prepare(progress, log):
             snapshot = ws.copy_for_task()
             worker = SceneController(None, snapshot, log)
             worker._building_cycle = True
+            snapshot._cycle_projection_cache = {}
             worker._display_axis_signs = self._display_axis_signs.copy()
             worker._display_center = self._display_center
             worker.adopt_segmentation_cache(self.segmentation_cache())
-            if any(obj.data_key == "streamlines_live" for obj, _ in targets):
-                from .streamline_jobs import _context
-                if getattr(self, "_prepared_streamline_context", None) != _context(ws):
-                    snapshot.streamline_cache.clear()
+            worker._automatic_clim_cache.update(self._automatic_clim_cache)
             ready = {}
             count = max(1, ws.time_count())
             launch_phase = snapshot.current_t
             for index, (obj, stamp) in enumerate(targets):
+                display_obj = snapshot.scene_objects[obj.uid]
+                if obj.data_key == "streamlines_live":
+                    if not reuse_streamlines:
+                        snapshot.streamline_cache.clear()
+                    worker._trace_streamline_cycle(count, launch_phase, progress)
+                    worker._resolved_object_clim(obj)
                 plane_index = _parse_indexed_data_key(obj.data_key, "pathline")
                 if (plane_index is not None and snapshot.streamline_params.pathline_seed_region == "contour"
                         and not snapshot.pathline_cache.get(plane_index)):
                     snapshot.current_t = launch_phase
                     worker._get_pathline_mesh(plane_index, launch_phase)
                 frames = []
+                by_dataset = {}
                 for phase in range(count):
                     check_cancelled()
                     snapshot.current_t = phase
                     progress(dict(stage="prepare_3d", current=index*count+phase+1,
                                   total=len(targets)*count, message=f"{obj.name}: phase {phase+1}/{count}"))
                     raw = worker._build_dataset(obj.data_key)
-                    display = worker._prepared_display(snapshot.scene_objects[obj.uid], raw) if raw is not None else None
-                    limits = worker.layer_control_range(obj, raw) if raw is not None else None
-                    window = (worker._volume_scalar_range(obj, raw, respect_clim=False)
-                              if raw is not None and (worker._is_volume_object(obj) or worker.is_content_render(obj)) else None)
-                    preview = (worker._transform_display_dataset(raw) if raw is not None and obj.data_key == "streamlines_live"
-                               and display is not raw and obj.tube_radius > 0 else None)
-                    frames.append(_PreparedFrame(raw, display, limits, window, preview))
+                    if id(raw) not in by_dataset:
+                        display = worker._prepared_display(display_obj, raw) if raw is not None else None
+                        limits = worker.layer_control_range(display_obj, raw) if raw is not None else None
+                        window = (worker._volume_scalar_range(display_obj, raw, respect_clim=False)
+                                  if raw is not None and (worker._is_volume_object(display_obj) or worker.is_content_render(display_obj)) else None)
+                        preview = (worker._transform_display_dataset(raw) if raw is not None and obj.data_key == "streamlines_live"
+                                   and display is not raw and obj.tube_radius > 0 else None)
+                        by_dataset[id(raw)] = _PreparedFrame(raw, display, limits, window, preview)
+                    frames.append(by_dataset[id(raw)])
                     if raw is not None and phase + 1 < count:
                         from ..core.resources import memory_budget_bytes
                         headroom = memory_budget_bytes(1.0)
@@ -1887,16 +1929,29 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                             raise MemoryError(f"Insufficient memory for the remaining {obj.name} phases")
                 categories = worker._prepare_cycle_categories(obj, frames)
                 ready[obj.data_key] = (stamp, frames, categories)
-            return ready, snapshot
+            del snapshot._cycle_projection_cache
+            return ready, snapshot, worker._automatic_clim_cache
         self._preparing_cycles = True
         try:
-            ready, snapshot = self.prepare_cycle_task("Prepare 3D View", "Preparing all cardiac phases…", prepare)
+            only_streamlines = prepares_streamlines and len(targets) == 1
+            title = "Generate Streamlines" if only_streamlines else "Prepare 3D View"
+            message = "Integrating all cardiac phases…" if only_streamlines else "Preparing all cardiac phases…"
+            ready, snapshot, clims = self.prepare_cycle_task(title, message, prepare)
+            if hasattr(snapshot, "_metric_display_geometry_cache"):
+                ws._metric_display_geometry_cache = snapshot._metric_display_geometry_cache
+            for obj, _ in targets:
+                index = _parse_indexed_data_key(obj.data_key, "pathline")
+                if index is not None and not ws.pathline_cache.get(index) and snapshot.pathline_cache.get(index):
+                    ws.pathline_cache[index] = snapshot.pathline_cache[index]
+                    if index in snapshot.pathline_seed_cache:
+                        ws.pathline_seed_cache[index] = snapshot.pathline_seed_cache[index]
+                    ready[obj.data_key] = (self._cycle_key(obj), *ready[obj.data_key][1:])
             self._render_cycles.update(ready)
             if "streamlines_live" in ready:
-                from .streamline_jobs import _context
-                self._prepared_streamline_context = _context(ws)
                 ws.streamline_cache.clear()
                 ws.streamline_cache.update(snapshot.streamline_cache)
+                manager.adopt_current_cache()
+                self._automatic_clim_cache.update(clims)
                 ws.input_state.metadata.setdefault("flow_seed_counts", {}).update(
                     snapshot.input_state.metadata.get("flow_seed_counts", {}))
             return all(self._render_cycles[o.data_key][1] is not None for o in objects if o.dynamic)
@@ -1905,10 +1960,50 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 self._render_cycles[obj.data_key] = (stamp, None)
                 if obj.actor is not None:
                     self._remove_actor(obj)
-            self.logger(f"3D frames were not prepared: {exc}. Regenerate the layer or retry Play.")
+            self.logger(f"3D frames were not prepared: {exc}. Regenerate the layer before playback.")
             return False
         finally:
             self._preparing_cycles = False
+
+    def _trace_streamline_cycle(self, count, launch_phase, progress):
+        from os import cpu_count
+        from ..core.resources import bounded_workers, memory_budget_bytes
+        from ..task_control import current_cancellation_token, task_scope
+        from .streamline_jobs import streamline_arguments
+
+        ws = self.workspace
+        phases = [phase for phase in range(count) if phase not in ws.streamline_cache]
+        if not phases:
+            return
+        token = current_cancellation_token()
+        limit = 4 if ws.streamline_params.integration_backend == "vtk" else 2
+        scratch_bytes = int(np.prod(ws.flow_raw.shape[:3])) * 256
+        workers = bounded_workers(min(len(phases), cpu_count() or 1, limit), scratch_bytes)
+
+        def trace(phase):
+            with task_scope(token):
+                args, kwargs = streamline_arguments(ws, phase)
+                return generate_streamlines_at_t(*args, **kwargs, return_seed_count=True)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = {pool.submit(trace, phase): phase for phase in phases}
+            try:
+                for index, future in enumerate(as_completed(pending), 1):
+                    phase = pending[future]
+                    mesh, seed_count = future.result()
+                    ws.streamline_cache[phase] = mesh
+                    if phase == launch_phase:
+                        ws.input_state.metadata.setdefault("flow_seed_counts", {})["streamlines"] = (
+                            f"Phase {phase + 1}: {seed_count:,}")
+                    headroom = memory_budget_bytes(1.0)
+                    if (mesh is not None and index < len(phases) and headroom is not None
+                            and mesh.GetActualMemorySize()*2048 > headroom):
+                        raise MemoryError("Insufficient memory for the remaining streamline phases")
+                    progress(dict(stage="trace_streamlines", current=index, total=len(phases),
+                                  message=f"Integrating streamlines: {index}/{len(phases)} phases"))
+            finally:
+                for future in pending:
+                    future.cancel()
 
     def _display_dataset(self, obj, data):
         if obj.data_key == "wss_surface_live":
@@ -2119,8 +2214,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
 
     def _voxel_centered_grid(self, values, name):
         spacing = np.asarray(self.workspace.resolution, dtype=float).reshape(-1)[:3]
-        offset = 1.0 if self.workspace.segmentation_labels_1mm is not None else 0.5
-        origin = np.asarray(self.workspace.origin, dtype=float).reshape(-1)[:3] - offset * spacing
+        origin = np.asarray(self.workspace.origin, dtype=float).reshape(-1)[:3] - spacing
         grid = pv.ImageData(
             dimensions=tuple((np.asarray(values.shape, dtype=int) + 2).tolist()),
             spacing=tuple(spacing.tolist()),
@@ -2138,7 +2232,6 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             return cycle[1][min(max(int(ws.current_t), 0), len(cycle[1])-1)][0]
         t = ws.current_t
         sp = ws.resolution
-        seg_sp = ws.segmentation_spacing
         org = ws.origin
 
         if data_key.startswith("content_volume_"):
@@ -2150,7 +2243,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             magnitude = np.asarray(ws.mag_raw)
             if magnitude.ndim not in {3, 4} or not magnitude.size:
                 return None
-            phase = min(max(int(t), 0), magnitude.shape[3] - 1) if magnitude.ndim == 4 else 0
+            phase = min(max(int(t), 0), magnitude.shape[3] - 1) if magnitude.ndim == 4 and magnitude.strides[3] else 0
             def build_magnitude():
                 values = magnitude[..., phase] if magnitude.ndim == 4 else magnitude
                 values = np.where(np.isfinite(values) & (values > 0), values, 0).astype(np.float32)
@@ -2184,14 +2277,14 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             return self._content_slice_dataset(data_key, self._cached(cache_key, t, _build_pcmra))
 
         if data_key == "segmask_raw_surface":
-            seg_display = ws.segmentation_display_4d()
+            seg_display, seg_sp = self._segmentation_mesh_input(data_key)
             if seg_display is None:
                 return None
             rep_t = self._representative_phase(seg_display, t)
             return self._cached(data_key, rep_t, lambda: build_multilabel_surface_t(seg_display, rep_t, seg_sp, np.asarray(org)-0.5*seg_sp))
 
         if data_key == "segmask_pre_surface":
-            labels = ws.segmentation_analysis_labels
+            labels, seg_sp = self._segmentation_mesh_input(data_key)
             if labels is None:
                 return None
             if labels.ndim == 3:
@@ -2200,9 +2293,11 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             return self._cached(data_key, phase, lambda: build_multilabel_surface_t(labels, phase, seg_sp, np.asarray(org)-0.5*seg_sp))
 
         if data_key == "segmask_3d_surface":
-            if ws.segmentation_analysis_mask is None:
+            mask, seg_sp = self._segmentation_mesh_input(data_key)
+            if mask is None:
                 return None
-            return self._cached(data_key, 0, lambda: build_cell_mask_surface(ws.segmentation_analysis_mask, seg_sp, np.asarray(org)-0.5*seg_sp, smooth_iter=1000))
+            return self._cached(data_key, 0, lambda: build_cell_mask_surface(
+                mask, seg_sp, np.asarray(org)-0.5*seg_sp, smooth_iter=1000))
 
         if data_key in {"phase_wrap_mask", "phase_wrap_count"}:
             result = getattr(ws, "phase_unwrap_result", {}) or {}
@@ -2210,18 +2305,16 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 result, t, sp, org, counts=data_key == 'phase_wrap_count'))
 
         if isinstance(data_key, str) and data_key.startswith("segmask_group_"):
-            group_name = str(data_key[len("segmask_group_"):])
-            group_state = ws.multilabel_groups.get(group_name, {})
-            mask = group_state.get("geometry_mask_3d")
+            mask, seg_sp = self._segmentation_mesh_input(data_key)
             if mask is None:
                 return None
-            return self._cached(
-                data_key,
-                0,
-                lambda: build_cell_mask_surface(
-                    np.asarray(mask, dtype=bool), seg_sp, np.asarray(org)-0.5*seg_sp, smooth_iter=1000
-                ),
-            )
+            def wireframe():
+                surface = build_cell_mask_surface(mask, seg_sp, np.asarray(org)-0.5*seg_sp, smooth_iter=1000)
+                if surface is None or surface.n_cells < 64:
+                    return surface
+                return surface.decimate_pro(.82, preserve_topology=True)
+
+            return self._cached(data_key, 0, wireframe)
 
         if data_key == "skeleton_points":
             if ws.skeleton_points is None or len(ws.skeleton_points) == 0:
@@ -2429,24 +2522,40 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             check_cancelled()
         return prepared.segmentation_cache()
 
+    def _segmentation_mesh_input(self, data_key):
+        ws = self.workspace
+        fine = ws.segmentation.surface_grid_3d == "1mm"
+        if data_key == "segmask_raw_surface":
+            if fine:
+                return ws.segmentation_display_4d(), ws.segmentation_spacing
+            return ws.segmentation_surface_grid()
+        if data_key == "segmask_pre_surface":
+            native, topology = ws.segmask_labels, ws.segmentation_analysis_labels
+        elif data_key == "segmask_3d_surface":
+            native, topology = ws.segmask_3d, ws.segmentation_analysis_mask
+        else:
+            group = ws.multilabel_groups.get(data_key[len("segmask_group_"):], {})
+            native, topology = group.get("segmask_3d"), group.get("geometry_mask_3d")
+        if fine and topology is not None:
+            return topology, ws.segmentation_spacing
+        return native, ws.resolution
+
     def _cached(self, data_key, t, builder):
         ws = self.workspace
         if str(data_key).startswith("segmask_group_") or data_key == "segmask_3d_surface":
-            group = ws.multilabel_groups.get(str(data_key)[len("segmask_group_"):], {})
-            mask = group.get("geometry_mask_3d") if str(data_key).startswith("segmask_group_") else ws.segmentation_analysis_mask
+            mask, spacing = self._segmentation_mesh_input(data_key)
             # These masks are immutable prepared spatial inputs. Source edits
             # replace them; exact topology comparisons may retain their owners.
             # Velocity and derived-volume changes do not alter their surfaces.
             key = (data_key, t, "spatial_mask", id(mask),
-                   tuple(ws.segmentation_spacing), tuple(ws.origin))
+                   tuple(spacing), tuple(ws.origin))
         elif data_key in {"segmask_raw_surface", "segmask_pre_surface"}:
-            mask = (ws.segmentation_display_4d() if data_key == "segmask_raw_surface"
-                    else ws.segmentation_analysis_labels)
+            mask, spacing = self._segmentation_mesh_input(data_key)
             shape, strides = mask.shape, mask.strides
             while isinstance(mask.base, np.ndarray):
                 mask = mask.base
             key = (data_key, t, "temporal_mask", id(mask), shape, strides, int(ws.segmentation.revision),
-                   tuple(ws.segmentation_spacing), tuple(ws.origin))
+                   tuple(spacing), tuple(ws.origin))
         else:
             key = (data_key, t, int(ws.segmentation.revision), id(ws.flow_raw), id(ws.pcmra_array),
                    id(ws.derived.wss_volume), id(ws.derived.pressure_gradient_array),
@@ -2532,9 +2641,16 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         return manager.request(t)
 
     def _streamline_mesh_ready(self, phase):
-        if (self.workspace.streamline_active and int(self.workspace.current_t) == phase
-                and self.workspace.streamline_cache.get(phase) is not None):
-            self.sync_from_workspace(rebuild_prefixes=("streamlines_live",))
+        ws = self.workspace
+        if not ws.streamline_active or int(ws.current_t) != phase or ws.streamline_cache.get(phase) is None:
+            return
+        obj = next((item for item in ws.scene_objects.values() if item.data_key == "streamlines_live"), None)
+        if obj is not None and obj.visible:
+            had_rendered_scene = bool(self._tracked_actors)
+            self._render_object(obj)
+            if not had_rendered_scene and self._tracked_actors:
+                self.reset_camera(render=False)
+            self.request_render()
 
     def _get_pathline_mesh(self, plane_idx, t):
         ws = self.workspace
@@ -2564,7 +2680,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 terminal_speed=p.pathline_terminal_speed, rng_seed=p.pathline_rng_seed, rr=ws.rr,
                 seeds=seeds, max_seeds=None if p.pathline_seed_distribution == "uniform" else p.pathline_max_seeds,
                 integration_step_mm=p.pathline_integration_step_mm,
-                temporal_cache_mb=p.pathline_temporal_cache_mb)
+                temporal_cache_mb=p.pathline_temporal_cache_mb,
+                release_mode=p.pathline_release_mode)
             if mesh is not None:
                 mesh.field_data["ROISourcePhase"] = np.asarray([-1 if roi_source is None else roi_source], np.int64)
             plane_cache[launch] = mesh
@@ -2576,38 +2693,58 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             return full
         time_count = max(1, int(ws.time_count()))
         progress = float((int(t) - launch) % time_count) / float(time_count)
+        color = pathline_fixed_color(ws, plane_idx)
         key = (id(full), int(t), launch, p.pathline_display_style, p.pathline_trail_duration_ms,
-               p.pathline_display_min_speed_cm_s, float(ws.rr))
+               p.pathline_display_min_speed_cm_s, float(ws.rr), color,
+               p.pathline_visible_seed_fraction, p.pathline_trail_length_mm,
+               p.pathline_head_style, p.pathline_arrow_length_mm)
         result = self._cached(f"pathline_display_{int(plane_idx)}", key,
             lambda: pathline_display(full, progress, style=p.pathline_display_style,
                 trail_duration_ms=p.pathline_trail_duration_ms, rr_ms=ws.rr,
-                minimum_cm_s=p.pathline_display_min_speed_cm_s))
+                minimum_cm_s=p.pathline_display_min_speed_cm_s, color=color,
+                seed_fraction=p.pathline_visible_seed_fraction, trail_length_mm=p.pathline_trail_length_mm,
+                head_style=p.pathline_head_style, arrow_length_mm=p.pathline_arrow_length_mm))
         return result if result is not None and result.n_points else None
 
     def trigger_streamlines(self):
+        from .streamline_jobs import streamline_requests, streamline_segmentation
+
         ws = self.workspace
         if ws.flow_raw is None:
             self.logger("Cannot generate streamlines: need velocity data")
             return False
-        try:
-            volume_seed_domain(ws.flow_raw, ws.streamline_params.seed_region,
-                segmentation=ws.segmask_binary, noise_keep=ws.pcmra_render_mask, phase=int(ws.current_t))
-        except ValueError as exc:
-            self.logger(str(exc)); return False
-        ws.streamline_seeds = None
-        ws.streamline_cache.clear()
-        ws.streamline_active = True
         p = ws.streamline_params
+        if p.seed_region == "segmentation" and streamline_segmentation(ws) is None:
+            self.logger("Cannot generate streamlines: segmentation is unavailable")
+            return False
+        if p.seed_region == "noise_free" and ws.pcmra_render_mask is None:
+            self.logger("Cannot generate streamlines: noise-removal mask is unavailable")
+            return False
+        ws.streamline_seeds = None
+        manager = streamline_requests(ws)
+        if not manager.cache_is_current():
+            ws.streamline_cache.clear()
+            manager.invalidate()
+            self._render_cycles.pop("streamlines_live", None)
+        ws.streamline_active = True
         render_cfg = dict(getattr(ws, "render_settings", {}) or {})
-        self.logger(f"Streamlines enabled: seed_ratio={p.seed_ratio} max_steps={p.max_steps} min_seeds={p.min_seeds} terminal_speed={p.terminal_speed} rng_seed={p.rng_seed}")
-        ws.remove_object_by_data_key("streamlines_live")
-        ws.add_object(name="streamlines", kind=ObjectKind.FLOW,
+        self.logger(f"Streamlines: region={p.seed_region} distribution={p.seed_distribution} "
+                    f"grid_spacing_mm={p.grid_spacing_mm:g} backend={p.integration_backend}")
+        for obj in ws.remove_object_by_data_key("streamlines_live"):
+            self._remove_actor(obj)
+        uid = ws.add_object(name="streamlines", kind=ObjectKind.FLOW,
                       data_key="streamlines_live", visible=True, opacity=1.0, line_width=p.line_width,
                       scalars="Velocity", cmap="turbo", clim=render_cfg.get("streamline_clim"), dynamic=True,
                       show_scalar_bar=bool(render_cfg.get("streamline_show_scalar_bar", True)), scalar_bar_title="Velocity (m/s)",
                       scalar_bar_cfg=dict(render_cfg.get("streamline_bar_cfg", {}) or {}),
                       tube_radius=ws.streamline_params.tube_radius)
-        self.sync_from_workspace()
+        obj = ws.scene_objects[uid]
+        if not self.prepare_render_cycles([obj], retry=True):
+            ws.streamline_active = False
+            self.remove_object(uid)
+            return False
+        self._render_object(obj)
+        self.request_render()
         return True
 
     def trigger_pathlines(self, plane_indices=None, *, precomputed=None):
@@ -2661,11 +2798,11 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 visible=True,
                 opacity=1.0,
                 **pathline_color_style(ws, plane_idx),
+                point_size=3., line_width=1.,
                 dynamic=True,
                 tube_radius=ws.streamline_params.pathline_tube_radius,
             )
-        self.invalidate_cache("pathline_")
-        self.sync_from_workspace()
+        self.sync_from_workspace(rebuild_prefixes=())
 
     def apply_flow_display_settings(self):
         """Refresh presentation while retaining the integrated trajectory caches."""
@@ -2787,29 +2924,6 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         _depth, uid, plane_idx = min(candidates, key=lambda item: item[0])
         return uid, plane_idx
 
-    def find_path_uid_at_position(self, picked_point):
-        ws = self.workspace
-        if picked_point is None:
-            return None, None
-        picked = self.display_to_world_point(picked_point)
-        best_uid, best_idx, best_dist = None, None, float("inf")
-        org = np.asarray(ws.origin, dtype=float).reshape(3)
-        for uid, obj in ws.scene_objects.items():
-            if obj.kind != ObjectKind.BRANCH:
-                continue
-            pidx = _parse_indexed_data_key(obj.data_key, "smooth_path")
-            if pidx is None:
-                continue
-            if pidx >= len(ws.centerline_paths_smooth):
-                continue
-            path = np.asarray(ws.centerline_paths_smooth[pidx], dtype=float) + org.reshape(1, 3)
-            if len(path) == 0:
-                continue
-            d = float(np.min(np.linalg.norm(path - picked.reshape(1, 3), axis=1)))
-            if d < best_dist:
-                best_uid, best_idx, best_dist = uid, pidx, d
-        return (best_uid, best_idx) if best_dist <= 15.0 else (None, None)
-
     def _ensure_shared_click_picking(self):
         if self._shared_pick_obs_id is not None:
             return
@@ -2819,10 +2933,12 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         self._shared_pick_obs_id = PlanePickingFilter(self)
         self.plotter.installEventFilter(self._shared_pick_obs_id)
 
-    def enable_plane_picking(self, callback):
+    def enable_plane_picking(self, callback, *, menu_callback=None):
         self._plane_pick_callback = callback
+        self._plane_menu_callback = menu_callback
         self._ensure_shared_click_picking()
 
-    def enable_path_picking(self, callback):
+    def enable_path_picking(self, callback, *, menu_callback=None):
         self._path_pick_callback = callback
+        self._path_menu_callback = menu_callback
         self._ensure_shared_click_picking()

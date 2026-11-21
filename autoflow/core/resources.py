@@ -2,6 +2,11 @@
 import os
 
 
+def available_cpu_threads():
+    from joblib import cpu_count
+    return max(1, cpu_count())
+
+
 def memory_budget_bytes(fraction=.5):
     configured = os.environ.get("AUTOFLOW_MEMORY_BUDGET_MB")
     if configured:

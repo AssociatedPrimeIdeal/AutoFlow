@@ -11,10 +11,13 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..algorithms.data.input_parameters import normalize_input_parameters
+from ..algorithms.flow_seeding import VOLUME_SEED_GRID_VOXELS
 from ..algorithms.phase_unwrapping import backend_available, mask_sources_for_method, resolve_mask_source
 from ..algorithms.segmentation import resolve_nnunet_model_folder, resolve_nnunet_4d_model_folder
 from ..config import apply_config_bundle_to_workspace
 from ..core.models import PwvParams, StepId, Workspace
+from ..core.preprocessing import supports_joint_model
+from ..core.resources import available_cpu_threads
 from ..plane_rules import load_plane_rules_file, normalize_label_plane_rules, save_plane_rules_file
 from .parameter_help import bind_help, compact_label, parameter_help
 from .pinned_metrics import DEFAULT_PINNED_METRICS, PINNED_METRICS
@@ -29,6 +32,32 @@ class _RatioSpinBox(QtWidgets.QDoubleSpinBox):
         if text.strip() == self.textFromValue(self.value()):
             return self.value()
         return super().valueFromText(text)
+
+
+class _SeedSpacingSpinBox(QtWidgets.QDoubleSpinBox):
+    def __init__(self, resolution):
+        super().__init__()
+        self._automatic_spacing = tuple(VOLUME_SEED_GRID_VOXELS * float(value) for value in resolution)
+        labels = tuple(f"{value:.7g}" for value in self._automatic_spacing)
+        if labels:
+            spacing = labels[0] if len(set(labels)) == 1 else " × ".join(labels)
+            self.setSpecialValueText(f"{spacing} mm")
+        else:
+            self.setSpecialValueText("Auto")
+
+    def stepEnabled(self):
+        enabled = super().stepEnabled()
+        if self.value() == 0 and self._automatic_spacing:
+            enabled |= QtWidgets.QAbstractSpinBox.StepDownEnabled
+        return enabled
+
+    def stepBy(self, steps):
+        if self.value() == 0 and self._automatic_spacing and steps:
+            # Start manual stepping beyond the automatic spacing on every axis.
+            start = min(self._automatic_spacing) if steps < 0 else max(self._automatic_spacing)
+            self.setValue(max(10 ** -self.decimals(), start + steps * self.singleStep()))
+        else:
+            super().stepBy(steps)
 
 
 @dataclass
@@ -61,6 +90,8 @@ def _flow_display_setting(key):
         "display_style", "display_min_speed_cm_s", "line_width", "tube_radius",
         "pathline_display_style", "pathline_display_min_speed_cm_s", "pathline_trail_duration_ms",
         "pathline_tube_radius", "pathline_color_mode", "pathline_color",
+        "pathline_trail_length_mm", "pathline_visible_seed_fraction",
+        "pathline_head_style", "pathline_arrow_length_mm",
     }
 
 
@@ -121,6 +152,26 @@ def _action_sections(action, ws):
             number("segmentation.auto_gpu_memory_limit_gb", "GPU limit per card (GB)", 1, 4096),
             number("segmentation.auto_ram_memory_limit_gb", "RAM limit (GB)", 4, 1048576),
             Field("segmentation.auto_label_map", "Label map (JSON)", "json"),
+        ])]
+    if action == StepId.SEGMENT_AND_BGC:
+        from ..algorithms.segmentation.temporal_cleanup import COMPONENT_MODES
+
+        mode = option("segmentation.transient_island_mode", "Connected components", *COMPONENT_MODES)
+        mode.help = "Per-frame 3D treats each phase independently. Cardiac-cycle 4D uses each component's largest volume in any one phase."
+        volume = number("segmentation.transient_island_max_volume_mm3", "Maximum island volume (mm³)", 0, 1e6)
+        volume.help = "For new model predictions. Removes eligible islands strictly below this physical volume. Zero disables cleanup."
+        return [("Segmentation cleanup", [mode, volume])]
+    if action == "regenerate_bgc":
+        key = "input_state.metadata.bgc_regenerate_method"
+        options = [("Joint model", "joint")] if supports_joint_model(ws) else []
+        options.extend((("WRLS + ARTO", "wrls_arto"), ("MSAC", "msac")))
+        method = option(key, "Method", *options)
+        method.default = options[0][1]
+        return [("Background correction", [
+            method,
+            flag("input_state.metadata.bgc_regenerate_exclude", "Exclude segmented vessels"),
+            number(b + "corr_fit_order", "Fit order", 0, 3, integer=True, visible=lambda values: values[key] != "joint"),
+            number(b + "threshold", "MSAC threshold", .001, 10, visible=lambda values: values[key] == "msac"),
         ])]
     if action == StepId.BACKGROUND_CORRECTION:
         return [("Background correction", [
@@ -184,8 +235,11 @@ def _action_sections(action, ws):
         methods = [("Laplacian 4D", "lap4D"), ("Graph-cut 3D", "gc3D"), ("NPRS", "nprs")]
         methods += [(label, key) for label, key in [("PUDIP-Flow", "pudip"), ("GUST-Flow", "gust")]
                     if backend_available(key)]
+        target = ([option(u + "dv_target", "DV target", ("Off", "none"), ("LV", "lv"),
+                          ("HV", "hv"), ("Both", "both"))] if ws.uses_dual_venc_reconstruction() else [])
         return [("Phase unwrapping", [
-            option(u + "method", "Method", *methods),
+            option(u + "method", "Method", ("Off", "none"), *methods),
+            *target,
             option(u + "mask_source", "Mask / initialization", ("None (whole volume)", "none")),
             option(u + "device", "Device", ("Auto", "auto"), ("CPU", "cpu"), ("CUDA", "cuda")),
             number(u + "lap4d_ts", "Temporal weight", .0001, 1e4, visible=lambda v: v[u + "method"] == "lap4D"),
@@ -197,9 +251,9 @@ def _action_sections(action, ws):
     if action == StepId.GENERATE_SKELETON:
         filtering = lambda v: v[s + "remove_small_cc"]
         return [("Skeleton", [
-            number(s + "geometry_spacing_mm", "Shared segmentation spacing (mm)", 1, 1),
-            option(s + "special_handling", "Special handling", ("Three-pass merge", "three_pass_merge"),
-                   ("Contact surface", "contact_surface")),
+            number(s + "geometry_spacing_mm", "Skeleton spacing (mm)", 1, 1),
+            option("segmentation.surface_grid_3d", "3D segmentation surface",
+                   ("Image resolution", "native"), ("1 mm", "1mm")),
             flag(s + "remove_small_cc", "Remove small components"),
             option(s + "cc_filter_mode", "Component filter", "hybrid", "absolute", "relative", "largest", visible=filtering),
             number(s + "min_cc_volume_mm3", "Minimum volume (mm³)", visible=lambda v: filtering(v) and v[s + "cc_filter_mode"] in {"hybrid", "absolute"}),
@@ -260,7 +314,11 @@ def _action_sections(action, ws):
             number(p + "inter_time", "Path interpolation factor", 1, 1000, integer=True),
         ])]
     if action == StepId.COMPUTE_PLANE_METRICS:
-        return [("Plane metrics", [flag(d + "use_multithread", "Parallel plane metrics")])] + _action_sections("measurements", ws)
+        return [("Plane metrics", [
+            flag(d + "use_multithread", "Parallel plane metrics"),
+            number(d + "plane_metric_worker_limit", "Maximum processes", 0, 2**31 - 1, integer=True,
+                   visible=lambda v: v[d + "use_multithread"]),
+        ])] + _action_sections("measurements", ws)
     if action == StepId.COMPUTE_DERIVED_METRICS:
         return [
             ("Metrics", [Field(d + "selected_families", "Calculate", "checklist",
@@ -311,6 +369,7 @@ def _action_sections(action, ws):
                                        if plane.plane_id in counts) or "Not generated")
         return [("Integration", [
             option(f + "pathline_seed_region", "Seed region", ("Inside segmentation", "segmentation"), ("Inside current contour", "contour")),
+            option(f + 'pathline_release_mode', 'Particle release', ('Every phase', 'continuous'), ('Single batch', 'single')),
             option(f + "pathline_seed_distribution", "Seed distribution", ("Random", "random"), ("Uniform grid", "uniform")),
             number(f + "pathline_grid_spacing_mm", "Grid spacing (mm)", .01, 1e4, visible=lambda v: not random(v)),
             option(f + "pathline_seed_mode", "Seed mode", ("Fixed count", "fixed"), ("Ratio", "ratio"), visible=random),
@@ -324,10 +383,14 @@ def _action_sections(action, ws):
             number(f + "pathline_temporal_cache_mb", "Temporal cache (MiB)", 0, 8192),
         ]), ("Display", [
                          option(f + "pathline_display_style", "Display style", ("Particles", "particles"), ("Particles + short trails", "trails"), ("Full history", "history")),
+                         option(f + 'pathline_head_style', 'Particle head', ('Dot', 'dot'), ('Arrow', 'arrow'), visible=lambda v: v[f + 'pathline_display_style'] != 'history'),
+                         number(f + 'pathline_arrow_length_mm', 'Arrow length (mm)', .1, 1000., visible=lambda v: v[f + 'pathline_display_style'] != 'history' and v[f + 'pathline_head_style'] == 'arrow'),
                          number(f + "pathline_display_min_speed_cm_s", "Minimum display speed (cm/s)"),
                          number(f + "pathline_trail_duration_ms", "Trail duration (ms)", .001, 1e6, visible=lambda v: v[f + "pathline_display_style"] == "trails"),
+                         number(f + 'pathline_trail_length_mm', 'Maximum trail length (mm)', 0, 10000, visible=lambda v: v[f + 'pathline_display_style'] == 'trails'),
+                         number(f + 'pathline_visible_seed_fraction', 'Visible seed fraction', .001, 1.),
                          number(f + "pathline_tube_radius", "Tube radius (mm)", .001, 1e4, visible=lambda v: v[f + "pathline_display_style"] == "history"),
-                         option(f + "pathline_color_mode", "Color mode", ("Per plane", "per_plane"), ("Per group", "per_group"), ("Uniform", "uniform"), ("Velocity", "velocity"), ("Particle age", "age")),
+                         option(f + "pathline_color_mode", "Color mode", ("Random per plane", "random_per_plane"), ("Per plane", "per_plane"), ("Per group", "per_group"), ("Uniform", "uniform"), ("Velocity", "velocity"), ("Particle age", "age")),
                          Field(f + "pathline_color", "Uniform color", "color", visible=lambda v: v[f + "pathline_color_mode"] == "uniform")])]
     if action == StepId.COMPUTE_PWV:
         foot = lambda v: v[w + "transit_time_method"] == "foot_to_foot"
@@ -584,12 +647,19 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             control = QtWidgets.QCheckBox()
         elif field.kind in {"int", "float"}:
             compact_memory = field.key.endswith(('_gpu_memory_limit_gb', '_ram_memory_limit_gb'))
-            control = (QtWidgets.QSpinBox() if field.kind == "int" else
-                       _RatioSpinBox() if compact_memory else QtWidgets.QDoubleSpinBox())
+            if field.key == "streamline_params.grid_spacing_mm":
+                has_grid = self.workspace.data_loaded or self.workspace.flow_raw is not None
+                resolution = self.workspace.resolution if has_grid else ()
+                control = _SeedSpacingSpinBox(resolution)
+            else:
+                control = (QtWidgets.QSpinBox() if field.kind == "int" else
+                           _RatioSpinBox() if compact_memory else QtWidgets.QDoubleSpinBox())
             if field.kind == "float":
                 control.setDecimals(4)
                 control.setSingleStep(1. if compact_memory else .01)
             control.setRange(field.minimum, field.maximum)
+            if field.key == "derived_params.plane_metric_worker_limit":
+                control.setSpecialValueText(f"System CPU count ({available_cpu_threads()})")
         elif field.kind == "json":
             control = QtWidgets.QPlainTextEdit()
             control.setMaximumHeight(90)
@@ -1172,9 +1242,7 @@ class ActionSettingsDialog(QtWidgets.QDialog):
 class ActionSettingsMixin:
     def _prepare_unwrap_action(self):
         params = self.workspace.phase_unwrap_params
-        if str(params.method or "").lower() in {"", "none", "disabled"}:
-            params.method = "lap4D"
-        params.enabled = True
+        params.enabled = str(params.method or "").lower() not in {"", "none", "disabled"}
 
     def _attach_action_settings(self, button, action, run=None):
         button.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
@@ -1191,7 +1259,7 @@ class ActionSettingsMixin:
                 name = {StepId.COMPUTE_PLANE_METRICS: "Plane metrics", StepId.COMPUTE_DERIVED_METRICS: "Derived",
                         StepId.GENERATE_STREAMLINES: "Streamlines", StepId.PLANE_STREAMLINES: "Pathlines",
                         StepId.GENERATE_SKELETON: "Skeleton", StepId.GENERATE_GRAPH: "Graph",
-                        StepId.GENERATE_PLANES: "Planes", StepId.BACKGROUND_CORRECTION: "Background",
+                        StepId.GENERATE_PLANES: "Planes", StepId.SEGMENT_AND_BGC: "Segmentation cleanup",
                         StepId.REMOVE_NOISE: "Noise", StepId.UNWRAP_PHASE: "Unwrap",
                         StepId.RECONSTRUCT_DUAL_VENC: "Dual-VENC"}.get(key, key.label)
                 pages = action_sections(key, self.workspace)
@@ -1210,12 +1278,14 @@ class ActionSettingsMixin:
             dialog.exec()
             dialog.deleteLater()
             return
+        stage_title = None
         if action == "run_all":
+            stage_title = self.btn_run_all.text().replace("&&", "&")
             stage = self._workflow_stage_key()
             action = {
-                "correction": (StepId.BACKGROUND_CORRECTION, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC, StepId.REMOVE_NOISE),
+                "correction": (StepId.SEGMENT_AND_BGC, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC, StepId.REMOVE_NOISE),
                 "centerline": (StepId.GENERATE_SKELETON, StepId.GENERATE_GRAPH, StepId.GENERATE_PLANES),
-                "hemodynamics": (StepId.COMPUTE_PLANE_METRICS, StepId.COMPUTE_DERIVED_METRICS, StepId.GENERATE_STREAMLINES, StepId.PLANE_STREAMLINES),
+                "hemodynamics": (StepId.COMPUTE_PLANE_METRICS, StepId.COMPUTE_DERIVED_METRICS),
             }.get(stage, ())
         sections = self._settings_sections(action)
         if not sections:
@@ -1229,8 +1299,8 @@ class ActionSettingsMixin:
             defaults.spatial_order = self.workspace.spatial_order
             defaults.venc_order = self.workspace.venc_order
         title = action.label.replace("&&", "&") if isinstance(action, StepId) else {
-            "input": "Reload input", "segmentation": "Automatic segmentation", "render": "3D colorbar layout", "measurements": "Measurements", "labeler": "Labeler images",
-        }.get(action if isinstance(action, str) else "", "Run all")
+            "input": "Reload input", "regenerate_bgc": "Regenerate BGC", "segmentation": "Automatic segmentation", "render": "3D colorbar layout", "measurements": "Measurements", "labeler": "Labeler images",
+        }.get(action if isinstance(action, str) else "", stage_title or "Action settings")
         auxiliary = (("Reset noise masks", "reset_noise"),) if action == StepId.REMOVE_NOISE else (
             (("Revert unwrapping", "revert_unwrap"),) if action == StepId.UNWRAP_PHASE else ())
         dialog = ActionSettingsDialog(title, sections, self.workspace, defaults, self,
@@ -1248,13 +1318,17 @@ class ActionSettingsMixin:
             values = dialog.values()
             changed_keys = {key for key, value in values.items() if value != dialog._initial[key]}
             changed = bool(changed_keys)
-            computation_changed = action != "labeler" and any(not (_flow_display_setting(key) or key.startswith("render_settings.measurements.")) for key in changed_keys)
+            computation_changed = action != "labeler" and any(
+                key != "segmentation.surface_grid_3d" and not (
+                    _flow_display_setting(key) or key.startswith("render_settings.measurements."))
+                for key in changed_keys
+            )
             self._publish_action_settings(values)
             if "phase_unwrap_params.method" in values:
                 method = values["phase_unwrap_params.method"]
                 dialog._mask_memory[method] = values["phase_unwrap_params.mask_source"]
                 self.workspace.input_state.metadata["gui_phase_unwrap_masks"] = dialog._mask_memory
-            if computation_changed and (not isinstance(action, str) or action not in {"render", "input", "segmentation"}):
+            if computation_changed and (not isinstance(action, str) or action not in {"render", "input", "segmentation", "regenerate_bgc"}):
                 keys = action if isinstance(action, tuple) else (action,)
                 self._mark_action_settings_pending(keys)
             if changed:
@@ -1269,6 +1343,8 @@ class ActionSettingsMixin:
         from ..core.plane_state import invalidate_metric_families
         from ..algorithms.noise_removal import measurement_noise_parameters
         previous_noise = measurement_noise_parameters(self.workspace.measurement_noise_params)
+        surface_grid_changed = ("segmentation.surface_grid_3d" in values
+            and values["segmentation.surface_grid_3d"] != self.workspace.segmentation.surface_grid_3d)
         flow_display_changed = any(_flow_display_setting(key) and value != _get(self.workspace, key, None)
                                    for key, value in values.items())
         families = set()
@@ -1311,7 +1387,7 @@ class ActionSettingsMixin:
             payload["groups"] = values["pwv_params.groups"]
             candidate.pwv_params = PwvParams.from_dict(payload, label_map=ws.label_params.label_map)
         if "phase_unwrap_params.method" in values:
-            candidate.phase_unwrap_params.enabled = True
+            candidate.phase_unwrap_params.enabled = values["phase_unwrap_params.method"] != "none"
         for root in roots & {"noise_removal_params", "measurement_noise_params"}:
             getattr(candidate, root).__post_init__()
         for root in roots:
@@ -1341,6 +1417,9 @@ class ActionSettingsMixin:
             self._refresh_analysis_panel()
         if "streamline_params.pathline_color" in values:
             self._refresh_automatic_pathline_colors()
+        if surface_grid_changed and any(obj.data_key.startswith("segmask") for obj in ws.scene_objects.values()):
+            self.scene.invalidate_cache("segmask")
+            self.scene.sync_from_workspace(rebuild_prefixes=("segmask",))
         if flow_display_changed:
             self.scene.apply_flow_display_settings()
             self.ortho_viewer.refresh()
@@ -1348,7 +1427,7 @@ class ActionSettingsMixin:
     def _mark_action_settings_pending(self, keys):
         dependencies = {
             StepId.BACKGROUND_CORRECTION: (StepId.RECONSTRUCT_DUAL_VENC, StepId.GENERATE_PCMRA, StepId.GENERATE_SKELETON, StepId.GENERATE_GRAPH, StepId.GENERATE_PLANES, StepId.COMPUTE_PLANE_METRICS, StepId.COMPUTE_DERIVED_METRICS, StepId.COMPUTE_PWV, StepId.GENERATE_STREAMLINES, StepId.PLANE_STREAMLINES),
-            StepId.UNWRAP_PHASE: (StepId.RECONSTRUCT_DUAL_VENC, StepId.GENERATE_PCMRA, StepId.COMPUTE_PLANE_METRICS, StepId.COMPUTE_DERIVED_METRICS, StepId.COMPUTE_PWV, StepId.GENERATE_STREAMLINES, StepId.PLANE_STREAMLINES),
+            StepId.UNWRAP_PHASE: (StepId.RECONSTRUCT_DUAL_VENC, StepId.REMOVE_NOISE, StepId.GENERATE_PCMRA, StepId.COMPUTE_PLANE_METRICS, StepId.COMPUTE_DERIVED_METRICS, StepId.COMPUTE_PWV, StepId.GENERATE_STREAMLINES, StepId.PLANE_STREAMLINES),
             StepId.RECONSTRUCT_DUAL_VENC: (StepId.GENERATE_PCMRA, StepId.COMPUTE_PLANE_METRICS, StepId.COMPUTE_DERIVED_METRICS, StepId.COMPUTE_PWV, StepId.GENERATE_STREAMLINES, StepId.PLANE_STREAMLINES),
             StepId.GENERATE_SKELETON: (StepId.GENERATE_GRAPH, StepId.GENERATE_PLANES, StepId.COMPUTE_PLANE_METRICS, StepId.COMPUTE_PWV),
             StepId.GENERATE_GRAPH: (StepId.GENERATE_PLANES, StepId.COMPUTE_PLANE_METRICS, StepId.COMPUTE_PWV),
@@ -1382,11 +1461,11 @@ class ActionSettingsMixin:
 
     def _sync_params_to_ui(self):
         pending = set(self.workspace.input_state.metadata.get("gui_pending_settings", []))
-        for step, button in self.step_buttons.items():
+        for step, action in self.step_actions.items():
             if self.workspace.pipeline.is_done(step):
                 pending.discard(step.value)
-            if not hasattr(button, "_settings_base_tooltip"):
-                button._settings_base_tooltip = button.toolTip()
+            if not hasattr(action, "_settings_base_tooltip"):
+                action._settings_base_tooltip = action.toolTip()
             fields = [field for _, fields in action_sections(step, self.workspace) for field in fields]
             summary = []
             for field in fields:
@@ -1395,7 +1474,7 @@ class ActionSettingsMixin:
                     summary.append(f"{field.label}: {value if value is not None else 'auto'}")
                 if len(summary) == 3:
                     break
-            button.setToolTip(button._settings_base_tooltip + ("\n" + "\n".join(summary) if summary else "") +
+            action.setToolTip(action._settings_base_tooltip + ("\n" + "\n".join(summary) if summary else "") +
                               ("\nSettings changed; rerun to update results." if step.value in pending else ""))
         self.workspace.input_state.metadata["gui_pending_settings"] = sorted(pending)
         self._refresh_workflow_status()

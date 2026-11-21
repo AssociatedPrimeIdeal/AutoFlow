@@ -18,6 +18,17 @@ def render_style_settings(workspace=None):
     return settings.get("render_style_cfg") or DEFAULT_RENDER_STYLE_CFG
 
 
+def group_wireframe_color(color):
+    """Keep the group hue with a subdued tint for the segmentation context."""
+    neutral = np.array([153, 159, 172])
+    try:
+        rgb = np.asarray(pv.Color(color).int_rgb)
+    except ValueError:
+        rgb = neutral
+    softened = np.rint(.42 * rgb + .58 * neutral).astype(int)
+    return '#' + ''.join(f'{channel:02x}' for channel in softened)
+
+
 def configured_metric_style(workspace, data_key):
     key = METRIC_DATA_KEYS[data_key]
     return {**deepcopy(DEFAULT_METRIC_RENDER_STYLES[key]),
@@ -94,6 +105,14 @@ def surface_style(quantitative=False, workspace=None):
 def scene_object(workspace, data_key):
     return next((obj for obj in getattr(workspace, "scene_objects", {}).values()
                  if obj.data_key == data_key), None)
+
+
+def pcmra_colormap(workspace):
+    """Use the live 3D palette or the saved choice while its layer is absent."""
+    obj = scene_object(workspace, "pcmra_volume")
+    settings = getattr(workspace, "render_settings", {}) or {}
+    saved = settings.get("content_renders", {}).get("pcmra_volume", {})
+    return getattr(obj, "cmap", None) or saved.get("cmap") or "gray"
 
 
 def metric_style(workspace, data_key):

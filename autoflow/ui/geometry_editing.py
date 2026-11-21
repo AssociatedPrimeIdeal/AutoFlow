@@ -197,6 +197,8 @@ class GeometryEditingMixin:
             self._geometry_history(redo)
         elif getattr(self, '_seg_edit_active', False):
             self._redo_segmentation_edit() if redo else self._undo_segmentation_edit()
+        elif self._plane_edit_session is not None:
+            self._redo_plane_change() if redo else self._undo_plane_change()
         elif not self._pipeline_running_guard('editing history'):
             self._redo_plane_change() if redo else self._undo_plane_change()
         self._update_geometry_edit_actions()
@@ -208,6 +210,9 @@ class GeometryEditingMixin:
         if draft is not None:
             undo = draft.undo_stack[-1][0] if draft.undo_stack else ''
             redo = draft.redo_stack[-1][0] if draft.redo_stack else ''
+        elif self._plane_edit_session is not None:
+            undo = 'plane edit' if self._plane_draft_undo else ''
+            redo = 'plane edit' if self._plane_draft_redo else ''
         else:
             undo, redo = self._plane_undo_stack.undoText(), self._plane_undo_stack.redoText()
         self._edit_undo_action.setText('Undo'+(' '+undo if undo else ''))
@@ -561,6 +566,7 @@ class GeometryEditingMixin:
         self._edit_info_label.setToolTip(title)
         self._edit_panel.show()
         self.ortho_viewer.set_selected_plane(None)
+        self._sync_image_preset()
         self.steps_group.hide()
         self._geometry_splitter_sizes = self.mid_splitter.sizes()
         self._geometry_bottom_visible = self.mid_splitter.widget(1).isVisible()
@@ -580,8 +586,7 @@ class GeometryEditingMixin:
                 obj.visible = False
         self.scene.highlight_plane(None)
         self.scene.highlight_path(None)
-        self.scene.invalidate_cache()
-        self.scene.sync_from_workspace()
+        self.scene.sync_from_workspace(rebuild_prefixes=())
         self._refresh_browser()
         self._render_geometry_draft()
         self.plotter.setFocus(QtCore.Qt.OtherFocusReason)
@@ -604,9 +609,9 @@ class GeometryEditingMixin:
         self._geometry_draft = None
         self._geometry_source = None
         self._selected_plane_index = -1
+        self._sync_image_preset()
         self._update_geometry_edit_actions()
         self._restore_edit_visibility()
-        self.scene.invalidate_cache()
         self.scene.sync_from_workspace()
         self._refresh_all()
         self.statusBar().clearMessage()
@@ -656,7 +661,6 @@ class GeometryEditingMixin:
     def _restore_geometry_commit(self, snapshot):
         restore_geometry_snapshot(self.workspace, snapshot)
         self._selected_plane_index = -1
-        self.scene.invalidate_cache()
         self.scene.sync_from_workspace()
         self._refresh_all()
         self._persist_geometry_commit()

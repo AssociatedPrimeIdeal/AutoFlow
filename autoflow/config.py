@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from .core.models import (
+    DEFAULT_LOOP_PATH_EXCLUDED_LABELS,
+    DEFAULT_LOOP_PATH_FLOW_THRESHOLD,
     DerivedMetricsParams,
     LabelParams,
     LoaderParams,
@@ -269,6 +271,10 @@ DEFAULT_SKELETON_LABEL_GROUPS = {
     },
     "intracranial_anterior_arteries": {
         "labels": ["LICA", "LCarotid", "RICA", "LMCA", "RMCA", "ACA"],
+        "merge_contacts": {"vertebrobasilar_arteries": [
+            ["LICA", "LPCA"], ["LCarotid", "LPCA"], ["RICA", "RPCA"],
+            ["LMCA", "LPCA"], ["RMCA", "RPCA"],
+        ]},
         "browser_color": "#862e9c",
         "skeleton_color": "#862e9c",
         "graph_color": "#9c36b5",
@@ -314,6 +320,7 @@ DEFAULT_CONFIG_BUNDLE: Dict[str, Dict[str, Any]] = {
         "skip_pressure_gradient": False,
         "skip_plane_metrics": False,
         "use_multithread": True,
+        "plane_metric_worker_limit": 0,
         "reuse_planes": "",
     },
     "ui": {"theme": "dark", "background_color": BACKGROUND_COLOR},
@@ -351,6 +358,7 @@ DEFAULT_CONFIG_BUNDLE: Dict[str, Dict[str, Any]] = {
                           "velocity_std_max": 0.80, "local_magnitude_ratio": 0.75, "local_sigma_mm": 2.0,
                           "velocity_gate_enabled": True, "velocity_percentile": 90.0, "velocity_threshold": 0.1},
     "phase_unwrapping": {
+        "dv_target": "hv",
         "mask_source": "auto",
         "device": "auto",
         "tfc": True,
@@ -364,9 +372,7 @@ DEFAULT_CONFIG_BUNDLE: Dict[str, Dict[str, Any]] = {
     "skeleton": {
         "geometry_spacing_mm": 1.0,
         "remove_small_cc": True,
-        "special_handling": "three_pass_merge",
         "special_merge_radius_mm": 1.5,
-        "separate_special_label_contacts": True,
         "special_contact_labels": list(DEFAULT_SPECIAL_CONTACT_LABELS),
         "min_cc_volume_mm3": 50.0,
         "cc_filter_mode": "hybrid",
@@ -375,6 +381,10 @@ DEFAULT_CONFIG_BUNDLE: Dict[str, Dict[str, Any]] = {
         "graph_connectivity": 26,
         "cycle_flow_threshold": 0.25,
         "cycle_preserve_connectivity": True,
+        "loop_path_cleanup_enabled": True,
+        "loop_path_excluded_labels": list(DEFAULT_LOOP_PATH_EXCLUDED_LABELS),
+        "loop_path_flow_threshold": DEFAULT_LOOP_PATH_FLOW_THRESHOLD,
+        "loop_path_preserve_label_contacts": False,
         "junction_cluster_enabled": True,
         "junction_cluster_max_extent_voxels": 0.0,
         "junction_cluster_min_cycle_rank": 2,
@@ -541,6 +551,8 @@ DEFAULT_CONFIG_BUNDLE: Dict[str, Dict[str, Any]] = {
         "tool": "brush",
         "brush_radius": 3,
         "edit_all_timepoints": True,
+        "transient_island_mode": "3d",
+        "transient_island_max_volume_mm3": 20.0,
         "cleanup_4d_components": False,
         "cleanup_4d_mode": "absolute",
         "cleanup_4d_min_volume_mm3": 50.0,
@@ -827,19 +839,24 @@ def _pathline_model_payload(config_bundle: Dict[str, Dict[str, Any]]) -> Dict[st
         "pathline_min_seeds": pick("min_seeds", "pathline_min_seeds", 50),
         "pathline_seed_mode": pick("seed_mode", "pathline_seed_mode", "fixed"),
         "pathline_max_seeds": pick("seed_count", "pathline_max_seeds", 250),
-        "pathline_terminal_speed": pick("terminal_speed", "pathline_terminal_speed", 0.01),
+        "pathline_terminal_speed": pick("terminal_speed", "pathline_terminal_speed", 0.0),
+        "pathline_release_mode": pick('release_mode', 'pathline_release_mode', 'continuous'),
         "pathline_rng_seed": pick("rng_seed", "pathline_rng_seed", 0),
         "pathline_tube_radius": pick("tube_radius", "pathline_tube_radius", 0.25),
         "pathline_color": pick("color", "pathline_color", "deepskyblue"),
-        "pathline_color_mode": pick("color_mode", "pathline_color_mode", "per_plane"),
+        "pathline_color_mode": pick("color_mode", "pathline_color_mode", "random_per_plane"),
         "pathline_temporal_cache_mb": pick("temporal_cache_mb", "pathline_temporal_cache_mb", 512.0),
         "pathline_seed_region": pick("seed_region", "pathline_seed_region", "segmentation"),
-        "pathline_seed_distribution": pick("seed_distribution", "pathline_seed_distribution", "random"),
+        "pathline_seed_distribution": pick("seed_distribution", "pathline_seed_distribution", "uniform"),
         "pathline_grid_spacing_mm": pick("grid_spacing_mm", "pathline_grid_spacing_mm", 1.0),
         "pathline_integration_step_mm": pick("integration_step_mm", "pathline_integration_step_mm", None),
-        "pathline_display_style": pick("display_style", "pathline_display_style", "history"),
+        "pathline_display_style": pick("display_style", "pathline_display_style", "trails"),
         "pathline_display_min_speed_cm_s": pick("display_min_speed_cm_s", "pathline_display_min_speed_cm_s", 0.0),
-        "pathline_trail_duration_ms": pick("trail_duration_ms", "pathline_trail_duration_ms", 100.0),
+        "pathline_trail_duration_ms": pick("trail_duration_ms", "pathline_trail_duration_ms", 50.0),
+        "pathline_trail_length_mm": pick('trail_length_mm', 'pathline_trail_length_mm', 16.0),
+        "pathline_visible_seed_fraction": pick('visible_seed_fraction', 'pathline_visible_seed_fraction', .05),
+        "pathline_head_style": pick('head_style', 'pathline_head_style', 'dot'),
+        "pathline_arrow_length_mm": pick('arrow_length_mm', 'pathline_arrow_length_mm', 3.0),
     }
 
 
@@ -1081,6 +1098,9 @@ def apply_config_bundle_to_workspace(workspace: Workspace, config_bundle: Dict[s
     workspace.derived_params.use_multithread = bool(
         config_bundle.get("batch", {}).get("use_multithread", workspace.derived_params.use_multithread)
     )
+    workspace.derived_params.plane_metric_worker_limit = max(0, int(
+        config_bundle.get("batch", {}).get("plane_metric_worker_limit", workspace.derived_params.plane_metric_worker_limit) or 0
+    ))
     workspace.segmentation = SegmentationState.from_dict(config_bundle.get("segmentation", {}))
     return workspace
 
@@ -1111,6 +1131,7 @@ def bundle_to_autoflow_kwargs(config_bundle: Dict[str, Dict[str, Any]]) -> Dict[
         "skip_pressure_gradient": bool(batch_cfg.get("skip_pressure_gradient", False)),
         "skip_plane_metrics": bool(batch_cfg.get("skip_plane_metrics", False)),
         "use_multithread": bool(batch_cfg.get("use_multithread", True)),
+        "plane_metric_worker_limit": max(0, int(batch_cfg.get("plane_metric_worker_limit") or 0)),
         "reuse_planes": str(batch_cfg.get("reuse_planes") or plane_cfg.get("positions_file", "")),
         "plane_import_mode": str(plane_cfg.get("import_mode", "world") or "world"),
         "background_phase_correction": bool(bpc_cfg.get("enabled", False)),
@@ -1172,9 +1193,7 @@ def bundle_to_autoflow_kwargs(config_bundle: Dict[str, Dict[str, Any]]) -> Dict[
         "fov_boundary_max_fraction": float(plane_cfg.get("fov_boundary_max_fraction", 0.25)),
         "use_center_plane": plane_cfg.get("use_center_plane", None),
         "remove_small_cc": bool(skeleton_cfg.get("remove_small_cc", True)),
-        "special_handling": str(skeleton_cfg.get("special_handling", "three_pass_merge") or "three_pass_merge"),
         "special_merge_radius_mm": float(skeleton_cfg.get("special_merge_radius_mm", 1.5)),
-        "separate_special_label_contacts": bool(skeleton_cfg.get("separate_special_label_contacts", skeleton_cfg.get("separate_label_contacts", True))),
         "special_contact_labels": copy.deepcopy(skeleton_cfg.get("special_contact_labels", DEFAULT_SPECIAL_CONTACT_LABELS)),
         "min_cc_volume": float(skeleton_cfg.get("min_cc_volume_mm3", 50.0)),
         "cc_filter_mode": str(skeleton_cfg.get("cc_filter_mode", "hybrid") or "hybrid"),
@@ -1201,7 +1220,7 @@ def bundle_to_autoflow_kwargs(config_bundle: Dict[str, Dict[str, Any]]) -> Dict[
         "pathline_rng_seed": int(pathline_cfg["pathline_rng_seed"]),
         "pathline_tube_radius": float(pathline_cfg["pathline_tube_radius"]),
         "pathline_color": str(pathline_cfg["pathline_color"] or "deepskyblue"),
-        "pathline_color_mode": (str(pathline_cfg["pathline_color_mode"] or "per_plane").strip().lower() if str(pathline_cfg["pathline_color_mode"] or "per_plane").strip().lower() in {"uniform", "per_plane", "per_group", "velocity", "age"} else "per_plane"),
+        "pathline_color_mode": (str(pathline_cfg["pathline_color_mode"] or "random_per_plane").strip().lower() if str(pathline_cfg["pathline_color_mode"] or "random_per_plane").strip().lower() in {"uniform", "per_plane", "random_per_plane", "per_group", "velocity", "age"} else "random_per_plane"),
         "pathline_temporal_cache_mb": max(0.0, float(pathline_cfg["pathline_temporal_cache_mb"])),
         "pressure_method": str(derived_cfg.get("pressure_method", "ppe") or "ppe"),
         "force_recompute_seg": bool(config_bundle.get("segmentation", {}).get("force_recompute_auto_cache", False)),

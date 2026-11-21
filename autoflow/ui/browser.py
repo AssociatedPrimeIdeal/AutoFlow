@@ -1,9 +1,8 @@
-"""Browser row presentation and one reusable inline inspector."""
+"""Browser row presentation and selection state."""
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 
-INLINE_ROLE = int(QtCore.Qt.UserRole) + 20
 VIEW_KEY_ROLE = int(QtCore.Qt.UserRole) + 21
 
 
@@ -59,8 +58,6 @@ class BrowserDelegate(QtWidgets.QStyledItemDelegate):
         return result
 
     def paint(self, painter, option, index):
-        if index.data(INLINE_ROLE):
-            return
         if index.column() == 1:
             background = QtWidgets.QStyleOptionViewItem(option)
             self.initStyleOption(background, index)
@@ -112,9 +109,6 @@ class BrowserDelegate(QtWidgets.QStyledItemDelegate):
         style.drawControl(QtWidgets.QStyle.CE_ItemViewItem, styled, painter, widget)
 
     def sizeHint(self, option, index):
-        explicit = index.data(QtCore.Qt.SizeHintRole)
-        if index.data(INLINE_ROLE) and explicit is not None:
-            return explicit
         hint = super().sizeHint(option, index)
         return QtCore.QSize(hint.width(), max(30, hint.height()))
 
@@ -126,12 +120,8 @@ class BrowserDelegate(QtWidgets.QStyledItemDelegate):
 
 
 class BrowserTree(QtWidgets.QTreeWidget):
-    inspectorResized = QtCore.Signal()
-
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.inline_row = None
-        self.inline_host = None
         self.setObjectName('browserObjects')
         self.setColumnCount(2)
         self.setHeaderLabels(['Name', 'Visibility'])
@@ -146,13 +136,10 @@ class BrowserTree(QtWidgets.QTreeWidget):
         self.setItemDelegate(BrowserDelegate(self))
         font = self.font(); font.setPixelSize(14); self.setFont(font)
 
-    def clear(self):
-        callback = getattr(self, 'before_clear', None)
-        if callback is not None:
-            callback()
-        super().clear()
-
     def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.RightButton:
+            event.accept()
+            return
         index = self.indexAt(event.position().toPoint())
         if event.button() == QtCore.Qt.LeftButton and index.isValid() and index.column() == 1:
             item = self.itemFromIndex(index)
@@ -164,6 +151,9 @@ class BrowserTree(QtWidgets.QTreeWidget):
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if event.button() == QtCore.Qt.RightButton:
+            event.accept()
+            return
         if event.button() == QtCore.Qt.LeftButton and getattr(self, '_visibility_press_active', False):
             self._visibility_press_active = False
             event.accept()
@@ -171,163 +161,19 @@ class BrowserTree(QtWidgets.QTreeWidget):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event):
+        if event.button() == QtCore.Qt.RightButton:
+            event.accept()
+            return
         index = self.indexAt(event.position().toPoint())
         if event.button() == QtCore.Qt.LeftButton and index.isValid() and index.column() == 1:
             self.mousePressEvent(event)
             return
         super().mouseDoubleClickEvent(event)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.inspectorResized.emit()
 
-    def updateEditorGeometries(self):
-        super().updateEditorGeometries()
-        self._position_inspector()
-
-    def scrollContentsBy(self, dx, dy):
-        super().scrollContentsBy(dx, dy)
-        self._position_inspector()
-
-    def _position_inspector(self):
-        if self.inline_row is None or self.inline_host is None:
-            return
-        rectangle = self.visualItemRect(self.inline_row)
-        self.inline_host.setVisible(not rectangle.isEmpty())
-        if not rectangle.isEmpty():
-            self.inline_host.setGeometry(8, rectangle.y(), max(1, self.viewport().width()-16), rectangle.height())
-
-
-class BrowserInlineMixin:
-    def _build_inline_inspector(self):
-        self._inline_size_timer = QtCore.QTimer(self)
-        self._inline_size_timer.setSingleShot(True)
-        self._inline_size_timer.timeout.connect(self._layout_inline_inspector)
-        self._inline_selection_key = None
-        self._inline_inspector = QtWidgets.QFrame(self._browser_parking)
-        self._inline_inspector.setObjectName('browserInlineInspector')
-        font = self._inline_inspector.font(); font.setPixelSize(14); self._inline_inspector.setFont(font)
-        self._inline_inspector.hide()
-        layout = QtWidgets.QVBoxLayout(self._inline_inspector)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(6)
-        layout.addWidget(self.selection_tabs)
-        self.appearance_toggle = QtWidgets.QToolButton()
-        self.appearance_toggle.setObjectName('browserAppearanceToggle')
-        self.appearance_toggle.setText('Appearance')
-        self.appearance_toggle.setCheckable(True)
-        self.appearance_toggle.setArrowType(QtCore.Qt.RightArrow)
-        self.appearance_toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
-        self.appearance_toggle.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
-        self.appearance_toggle.toggled.connect(self._toggle_inline_appearance)
-        layout.addWidget(self.appearance_toggle)
-        layout.addWidget(self.appearance_scroll)
-        self.appearance_panel.setTitle('')
-        self.appearance_panel.setFlat(True)
-        self.tree_objects.before_clear = self._detach_inline_inspector
-        self.tree_objects.inspectorResized.connect(self._queue_inline_inspector_size)
-        self.tree_objects.itemExpanded.connect(self._queue_inline_inspector_size)
-        self.tree_objects.itemCollapsed.connect(self._queue_inline_inspector_size)
-        self.selection_tabs.currentChanged.connect(self._queue_inline_inspector_size)
-
-    def _toggle_inline_appearance(self, checked):
-        self.appearance_toggle.setArrowType(QtCore.Qt.DownArrow if checked else QtCore.Qt.RightArrow)
-        self.appearance_scroll.setVisible(bool(checked) and bool(self._browser_selected_objects()))
-        self._queue_inline_inspector_size()
-
-    def _queue_inline_inspector_size(self, *_):
-        timer = getattr(self, '_inline_size_timer', None)
-        if timer is not None and not timer.isActive():
-            timer.start(0)
-
-    def _detach_inline_inspector(self):
-        tree = self.tree_objects
-        row, host = tree.inline_row, tree.inline_host
-        tree.inline_row = tree.inline_host = None
-        if row is None:
-            return
-        blocker = QtCore.QSignalBlocker(tree)
-        # Only the throw-away host belongs to QTreeWidget. Reparent the shared
-        # controls before removing an index widget, whose deletion is deferred.
-        self._inline_inspector.hide()
-        if host is not None:
-            host.layout().removeWidget(self._inline_inspector)
-        self._inline_inspector.setParent(self._browser_parking)
-        tree.removeItemWidget(row, 0)
-        parent = row.parent()
-        if parent is not None:
-            parent.takeChild(parent.indexOfChild(row))
-        del blocker
-
-    def _attach_inline_inspector(self, parent, *, expand=True):
-        tree = self.tree_objects
-        if tree.inline_row is not None and tree.inline_row.parent() is parent:
-            self._queue_inline_inspector_size()
-            return
-        self._detach_inline_inspector()
-        blocker = QtCore.QSignalBlocker(tree)
-        row = QtWidgets.QTreeWidgetItem()
-        row.setData(0, INLINE_ROLE, True)
-        row.setFlags(QtCore.Qt.NoItemFlags)
-        parent.insertChild(0, row)
-        row.setFirstColumnSpanned(True)
-        row.setSizeHint(0, QtCore.QSize(0, 200))
-        host = QtWidgets.QWidget(tree)
-        layout = QtWidgets.QVBoxLayout(host)
-        layout.setContentsMargins(0, 3, 0, 5)
-        layout.addWidget(self._inline_inspector)
-        tree.inline_row, tree.inline_host = row, host
-        self._inline_pending_scroll = True
-        tree.setItemWidget(row, 0, host)
-        if expand:
-            parent.setExpanded(True)
-        self._inline_inspector.show()
-        del blocker
-        self._queue_inline_inspector_size()
-
-    def _layout_inline_inspector(self):
-        tree = self.tree_objects
-        if tree.inline_row is None:
-            return
-        width = max(180, tree.viewport().width()-16)
-        self._inline_inspector.setFixedWidth(width)
-        inner_width = max(1, width-22)
-        page = self.selection_tabs.currentWidget()
-        page.setFixedWidth(inner_width)
-        self.selection_tabs.setFixedWidth(inner_width)
-        if self.selection_tabs.currentIndex() == 0:
-            controls = self.plane_controls_scroll.widget()
-            for spins in (self.plane_center_controls, self.plane_normal_controls):
-                row = spins[0].parentWidget().layout()
-                narrow = inner_width < 290
-                row.setDirection(QtWidgets.QBoxLayout.TopToBottom if narrow else QtWidgets.QBoxLayout.LeftToRight)
-                for axis, spin in zip(('LR', 'AP', 'FH'), spins):
-                    spin.setPrefix(axis+': ' if narrow else '')
-            controls.layout().activate()
-            show_controls = self._plane_edit_enabled or not self.btn_undo_plane.isHidden() or not self.btn_redo_plane.isHidden() or self._plane_jobs.is_running
-            self.plane_controls_scroll.setVisible(show_controls)
-            self.plane_controls_scroll.setFixedHeight(min(320, max(1, controls.sizeHint().height()+4)))
-        page.layout().activate()
-        height = page.layout().totalHeightForWidth(inner_width)
-        if height < 0:
-            height = page.sizeHint().height()
-        self.selection_tabs.setFixedHeight(max(1, height))
-        self._inline_inspector.layout().activate()
-        height = self._inline_inspector.sizeHint().height()+8
-        if tree.inline_row.sizeHint(0).height() != height:
-            blocker = QtCore.QSignalBlocker(tree)
-            tree.inline_row.setSizeHint(0, QtCore.QSize(0, height))
-            del blocker
-            tree.doItemsLayout()
-        tree._position_inspector()
-        if getattr(self, '_inline_pending_scroll', False):
-            self._inline_pending_scroll = False
-            rectangle = tree.visualItemRect(tree.inline_row)
-            if not rectangle.isEmpty() and rectangle.y()+min(180, height) > tree.viewport().height():
-                tree.scrollToItem(tree.inline_row.parent(), QtWidgets.QAbstractItemView.PositionAtTop)
-
+class BrowserStateMixin:
     def _browser_view_key(self, item):
-        if item is None or item.data(0, INLINE_ROLE):
+        if item is None:
             return None
         stored = item.data(0, VIEW_KEY_ROLE)
         if stored is not None:
@@ -356,13 +202,13 @@ class BrowserInlineMixin:
                 if item.isSelected(): selected.add(key)
                 if item.isExpanded(): expanded.add(key)
             iterator += 1
-        return selected, expanded, self._browser_view_key(tree.currentItem()), known
+        return selected, expanded, self._browser_view_key(tree.currentItem()), known, tree.verticalScrollBar().value()
 
     def _restore_browser_view(self, state):
         self._browser_case_scope = (id(self.workspace), str(self.workspace.paths.flow_path))
         if state is None:
             return
-        selected, expanded, current, known = state
+        selected, expanded, current, known, scroll = state
         iterator = QtWidgets.QTreeWidgetItemIterator(self.tree_objects)
         current_item = None
         while iterator.value():
@@ -376,6 +222,8 @@ class BrowserInlineMixin:
             iterator += 1
         if current_item is not None:
             self.tree_objects.setCurrentItem(current_item, 0, QtCore.QItemSelectionModel.NoUpdate)
+        self.tree_objects.doItemsLayout()
+        self.tree_objects.verticalScrollBar().setValue(scroll)
 
     def _compact_browser_types(self):
         # A lone layer does not need a second row repeating its type/name.

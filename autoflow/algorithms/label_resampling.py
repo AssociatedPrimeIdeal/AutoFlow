@@ -6,6 +6,7 @@ their support; neither backend interpolates integer class IDs directly.
 import logging
 import numpy as np
 from scipy.ndimage import affine_transform, find_objects
+from ..label_volume import checked_labels, label_time_view, static_label_frame
 from ..task_control import check_cancelled
 
 _LOG = logging.getLogger(__name__)
@@ -152,10 +153,13 @@ def resample_label_linear(labels, spacing, target=1., shape=None, *, backend='gp
     """
     from .geometry_grid import grid_shape
     array = np.asarray(labels)
-    if array.ndim not in (3, 4) or any(n < 1 for n in array.shape):
-        raise ValueError('Segmentation must be a nonempty XYZ or XYZT array')
-    if not np.issubdtype(array.dtype, np.integer) or np.any(array < 0) or np.any(array > 32767):
+    if not np.issubdtype(array.dtype, np.integer):
         raise ValueError('Segmentation label IDs must be integers in [0, 32767]')
+    array = checked_labels(array)
+    static = static_label_frame(array)
+    static_phases = array.shape[3] if array.ndim == 4 and static is not None else None
+    if static_phases is not None:
+        array = static
     spacing = np.asarray(spacing, float).reshape(3)
     expected = grid_shape(array.shape, spacing, target)
     shape = expected if shape is None else tuple(map(int, shape))
@@ -172,7 +176,9 @@ def resample_label_linear(labels, spacing, target=1., shape=None, *, backend='gp
         candidates = [('cupy_cuda', _cupy_frame), ('triton_cuda', _triton_frame)] if backend == 'gpu' else []
         candidates.append(('cpu_roi', _cpu_frame))
         frames = array.shape[3] if array.ndim == 4 else 1
-        result = np.empty(shape+((frames,) if array.ndim == 4 else ()), np.int16)
+        # Write each resampled volume contiguously while exposing XYZ[T].
+        result = (np.moveaxis(np.empty((frames,)+shape, np.int16), 0, -1)
+                  if array.ndim == 4 else np.empty(shape, np.int16))
         selected = None
         for frame in range(frames):
             check_cancelled()
@@ -195,4 +201,6 @@ def resample_label_linear(labels, spacing, target=1., shape=None, *, backend='gp
             info['backend'] = selected[0]
         if info['backend'] == 'cpu_roi' and backend == 'gpu':
             _LOG.info('CUDA label resampling unavailable; using CPU label-linear interpolation: %s', info['fallback_reasons'])
+    if static_phases is not None:
+        result = label_time_view(result, static_phases, copy=False)
     return (result, info) if return_info else result

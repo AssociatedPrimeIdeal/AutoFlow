@@ -1,6 +1,7 @@
 from .core.plane_state import ensure_plane_identity
 import json
 import os
+import re
 
 import h5py
 import numpy as np
@@ -90,6 +91,64 @@ def _segmentation_label_name(ws, label_value):
         return ""
     label_names = getattr(seg, "label_names", {}) or {}
     return str(label_names.get(str(int(label_value)), "") or "")
+
+
+def _plane_name_prefix(ws, label):
+    if label > 0:
+        name = _segmentation_label_name(ws, label).strip()
+        if not _is_generic_label_name(name, label):
+            return name
+        configured = _configured_label_name(ws, label).strip()
+        if configured:
+            return configured
+    return "Plane"
+
+
+def _plane_naming_label(ws, plane):
+    label = int(plane.segmentation_label or 0)
+    if label > 0 or plane.path_index < 0 or plane.placement.get("manual_geometry"):
+        return label
+    # Fixed/count placement can leave the owner unset when filtering is disabled.
+    labels, spacing = ws.segmask_labels_3d, ws.resolution
+    if labels is None:
+        return 0
+    voxel = np.rint(np.asarray(plane.center) / np.asarray(spacing))
+    if not np.all((voxel >= 0) & (voxel < labels.shape)):
+        return 0
+    return int(labels[tuple(voxel.astype(int))])
+
+
+def _next_plane_name(prefix, reserved):
+    pattern = re.compile(rf"{re.escape(prefix)}\s*([0-9]+)", re.IGNORECASE)
+    previous = (int(match[1]) for name in reserved if (match := pattern.fullmatch(name)))
+    return f"{prefix} {max(previous, default=0) + 1}"
+
+
+def plane_names(ws):
+    """Return (display name, default name) in plane order, including legacy planes."""
+    reserved = {name for plane in ws.planes for name in (plane.name, plane.default_name) if name}
+    names = []
+    for plane in ws.planes:
+        default = plane.default_name
+        if not default:
+            default = _next_plane_name(_plane_name_prefix(ws, _plane_naming_label(ws, plane)), reserved)
+            reserved.add(default)
+        names.append((plane.name or default, default))
+    return names
+
+
+def assign_plane_names(ws):
+    for plane, (_, default) in zip(ws.planes, plane_names(ws)):
+        plane.default_name = default
+
+
+def set_contour_plane_name(ws, plane, label):
+    """Name a new manual plane from the contour owner without changing its ROI constraints."""
+    prefix = _plane_name_prefix(ws, label)
+    if plane.default_name.rpartition(" ")[0] != prefix:
+        reserved = {name for other in ws.planes if other is not plane
+                    for name in (other.name, other.default_name) if name}
+        plane.default_name = _next_plane_name(prefix, reserved)
 
 
 def _majority_vote_labels_3d(labels):
@@ -191,7 +250,7 @@ def _plane_label_name(ws, plane, label_volume=None):
     return f"label_{label_value}"
 
 
-def _plane_record(ws, plane_index, label_volume=None, path_info=None):
+def _plane_record(ws, plane_index, label_volume=None, path_info=None, *, names):
     origin = np.asarray(ws.origin, dtype=float).reshape(3)
     plane = ws.planes[int(plane_index)]
     center_local = np.asarray(plane.center, dtype=float).reshape(3)
@@ -199,6 +258,7 @@ def _plane_record(ws, plane_index, label_volume=None, path_info=None):
         **ensure_plane_identity(plane),
         "plane_index": int(plane_index),
         "schema_version": 2,
+        "name": names[0], "default_name": names[1],
         "center": center_local.tolist(),
         "center_world": (center_local + origin).tolist(),
         "normal": _normalize(plane.normal).tolist(),
@@ -228,8 +288,8 @@ def build_plane_records(ws):
     label_volume = _segmentation_labels_3d(ws)
     path_info = list(getattr(ws, "path_info", []) or [])
     return [
-        _plane_record(ws, idx, label_volume=label_volume, path_info=path_info)
-        for idx in range(len(ws.planes))
+        _plane_record(ws, idx, label_volume=label_volume, path_info=path_info, names=names)
+        for idx, names in enumerate(plane_names(ws))
     ]
 
 
@@ -304,6 +364,7 @@ def _make_plane_payload(ws, source_path="", plane_indices=None):
         "exported_plane_indices": indices,
         "planes": [],
     }
+    names = plane_names(ws)
     for i in indices:
         plane = ws.planes[int(i)]
         center_local = np.asarray(plane.center, dtype=float).reshape(3)
@@ -313,6 +374,7 @@ def _make_plane_payload(ws, source_path="", plane_indices=None):
         item = {
             **ensure_plane_identity(plane),
             "plane_index": int(i),
+            "name": names[i][0], "default_name": names[i][1],
             "center": center_local.tolist(),
             "center_local_mm": center_local.tolist(),
             "center_world": (center_local + origin).tolist(),
@@ -673,6 +735,8 @@ def project_planes_to_workspace(plane_items, ws, mapping_mode="world", return_re
         planes.append(
             PlaneData(
                 plane_id=item.get("plane_id", ""),
+                name=str(item.get("name") or "") if item.get("name") != item.get("default_name") else "",
+                default_name=str(item.get("default_name") or ""),
                 geometry_revision=0,
                 roi_revision=0,
                 center=center_world - origin,

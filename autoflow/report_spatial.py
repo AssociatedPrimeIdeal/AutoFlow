@@ -248,12 +248,10 @@ def _boundary_slabs(volume, labelled, digest):
 
 def _segmentation_context(ws, spacing, limits, surfaces=None):
     volume, field, phase_scope, phase_indices, labelled = None, None, "static_aggregate", [], False
-    for name in ("segmentation_analysis_labels_3d", "segmentation_analysis_mask", "segmask_labels_3d", "segmask_3d"):
+    for name in ("segmask_labels_3d", "segmask_3d"):
         value = getattr(ws, name, None)
         if value is not None and np.asarray(value).ndim == 3:
-            volume, field, labelled = np.asarray(value), name, name in {"segmentation_analysis_labels_3d", "segmask_labels_3d"}
-            if name.startswith("segmentation_analysis"):
-                spacing = np.ones(3)
+            volume, field, labelled = np.asarray(value), name, name == "segmask_labels_3d"
             break
     if volume is None:
         for name in ("segmask_labels", "segmask_binary", "segmask_raw"):

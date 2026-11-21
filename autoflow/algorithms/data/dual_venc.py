@@ -15,7 +15,7 @@ from .correction_cache import (
     _write_background_phase_corr_cache,
 )
 from .normalization import normalize_loaded_case
-from .orientation import _reorient_component_signed, reorient
+from .orientation import _reorient_component_signed, _reorient_spatial_only, reorient
 from .venc import (
     _coerce_dual_venc_mode,
     _dual_venc_triplet_ratio,
@@ -40,6 +40,8 @@ def _load_legacy_dual_venc_h5(
     allow_untagged_root=True,
     dual_venc_mode="dv",
     reuse_existing_corr=False,
+    include_joint_magnitude=False,
+    excluded_voxels=None,
 ):
     if img_complex.ndim != 5 or img_complex.shape[-1] != 7:
         raise ValueError(f"legacy dual-venc H5 expects XYZT7 complex data, got {img_complex.shape}")
@@ -57,12 +59,14 @@ def _load_legacy_dual_venc_h5(
         expected_source_group=source_group, allow_untagged_root=allow_untagged_root,
         reuse_existing_corr=reuse_existing_corr,
         progress_callback=_progress_prefix(progress_callback, "h5_dual_lv_"),
+        combined_index=lv_group_index,
     )
     hv_cfg, hv_cached_corr, hv_cache_report = _prepare_background_phase_corr_cache(
         cache_scopes, "corr_high", tuple(hv_complex.shape[:-1]) + (3,), cfg,
         expected_source_group=source_group, allow_untagged_root=allow_untagged_root,
         reuse_existing_corr=reuse_existing_corr,
         progress_callback=_progress_prefix(progress_callback, "h5_dual_hv_"),
+        combined_index=hv_group_index,
     )
 
     # Worker threads enqueue progress; callbacks (including Qt widgets) run
@@ -92,6 +96,9 @@ def _load_legacy_dual_venc_h5(
         "source_mode": "legacy_dual_venc_h5_high",
         "cached_corr": hv_cached_corr,
     }
+    if excluded_voxels is not None:
+        lv_kwargs["excluded_voxels"] = excluded_voxels
+        hv_kwargs["excluded_voxels"] = excluded_voxels
     if bool(lv_cfg.enabled) or bool(hv_cfg.enabled):
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="autoflow-bgc") as executor:
             lv_future = executor.submit(
@@ -151,13 +158,25 @@ def _load_legacy_dual_venc_h5(
             expected_source_group=source_group,
             progress_callback=_progress_prefix(progress_callback, "h5_dual_hv_"),
         ))
+    joint_magnitude = {}
+    encodings = (("lv", lv_complex, lv_report), ("hv", hv_complex, hv_report))
+    needs_joint_inputs = (include_joint_magnitude == "auto" and (
+        segmask is None or any(not report.get("applied") for name, _, report in encodings
+                               if dual_venc_mode in ("dv", name))))
+    if include_joint_magnitude is True or needs_joint_inputs:
+        for name, images, _ in encodings:
+            if dual_venc_mode in ("dv", name):
+                mean = np.abs(images[..., 0])
+                for channel in range(1, 4):
+                    mean += np.abs(images[..., channel])
+                joint_magnitude[name] = _reorient_spatial_only(mean * .25, spatial_order, ("LR", "AP", "FH"))
     lv_use = lv_corr if bool(lv_report.get("applied", False)) else lv_complex
     hv_use = hv_corr if bool(hv_report.get("applied", False)) else hv_complex
 
     flow_lv_raw = np.angle(lv_use[..., 1:4] * np.conj(lv_use[..., 0][..., None])).astype(np.float32)
     flow_hv_raw = np.angle(hv_use[..., 1:4] * np.conj(hv_use[..., 0][..., None])).astype(np.float32)
 
-    segmask_for_reorient = segmask if segmask is not None else np.zeros(mag.shape, dtype=np.int16)
+    segmask_for_reorient = segmask if segmask is not None else np.zeros((1, 1, 1), dtype=np.int16)
     flow_lv, mag_out, seg_r, lv_venc_new, res_new = reorient(
         mag,
         flow_lv_raw,
@@ -181,6 +200,7 @@ def _load_legacy_dual_venc_h5(
         target_spatial_order=("LR", "AP", "FH"),
         target_venc_order=("LR", "AP", "FH"),
         return_velocity=True,
+        normalize_mag=False,
     )
     # Preserve canonical wrapped phases for the optional traditional unwrap
     # stage. DV exposes HV preview until the explicit reconstruction step.
@@ -191,6 +211,7 @@ def _load_legacy_dual_venc_h5(
         target_spatial_order=("LR", "AP", "FH"),
         target_venc_order=("LR", "AP", "FH"),
         return_velocity=False,
+        normalize_mag=False,
     )
     phase_hv, _m_phase_h, _s_phase_h, _v_phase_h, _r_phase_h = reorient(
         mag, flow_hv_raw, segmask_for_reorient,
@@ -199,6 +220,7 @@ def _load_legacy_dual_venc_h5(
         target_spatial_order=("LR", "AP", "FH"),
         target_venc_order=("LR", "AP", "FH"),
         return_velocity=False,
+        normalize_mag=False,
     )
 
     lv_triplet = np.asarray(lv_venc_new, dtype=np.float32)
@@ -273,7 +295,7 @@ def _load_legacy_dual_venc_h5(
             },
         },
     }
-    return normalize_loaded_case(
+    loaded = normalize_loaded_case(
         flow=selected_flow,
         mag=mag_out,
         segmentation=seg_r if segmask is not None else None,
@@ -301,3 +323,5 @@ def _load_legacy_dual_venc_h5(
             supports_phase_unwrap=True,
         ),
     )
+    loaded.joint_magnitude = joint_magnitude
+    return loaded

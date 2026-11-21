@@ -182,9 +182,16 @@ def prepare_geometry_edit(ws, engine, mode, group_name, points, edges=None):
         state['planes'] = [p for p in staged.planes if p.group_name == name]
         indices = [i for i, p in enumerate(staged.planes) if p.group_name == name]
         state['plane_index_offset'] = min(indices, default=0)
+    from ..plane_io import assign_plane_names
+
+    previous_ids = {plane.plane_id for plane in old_planes}
+    for plane in staged.planes:
+        if plane.plane_id not in previous_ids and not plane.name:
+            plane.default_name = ""
+    assign_plane_names(staged)
     staged.remove_objects_by_prefix('plane_')
     for index, plane in enumerate(staged.planes):
-        staged.add_object(name=f'plane {index}', kind=ObjectKind.PLANE,
+        staged.add_object(name=plane.display_name, kind=ObjectKind.PLANE,
             data_key=engine._plane_data_key('plane', staged, index), group_name=plane.group_name,
             color=staged.skeleton_params.scene_color_for_group(plane.group_name, 'plane') if plane.group_name else 'yellow',
             visible=True, opacity=1., line_width=2)

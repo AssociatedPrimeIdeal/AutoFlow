@@ -80,8 +80,12 @@ if (-not $PackageRoot.StartsWith($OutputDirectory + [IO.Path]::DirectorySeparato
 if (Test-Path -LiteralPath $PackageRoot) { Remove-Item -LiteralPath $PackageRoot -Recurse -Force }
 & $BuildPython (Join-Path $PSScriptRoot "assemble.py") stage --repo $ProjectRoot --destination $PackageRoot --models (Join-Path $ModelsStage "models") --version $Version
 if ($LASTEXITCODE -ne 0) { throw "Portable assembly failed" }
+$Logo = Join-Path $PackageRoot "app/autoflow/ui/assets/autoflow-logo.png"
+$Icon = Join-Path $SourceStage "autoflow.ico"
+& $BuildPython -c "import sys; from PIL import Image; Image.open(sys.argv[1]).save(sys.argv[2])" $Logo $Icon
+if ($LASTEXITCODE -ne 0) { throw "Could not convert the AutoFlow logo to a Windows icon" }
 $Compiler = Join-Path $env:WINDIR "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-& $Compiler /nologo /target:winexe /platform:x64 /reference:System.Windows.Forms.dll "/out:$PackageRoot/AutoFlow.exe" (Join-Path $PSScriptRoot "Launcher.cs")
+& $Compiler /nologo /target:winexe /platform:x64 /reference:System.Windows.Forms.dll "/win32icon:$Icon" "/out:$PackageRoot/AutoFlow.exe" (Join-Path $PSScriptRoot "Launcher.cs")
 if ($LASTEXITCODE -ne 0) { throw "GUI launcher compilation failed" }
 & (Join-Path $PackageRoot "_runtime/python.exe") (Join-Path $PackageRoot "app/portable_check.py") --gui --output (Join-Path $PackageRoot "build-check.json")
 if ($LASTEXITCODE -ne 0) { throw "Portable runtime verification failed; see build-check.json" }

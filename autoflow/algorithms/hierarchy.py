@@ -264,6 +264,8 @@ def build_workspace_hierarchy(workspace):
         report["graph_connectivity"] = ws.skeleton_params.params_for_group(group_name).graph_connectivity
         report["cycle_cleanup"] = state.get("cycle_cleanup", {})
         report["junction_cluster_cleanup"] = state.get("junction_cluster_cleanup", {})
+        if state.get("contact_merge"):
+            report["contact_merge"] = state["contact_merge"]
         groups.append(report)
         all_paths.extend(report["paths"])
     by_index = {record["path_index"]: record for record in all_paths}

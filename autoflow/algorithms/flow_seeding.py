@@ -11,6 +11,9 @@ from .metrics.sampling import (
 from .surfaces import _build_branch_grid
 
 
+VOLUME_SEED_GRID_VOXELS = 3
+
+
 def streamline_inputs_available(workspace):
     """Check prerequisites for the selected export domain without allocating it."""
     if workspace.flow_raw is None:
@@ -106,7 +109,7 @@ def volume_seed_points(mask, spacing, origin, *, distribution="random", grid_spa
     requested_step = float(grid_spacing_mm)
     if not np.isfinite(requested_step) or requested_step < 0:
         raise ValueError("Grid spacing (mm) must be nonnegative and finite; 0 selects 3 × voxel spacing")
-    steps = 3.0 * spacing if requested_step == 0 else np.full(3, requested_step)
+    steps = VOLUME_SEED_GRID_VOXELS * spacing if requested_step == 0 else np.full(3, requested_step)
     axes = []
     for axis in range(3):
         step = steps[axis]

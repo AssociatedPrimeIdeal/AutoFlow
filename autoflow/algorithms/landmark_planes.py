@@ -492,7 +492,20 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                 lo, hi = source["sample_start"], source["sample_end"]
                 if hi >= len(smooth) or hi <= lo:
                     continue
-                spans.append(dict(arm, cumulative=cum, lo=lo, hi=hi, length=float(cum[hi] - cum[lo])))
+                start, end = float(cum[lo]), float(cum[hi])
+                if "entry_neighbour" in arm:
+                    adjacent = cum[arm["entry_neighbour"]]
+                    if arm["reverse"]:
+                        end = (end + adjacent) / 2
+                    else:
+                        start = (start + adjacent) / 2
+                if "exit_neighbour" in arm:
+                    adjacent = cum[arm["exit_neighbour"]]
+                    if arm["reverse"]:
+                        start = (start + adjacent) / 2
+                    else:
+                        end = (end + adjacent) / 2
+                spans.append(dict(arm, cumulative=cum, start=start, end=end, length=end - start))
             total = sum(arm["length"] for arm in spans)
             if not spans or total <= 1e-8:
                 qc.setdefault("omitted_positions", []).append({"reason": "empty_landmark_interval", "placement_index": placement_index})
@@ -505,12 +518,7 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                     "placement_index":placement_index,"anchor":spec["anchor"]})
                 continue
             offset = float(spec.get("offset_mm", 5.))
-            if spec["position"] in {"near", "before_end", "after_start"} and total + 1e-8 < offset:
-                qc.setdefault("omitted_positions", []).append({"reason": "offset_exceeds_interval",
-                    "placement_index": placement_index, "anchor": spec["anchor"],
-                    "requested_offset_mm": offset, "interval_length_mm": float(total)})
-                continue
-            short = False
+            short = spec["position"] in {"near", "before_end", "after_start"} and offset > total
             distances = [total * (1 - fraction if spec.get("fraction_reference") == "flow_end" else fraction)
                          for fraction in spec["fractions"]] if spec["position"] == "fractions" else [
                 total / 2 if short else total-float(spec.get("offset_mm",5.)) if spec["position"]=="before_end"
@@ -536,7 +544,7 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                 trials = [local]
                 accepted, failure = None, "center_outside_label"
                 for distance in trials:
-                    target = arm["cumulative"][arm["hi"]] - distance if arm["reverse"] else arm["cumulative"][arm["lo"]] + distance
+                    target = arm["end"] - distance if arm["reverse"] else arm["start"] + distance
                     plane = _build_plane(smooth_paths[index], arm["cumulative"], target, index)
                     if int(_sample_path_labels(np.asarray([plane.center]), segmentation_labels, spacing, origin)[0]) != value:
                         continue
@@ -573,7 +581,7 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                         "placement_index": placement_index, "position": spec["position"],
                         "anchor_nodes": selection["anchor_nodes"], "boundary_path_indices": selection["boundary_path_indices"],
                         "matched_arms": selection.get("matched_arms", {}), "route_path_indices": selection.get("route_path_indices", []),
-                        "label_interval_mm": [float(arm["cumulative"][arm["lo"]]), float(arm["cumulative"][arm["hi"]])],
+                        "label_interval_mm": [float(arm["start"]), float(arm["end"])],
                         "nominal_distance_in_interval_mm": float(local), "distance_in_interval_mm": float(distance),
                         "search_shift_mm": float(distance - local), "short_interval_midpoint": bool(short),
                         **({"trunk_placement_length_mm":float(total),"trunk_target_distance_mm":float(nominal)}

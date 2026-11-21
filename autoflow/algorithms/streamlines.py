@@ -1,18 +1,6 @@
 import numpy as np
 import pyvista as pv
 
-from vtkmodules.util.vtkAlgorithm import VTKPythonAlgorithmBase
-from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
-from vtkmodules.vtkCommonCore import vtkFloatArray, vtkPoints
-from vtkmodules.vtkCommonDataModel import (
-    vtkCellArray,
-    vtkDataObject,
-    vtkImageData,
-    vtkMultiBlockDataSet,
-    vtkPolyData,
-)
-from vtkmodules.vtkCommonExecutionModel import vtkStreamingDemandDrivenPipeline
-from vtkmodules.vtkFiltersFlowPaths import vtkParticleTracer, vtkParticleTracerBase
 from .flow_seeding import volume_seed_domain, volume_seed_points
 from ..task_control import TaskCancelled, check_cancelled
 
@@ -306,8 +294,7 @@ def _validate_pathline_inputs(flow, mask_4d, mask_3d, spacing, origin, time_inde
         if mask_arr.ndim not in (3, 4):
             raise ValueError(f"mask must be 3D or 4D, got {mask_arr.shape}")
 
-    # VTK stores point and cell counts in vtkIdType. Reject impossible products
-    # before vtkImageData or vtkPoints attempts a native allocation.
+    # PolyData connectivity uses signed vtkIdType indices.
     point_count = 1
     for size in spatial_shape:
         point_count *= int(size) + 1
@@ -382,144 +369,106 @@ def generate_streamlines_from_plane_at_t(flow_xyzt3, t, plane, spacing, origin,
     return _set_streamline_velocity_scalar(sl)
 
 
-class _TemporalVelocitySource(VTKPythonAlgorithmBase):
-    """Expose an XYZT flow array as the temporal input for vtkParticleTracer."""
+class _TemporalVelocitySource:
+    """Reusable periodic array sampler, independent of VTK pipeline ownership."""
 
     def __init__(self, flow, mask, spacing, origin, start_phase, rr,
-                 temporal_cache_mb=0.0):
-        super().__init__(nInputPorts=0, nOutputPorts=1, outputType="vtkMultiBlockDataSet")
+                 temporal_cache_mb=0.0, cycles=1):
         self._flow = np.asarray(flow, dtype=np.float32)
         self._mask = None if mask is None else np.asarray(mask, dtype=bool)
         self._spacing = np.asarray(spacing, dtype=float).reshape(3)
         self._origin = np.asarray(origin, dtype=float).reshape(3)
-        self._n_time = int(self._flow.shape[3])
-        self._start_phase = int(start_phase) % max(self._n_time, 1)
-        self._rr_seconds = max(float(rr) / 1000.0, 1e-6)
-        self._times = np.linspace(0.0, self._rr_seconds, self._n_time + 1).tolist()
-        self._base_times = list(self._times)
-        # vtkParticleTracer only needs consecutive time steps. Keep the
-        # generated image data lazy and bounded so a large 4D case is not
-        # duplicated in memory for every cardiac phase.
-        frame_shape = np.asarray(self._flow.shape[:3], dtype=np.int64) + 1
-        frame_bytes = int(np.prod(frame_shape, dtype=np.int64)) * 3 * np.dtype(np.float32).itemsize
-        cache_limit = max(0, int(float(temporal_cache_mb) * 1024.0 * 1024.0))
-        self._cache_all_phases = bool(
-            cache_limit > 0 and frame_bytes > 0
-            and frame_bytes * self._n_time <= cache_limit
-        )
+        self._n_time = self._flow.shape[3]
+        self._start_phase = int(start_phase)
+        self._rr_seconds = float(rr)/1000.
+        self._cycles = max(1, int(cycles))
+        self._base_times = np.linspace(0., self._rr_seconds, self._n_time+1).tolist()
+        self._times = list(self._base_times)
         self._datasets = {}
+        self._cache_all_phases = self._flow.nbytes <= float(temporal_cache_mb)*1024**2
 
     @property
     def cache_all_phases(self):
         return self._cache_all_phases
 
-    def _build_dataset(self, time_index):
-        phase = (self._start_phase + int(time_index)) % self._n_time
-        vectors = np.nan_to_num(self._flow[..., phase, :], nan=0.0, posinf=0.0, neginf=0.0)
-        if self._mask is not None:
-            if self._mask.ndim == 4:
-                mask_phase = self._mask[..., phase % int(self._mask.shape[3])]
-            else:
-                mask_phase = self._mask
-            vectors = np.where(mask_phase[..., None], vectors, 0.0)
-        # Loaded flow is cm/s; the workspace geometry is mm and the source
-        # time axis is seconds, so VTK receives mm/s vectors.
-        vectors_mm_s = np.asarray(vectors * 10.0, dtype=np.float32)
-        # The rest of AutoFlow represents voxel fields as cell-centered grids
-        # with an outer boundary at ``shape * spacing``.  Extend the VTK point
-        # field by one sample on each axis so plane cell centers remain inside
-        # the tracer domain.
-        point_vectors = np.pad(
-            vectors_mm_s,
-            ((0, 1), (0, 1), (0, 1), (0, 0)),
-            mode="edge",
-        )
-        image = vtkImageData()
-        image.SetDimensions(*[int(size) for size in point_vectors.shape[:3]])
-        image.SetSpacing(*[float(value) for value in self._spacing])
-        image.SetOrigin(*[float(value) for value in self._origin])
-        array = numpy_to_vtk(
-            np.ascontiguousarray(point_vectors.reshape(-1, 3, order="F")),
-            deep=True,
-        )
-        array.SetName("velocity")
-        image.GetPointData().SetVectors(array)
-        return image
+    def peak_speed(self):
+        if not hasattr(self, '_peak_speed_mm_s'):
+            peak = 0.
+            for phase in range(self._n_time):
+                check_cancelled()
+                values = self._flow[..., phase, :]
+                mask = self._mask
+                if mask is not None:
+                    values = values[mask[..., phase] if mask.ndim == 4 else mask]
+                speed2 = np.einsum('...i,...i->...', values, values)
+                finite = speed2[np.isfinite(speed2)]
+                if finite.size:
+                    peak = max(peak, float(np.sqrt(finite.max()))*10.)
+            self._peak_speed_mm_s = peak
+        return self._peak_speed_mm_s
 
-    def RequestInformation(self, request, in_info, out_info):
-        info = out_info.GetInformationObject(0)
-        info.Set(vtkStreamingDemandDrivenPipeline.TIME_STEPS(), self._times, len(self._times))
-        info.Set(
-            vtkStreamingDemandDrivenPipeline.TIME_RANGE(),
-            [self._times[0], self._times[-1]],
-            2,
-        )
-        shape = np.asarray(self._flow.shape[:3], dtype=int) + 1
-        info.Set(
-            vtkStreamingDemandDrivenPipeline.WHOLE_EXTENT(),
-            [0, int(shape[0]) - 1, 0, int(shape[1]) - 1, 0, int(shape[2]) - 1],
-            6,
-        )
-        # vtkParticleTracer is a temporal integrator. This tells its temporal
-        # executive that updates arrive in chronological order and should be
-        # accumulated instead of replayed from the beginning for every call.
-        info.Set(
-            vtkStreamingDemandDrivenPipeline.NO_PRIOR_TEMPORAL_ACCESS(),
-            vtkStreamingDemandDrivenPipeline.NO_PRIOR_TEMPORAL_ACCESS_RESET,
-        )
-        return 1
+    def sample(self, points, phase):
+        """Trilinear space, linear periodic time; cm/s input to mm/s output.
 
-    def RequestData(self, request, in_info, out_info):
-        info = out_info.GetInformationObject(0)
-        requested = self._times[0]
-        if info.Has(vtkStreamingDemandDrivenPipeline.UPDATE_TIME_STEP()):
-            requested = float(info.Get(vtkStreamingDemandDrivenPipeline.UPDATE_TIME_STEP()))
-        index = int(np.argmin(np.abs(np.asarray(self._times, dtype=float) - requested)))
-        sample_time = self._times[index]
-        base_position = sample_time / self._rr_seconds * self._n_time
-        base_index = int(np.floor(base_position + 1e-10))
-        fraction = float(np.clip(base_position - base_index, 0., 1.))
-        phase = (self._start_phase + base_index) % self._n_time
-        if phase not in self._datasets:
-            self._datasets[phase] = self._build_dataset(base_index)
-            if not self._cache_all_phases:
-                previous_phase = (phase - 1) % self._n_time
-                self._datasets = {
-                    key: value for key, value in self._datasets.items()
-                    if key in {phase, previous_phase}
-                }
-        # The temporal tracer retains the two prior input datasets. A
-        # multiblock wrapper gives each time request a distinct image child;
-        # mutating the reusable pipeline output cannot then overwrite the
-        # previous child retained by vtkParticleTracer.
-        output = vtkMultiBlockDataSet.GetData(out_info)
-        output.SetNumberOfBlocks(1)
-        dataset = self._datasets[phase]
-        if fraction > 1e-9:
-            next_phase = (phase + 1) % self._n_time
-            if next_phase not in self._datasets:
-                self._datasets[next_phase] = self._build_dataset(base_index + 1)
-            first = vtk_to_numpy(dataset.GetPointData().GetVectors())
-            second = vtk_to_numpy(self._datasets[next_phase].GetPointData().GetVectors())
-            interpolated = vtkImageData()
-            interpolated.CopyStructure(dataset)
-            vectors = numpy_to_vtk(np.ascontiguousarray(first + fraction * (second - first)), deep=True)
-            vectors.SetName("velocity")
-            interpolated.GetPointData().SetVectors(vectors)
-            dataset = interpolated
-        output.SetBlock(0, dataset)
-        output.GetInformation().Set(vtkDataObject.DATA_TIME_STEP(), sample_time)
-        dataset.GetInformation().Set(vtkDataObject.DATA_TIME_STEP(), sample_time)
+        Match the voxel-domain convention used by the original tracer: the
+        last sample extends to the outer voxel face. Masks zero corner values
+        before interpolation, and points beyond the FOV are rejected.
+        """
+        xyz = (np.asarray(points)-self._origin)/self._spacing
+        shape = np.asarray(self._flow.shape[:3])
+        inside = np.all(np.isfinite(xyz) & (xyz >= 0.) & (xyz <= shape), axis=1)
+        xyz = np.clip(np.nan_to_num(xyz), 0., shape-1)
+        low = np.floor(xyz).astype(np.int64)
+        high = np.minimum(low+1, shape-1)
+        fraction = xyz-low
+        time = np.asarray(phase, dtype=float) % self._n_time
+        first = np.floor(time).astype(np.int64)
+        second = (first+1) % self._n_time
+        weight = time-first
+        # scipy's compiled 4D interpolation avoids Python corner loops for
+        # larger CPU jobs. The preparation copy obeys the existing cache cap.
+        if self._cache_all_phases:
+            from scipy.ndimage import map_coordinates
+            if not hasattr(self, '_sample_field'):
+                self._sample_field = np.array(self._flow, copy=True, order='C')
+                np.nan_to_num(self._sample_field, copy=False, nan=0., posinf=0., neginf=0.)
+                if self._mask is not None:
+                    self._sample_field[~self._mask] = 0.
+            coordinates = np.vstack((xyz.T, np.broadcast_to(time, len(points))))
+            result = np.column_stack([map_coordinates(self._sample_field[..., d], coordinates,
+                order=1, mode='grid-wrap', prefilter=False, output=np.float64) for d in range(3)])*10.
+            result[~inside] = np.nan
+            for index in np.unique(np.r_[first, second]):
+                self._datasets[int(index)] = self._flow[..., int(index), :]
+            return result
+        result = np.zeros((len(points), 3), dtype=float)
+        for temporal, phase_ids in ((1.-weight, first), (weight, second)):
+            for z in (0, 1):
+                for y in (0, 1):
+                    for x in (0, 1):
+                        corner = np.where(np.array([x, y, z]), high, low)
+                        i, j, k = corner.T
+                        w = temporal*np.prod(np.where(np.array([x, y, z]), fraction, 1.-fraction), axis=1)
+                        values = np.nan_to_num(self._flow[i, j, k, phase_ids], nan=0., posinf=0., neginf=0.)
+                        if self._mask is not None:
+                            active = (self._mask[i, j, k, phase_ids] if self._mask.ndim == 4
+                                      else self._mask[i, j, k])
+                            w = w*active
+                        result += w[:, None]*values
+        # Cache phase views only; no copy of the full 4D velocity is needed.
+        for index in np.unique(np.r_[first, second]):
+            index = int(index)
+            self._datasets[index] = self._flow[..., index, :]
         if not self._cache_all_phases:
-            adjacent = (phase + (1 if fraction > 1e-9 else -1)) % self._n_time
-            self._datasets = {key: value for key, value in self._datasets.items()
-                              if key in {phase, adjacent}}
-        return 1
+            self._datasets = dict(list(self._datasets.items())[-2:])
+        result *= 10.
+        result[~inside] = np.nan
+        return result
 
 
 def create_pathline_temporal_source(flow_xyzt3, mask, spacing, origin,
-                                    start_phase, rr, temporal_cache_mb=0.0):
-    """Create a reusable VTK temporal velocity source for one pathline batch."""
+                                    start_phase, rr, temporal_cache_mb=0.0, *, cycles=1):
+    """Create a reusable periodic array sampler for one pathline batch."""
     flow = np.asarray(flow_xyzt3, dtype=np.float32)
     phase = int(start_phase)
     mask_arr = None if mask is None else np.asarray(mask)
@@ -535,36 +484,40 @@ def create_pathline_temporal_source(flow_xyzt3, mask, spacing, origin,
         raise ValueError(f"RR interval must be positive and finite, got {rr}")
     return _TemporalVelocitySource(
         flow, mask_arr, spacing, origin, start_phase=phase, rr=rr_value,
-        temporal_cache_mb=temporal_cache_mb,
+        temporal_cache_mb=temporal_cache_mb, cycles=cycles,
     )
 
 
-def _particle_tracks_to_polydata(tracks):
-    """Convert vtkParticleTracer samples into the existing PolyData contract."""
-    valid = [track for track in tracks.values() if len(track) >= 2]
-    if not valid:
+def _particle_samples_to_polydata(samples, *, vector_scale=1000.0):
+    """Group native frame arrays by cohort and build geometry in bulk."""
+    if not samples:
         return None
-    points = vtkPoints()
-    lines = vtkCellArray()
-    speeds = vtkFloatArray()
-    speeds.SetName("Velocity")
-    speeds.SetNumberOfComponents(1)
-    phases = vtkFloatArray()
-    phases.SetName("PathlinePhase")
-    phases.SetNumberOfComponents(1)
-    for track in valid:
-        lines.InsertNextCell(len(track))
-        for point, vector, phase in track:
-            lines.InsertCellPoint(points.InsertNextPoint(*point))
-            speeds.InsertNextValue(float(np.linalg.norm(vector)) / 1000.0)
-            phases.InsertNextValue(float(phase))
-    poly = vtkPolyData()
-    poly.SetPoints(points)
-    poly.SetLines(lines)
-    poly.GetPointData().AddArray(speeds)
-    poly.GetPointData().AddArray(phases)
-    poly.GetPointData().SetActiveScalars("Velocity")
-    return pv.wrap(poly).copy(deep=True)
+    data = {key: np.concatenate([frame[key] for frame in samples]) for key in samples[0]}
+    order = np.lexsort((data['phase'], data['seed'], data['injection'], data['source']))
+    seed, injection, source = (data[key][order] for key in ('seed', 'injection', 'source'))
+    first = np.r_[True, (seed[1:] != seed[:-1]) | (injection[1:] != injection[:-1]) | (source[1:] != source[:-1])]
+    starts = np.flatnonzero(first)
+    lengths = np.diff(np.r_[starts, len(order)])
+    groups = np.cumsum(first)-1
+    valid = lengths >= 2
+    if not np.any(valid):
+        return None
+    order = order[valid[groups]]
+    lengths = lengths[valid]
+    offsets = np.r_[0, np.cumsum(lengths+1)[:-1]]
+    lines = np.empty(len(order)+len(lengths), np.int64)
+    headers = np.zeros(len(lines), bool); headers[offsets] = True
+    lines[headers] = lengths; lines[~headers] = np.arange(len(order))
+    result = pv.PolyData(data['points'][order], lines=lines)
+    vectors = np.asarray(data['vectors'][order]/float(vector_scale), np.float32)
+    result.point_data['Velocity'] = np.linalg.norm(vectors, axis=1)
+    result.point_data['VelocityVector_m_s'] = vectors
+    result.point_data['PathlinePhase'] = data['phase'][order]
+    result.point_data['ParticleAge_ms'] = data['age'][order]*1000.
+    result.point_data['ParticleId'] = np.repeat(np.arange(len(lengths), dtype=np.int64), lengths)
+    result.point_data['SeedId'] = data['seed'][order]
+    result.set_active_scalars('Velocity')
+    return result
 
 
 def pathline_prefix_at_phase(pathline, phase):
@@ -622,156 +575,140 @@ def pathline_prefix_at_phase(pathline, phase):
 
 
 def pathline_sample_times(source, flow, integration_step_mm=None, max_steps=200):
-    """Bound update travel by peak speed when an explicit spatial step is set."""
-    times = np.asarray(source._base_times, float)
+    """Acquisition-aligned output times, optionally bounded by spatial travel."""
+    stride = 1
     if integration_step_mm is not None:
         step = float(integration_step_mm)
-        if not np.isfinite(step) or step <= 0:
-            raise ValueError("Integration step (mm) must be positive or auto")
-        peak = getattr(source, "_peak_speed_mm_s", None)
-        if peak is None:
-            peak = 0.
-            for phase in range(np.asarray(flow).shape[3]):
-                check_cancelled()
-                values = np.asarray(flow)[..., phase, :]
-                speed = np.sqrt(np.einsum("...i,...i->...", values, values))
-                finite = speed[np.isfinite(speed)]
-                if finite.size:
-                    peak = max(peak, float(np.max(finite)) * 10.)
-            source._peak_speed_mm_s = peak
-        count = max(1, int(np.ceil(times[-1] * peak / step)))
-        # max_steps is also the existing bound on temporal update work.
-        if count > max_steps:
-            extra = np.arange(min(count + 1, max_steps)) * (times[-1] / count)
-        else:
-            extra = np.linspace(0., times[-1], count + 1)
-        # Floating point duplicates such as .6 and .6000000000000001 can
-        # stall vtkParticleTracer's integration loop on a zero-size interval.
-        times = np.unique(np.round(np.r_[times, extra], 12))
-    # The native tracer must see these as advertised input time steps. Asking
-    # it for fractional times while the source snaps to acquisition frames
-    # can otherwise prevent its temporal executive from making progress.
-    source._times = times.tolist()
-    source.Modified()
-    return times[:max(1, int(max_steps))]
+        if not np.isfinite(step) or step <= 0.:
+            raise ValueError('Integration step (mm) must be positive or auto')
+        stride = max(1, int(np.ceil(source._rr_seconds/source._n_time*source.peak_speed()/step)))
+    count = source._n_time*stride
+    source._times = (np.arange(min(count+1, max(1, int(max_steps))))*source._rr_seconds/count).tolist()
+    return np.asarray(source._times)
+
+
+def _pathline_result(samples, source, times, launch, nseeds, continuous, backend):
+    result = _particle_samples_to_polydata(samples)
+    if result is not None:
+        result.field_data['LaunchPhase'] = np.asarray([launch], np.int64)
+        result.field_data['RR_ms'] = np.asarray([source._rr_seconds*1000.])
+        result.field_data['SeedCount'] = np.asarray([nseeds], np.int64)
+        result.field_data['PeriodicRelease'] = np.asarray([continuous], np.uint8)
+        result.field_data['WarmupCycles'] = np.asarray([int(continuous)], np.uint8)
+        result.field_data['CompletedCycle'] = np.asarray([times[-1] >= source._rr_seconds-1e-9], np.uint8)
+        result.field_data['IntegrationBackend'] = [backend]
+        if hasattr(source, '_cuda_pathline_error'):
+            result.field_data['IntegrationFallbackReason'] = [source._cuda_pathline_error]
+    return result
 
 
 def generate_pathlines_from_plane_at_t(flow_xyzt3, t, plane, spacing, origin,
                                        mask_4d=None, mask_3d=None, max_steps=200,
-                                       terminal_speed=0.01,
-                                       seed_ratio=0.2, min_seeds=50,
-                                       rng_seed=0, rr=1000.0,
-                                       branch_labels_3d=None, max_seeds=250,
-                                       seeds=None, progress_callback=None,
-                                       seed_mode="ratio", temporal_source=None,
-                                       temporal_cache_mb=0.0, integration_step_mm=None):
-    flow = np.asarray(flow_xyzt3, dtype=np.float32)
-    time_index = int(t)
+                                       terminal_speed=0.0, seed_ratio=0.2, min_seeds=50,
+                                       rng_seed=0, rr=1000.0, branch_labels_3d=None, max_seeds=250,
+                                       seeds=None, progress_callback=None, seed_mode='ratio',
+                                       temporal_source=None, temporal_cache_mb=0.0,
+                                       integration_step_mm=None, release_mode='single'):
+    """Batch RK4 over all launch phases; playback reuses the resulting tracks."""
+    flow = np.asarray(flow_xyzt3, np.float32)
+    launch = int(t)
     if mask_3d is None and mask_4d is not None:
-        mask_arr = np.asarray(mask_4d)
-        if mask_arr.ndim == 4:
-            mask_3d = mask_arr[..., min(max(0, time_index), mask_arr.shape[3] - 1)]
-        else:
-            mask_3d = mask_arr
-    spacing_arr, origin_arr = _validate_pathline_inputs(
-        flow,
-        mask_4d,
-        mask_3d,
-        spacing,
-        origin,
-        time_index,
-    )
+        mask = np.asarray(mask_4d)
+        mask_3d = mask[..., min(max(0, launch), mask.shape[3]-1)] if mask.ndim == 4 else mask
+    spacing, origin = _validate_pathline_inputs(flow, mask_4d, mask_3d, spacing, origin, launch)
     rr_ms = float(rr)
-    if not np.isfinite(rr_ms) or rr_ms <= 0.0:
-        raise ValueError(f"RR interval must be positive and finite, got {rr}")
+    if not np.isfinite(rr_ms) or rr_ms <= 0.:
+        raise ValueError(f'RR interval must be positive and finite, got {rr}')
+    if release_mode not in {'single', 'continuous'}:
+        raise ValueError(f'Unknown pathline release mode: {release_mode}')
+    threshold = float(terminal_speed)*1000.
+    if not np.isfinite(threshold) or threshold < 0.:
+        raise ValueError('Integration terminal speed must be finite and nonnegative')
     if seeds is None:
-        seeds = _plane_seeds(
-            mask_3d,
-            plane,
-            spacing_arr,
-            origin_arr,
-            seed_ratio=seed_ratio,
-            min_seeds=min_seeds,
-            rng_seed=rng_seed,
-            branch_labels_3d=branch_labels_3d,
-            t=time_index,
-            max_seeds=max_seeds,
-            seed_mode=seed_mode,
-        )
+        seeds = _plane_seeds(mask_3d, plane, spacing, origin, seed_ratio=seed_ratio,
+            min_seeds=min_seeds, rng_seed=rng_seed, branch_labels_3d=branch_labels_3d,
+            t=launch, max_seeds=max_seeds, seed_mode=seed_mode)
     seeds = _coerce_pathline_seeds(seeds, max_seeds)
     if seeds is None:
         return None
-    source = temporal_source
-    if source is None:
-        source = create_pathline_temporal_source(
-            flow,
-            mask_4d if mask_4d is not None else mask_3d,
-            spacing_arr,
-            origin_arr,
-            start_phase=time_index,
-            rr=rr_ms,
-            temporal_cache_mb=temporal_cache_mb,
-        )
-    seed_poly = vtkPolyData()
-    seed_points = vtkPoints()
-    for seed in seeds:
-        seed_points.InsertNextPoint(*[float(value) for value in seed])
-    seed_poly.SetPoints(seed_points)
-
-    tracer = vtkParticleTracer()
-    tracer.SetInputConnection(source.GetOutputPort())
-    tracer.SetInputData(1, seed_poly)
-    tracer.SetInputArrayToProcess(
-        0,
-        0,
-        0,
-        vtkDataObject.FIELD_ASSOCIATION_POINTS,
-        "velocity",
-    )
-    # Treat each frame as an independent temporal dataset. This avoids VTK
-    # reusing locator state across masked frames while retaining temporal
-    # interpolation between them.
-    tracer.SetMeshOverTimeToDifferent()
-    tracer.SetComputeVorticity(False)
-    tracer.SetForceSerialExecution(True)
-    tracer.SetIntegratorType(vtkParticleTracerBase.RUNGE_KUTTA4)
-    # terminal_speed is configured in m/s while VTK integrates mm/s vectors.
-    tracer.SetTerminalSpeed(max(0.0, float(terminal_speed)) * 1000.0)
-
-    tracks = {}
-    # vtkParticleTracer advances through temporal input frames rather than
-    # exposing the fixed integration-step limit used by the retired tracer.
-    # Keep max_steps meaningful as a cap on cardiac-frame updates.
-    frame_limit = max(1, int(max_steps))
-    time_values = pathline_sample_times(source, flow, integration_step_mm, frame_limit)
-    for time_index, time_value in enumerate(time_values):
+    source = temporal_source or create_pathline_temporal_source(flow,
+        mask_4d if mask_4d is not None else mask_3d, spacing, origin, launch, rr_ms,
+        temporal_cache_mb=temporal_cache_mb)
+    times = pathline_sample_times(source, flow, integration_step_mm, max_steps)
+    nt, nseeds = flow.shape[3], len(seeds)
+    continuous = release_mode == 'continuous'
+    cohorts = nt if continuous else 1
+    offsets = np.repeat(np.arange(cohorts), nseeds)
+    seed_ids = np.tile(np.arange(nseeds), cohorts)
+    points = np.tile(seeds, (cohorts, 1))
+    active = np.ones(len(points), bool)
+    samples = []
+    # Internal RK4 steps also resolve spatial changes in auto mode. Output
+    # phases stay acquisition-aligned; fine numerical steps never emit seeds.
+    spatial_step = min(float(np.min(spacing))*.5, float(integration_step_mm or np.inf))
+    peak = source.peak_speed()
+    if len(points) >= 128 and not hasattr(source, '_cuda_pathline_error'):
+        try:
+            from .streamlines_cuda import trace_temporal_pathlines
+            source._continuous_release = continuous
+            def gpu_progress(done, total):
+                if progress_callback is not None:
+                    work = len(times)*cohorts
+                    progress_callback(int(np.ceil(done/total*work)), work)
+            samples = trace_temporal_pathlines(source, seeds, cohorts, times, launch,
+                threshold, spatial_step, progress_callback=gpu_progress)
+            return _pathline_result(samples, source, times, launch, nseeds, continuous, 'cuda_rk4')
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            source._cuda_pathline_error = str(exc)
+            # Release partial uploads before retrying on the CPU.
+            if hasattr(source, '_cuda_pathline_field'):
+                del source._cuda_pathline_field
+            samples = []
+    for index, age in enumerate(times):
         check_cancelled()
-        tracer.UpdateTimeStep(float(time_value))
-        output = tracer.GetOutputDataObject(0)
-        if output is not None and output.GetNumberOfPoints() > 0:
-            points = np.asarray(vtk_to_numpy(output.GetPoints().GetData()), dtype=float)
-            particle_ids = output.GetPointData().GetArray("ParticleId")
-            vectors = output.GetPointData().GetArray("velocity")
-            ids = (
-                np.arange(points.shape[0], dtype=np.int64)
-                if particle_ids is None
-                else np.asarray(vtk_to_numpy(particle_ids), dtype=np.int64)
-            )
-            vector_values = (
-                np.zeros((points.shape[0], 3), dtype=np.float32)
-                if vectors is None
-                else np.asarray(vtk_to_numpy(vectors), dtype=np.float32).reshape(-1, 3)
-            )
-            phase = float(time_value / max(source._times[-1], 1e-12))
-            for particle_id, point, vector in zip(ids, points, vector_values):
-                tracks.setdefault(int(particle_id), []).append((point, vector, phase))
+        ids = np.flatnonzero(active)
+        if not len(ids):
+            break
+        phase = launch+offsets[ids]+age/source._rr_seconds*nt
+        velocity = source.sample(points[ids], phase)
+        valid = np.all(np.isfinite(velocity), axis=1)
+        if threshold > 0.:
+            valid &= np.linalg.norm(velocity, axis=1) > threshold
+        active[ids[~valid]] = False
+        ids, velocity = ids[valid], velocity[valid]
+        if len(ids):
+            for cycle in ((0, 1) if continuous else (0,)):
+                position = age/source._rr_seconds + offsets[ids]/nt - (1 if continuous else 0) + cycle
+                keep = position <= 1.+1e-9
+                selected = ids[keep]
+                samples.append(dict(points=points[selected].copy(), vectors=velocity[keep].copy(),
+                    phase=position[keep], age=np.full(len(selected), age), seed=seed_ids[selected],
+                    injection=offsets[selected]+cycle*nt, source=np.zeros(len(selected), np.int64)))
         if progress_callback is not None:
-            progress_callback(time_index + 1, len(time_values))
-    result = _particle_tracks_to_polydata(tracks)
-    if result is not None:
-        result.point_data["ParticleAge_ms"] = np.asarray(result["PathlinePhase"], float) * rr_ms
-        result.field_data["LaunchPhase"] = np.asarray([int(t)], np.int64)
-        result.field_data["RR_ms"] = np.asarray([rr_ms], float)
-        result.field_data["SeedCount"] = np.asarray([len(seeds)], np.int64)
-        result.field_data["CompletedCycle"] = np.asarray([bool(time_values[-1] >= source._times[-1]-1e-9)], np.uint8)
-    return result
+            progress_callback((index+1)*cohorts, len(times)*cohorts)
+        if index+1 == len(times) or not len(ids):
+            continue
+        duration = times[index+1]-age
+        substeps = max(1, int(np.ceil(duration*peak/spatial_step)))
+        h = duration/substeps
+        for substep in range(substeps):
+            check_cancelled()
+            ids = np.flatnonzero(active)
+            if not len(ids):
+                break
+            at = launch+offsets[ids]+(age+substep*h)/source._rr_seconds*nt
+            half_phase = .5*h/source._rr_seconds*nt
+            p = points[ids]
+            k1 = source.sample(p, at)
+            k2 = source.sample(p+.5*h*k1, at+half_phase)
+            k3 = source.sample(p+.5*h*k2, at+half_phase)
+            k4 = source.sample(p+h*k3, at+2*half_phase)
+            moved = p+h/6.*(k1+2*k2+2*k3+k4)
+            valid = np.all(np.isfinite(moved), axis=1)
+            if threshold > 0.:
+                valid &= np.linalg.norm(k4, axis=1) > threshold
+            points[ids[valid]] = moved[valid]
+            active[ids[~valid]] = False
+    return _pathline_result(samples, source, times, launch, nseeds, continuous, 'numpy_rk4')

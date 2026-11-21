@@ -4,6 +4,28 @@
 
 Pushes to `main` or `dev` publish the next patch version after Linux/Windows regression tests and Windows portable verification pass. Pull requests and manual CI runs only build and verify. Publication failures stay in drafts until a successful retry.
 
+## Unreleased
+
+Automatic basic metrics use a square-root rule based on the number of plane-phase evaluations, with a serial threshold for small workloads. **Basic Metrics → Maximum processes** overrides the default limit of the available logical CPU count. Skeleton generation keeps each phase of the 1 mm group masks contiguous for component filtering.
+
+Skeleton generation uses separate passes for configured systemic branches. Older workspaces open normally, and rebuilding the skeleton and graph applies the current method. The **Contact surface** option has been removed from the GUI, CLI and API. Dynamic 1 mm label resampling writes each phase contiguously to reduce skeleton preparation time.
+
+PC-MRA keeps its selected 3D colormap when the layer is rebuilt. Newly generated PC-MRA QC videos use the same colormap as the 3D layer.
+
+In 3D View, left-click to select a plane or centerline path, Ctrl+left-click to toggle planes, and right-click to open the object's menu. The path menu adds a batch of cross-sections. Its dialog asks for the plane count and offers spacing and end margins under **Advanced Parameters**.
+
+Planes use label-based names such as `AAO 1`. In the GUI, new planes use the label found by their automatic contour. **Rename Plane…** changes the saved display name in the Browser and QC HTML.
+
+**Browser → … → View QC Report** opens the current HTML in a browser, including a preview when no case is loaded. The GUI uses `Documents/AutoFlow/Results` by default. Case folders include H5 group names and LV/HV/DV selections. Manual GUI exports use filenames timestamped to the second. See [results folders and filenames](outputs.md#results-folders).
+
+The GUI's **Preprocessing** stage combines segmentation and background correction. **Segment & BGC** fills missing results with the Dataset7020 joint checkpoint. Its context menu opens segmentation editing, small-island cleanup and correction regeneration. For DV, set **Unwrap Phase** to Off, LV, HV or Both before reconstruction. See [GUI workflow](gui.md).
+
+LPCA planes use the anterior-most eligible local BA–LPCA transition. RPCA planes use the medial BA entry with a superior tie-breaker. If the BA entry cannot be resolved, each PCA uses its unique upstream flow-entry path. Placement uses 10% of the continuous PCA interval from the selected entry. MCA planes use a sustained outward MCA arm when the ICA connection leads into a mixed ACA/PCA junction.
+
+Graph generation supports whole-path loop cleanup immediately after Flow-C. The default `skeleton.json` settings apply a strict C < 0.60 upper bound, allow direct label contacts to disappear, and exclude PCA, MCA, ACA and BA. See [Graph and paths](../features/graph-paths.md) for the run order and the configuration keys.
+
+The default portal plan places a plane 10 mm upstream of each independent SMV or SV inlet, using the arc-length midpoint for shorter inlets. When SMV and SV share a confirmed three-way skeleton junction, its physical vertex is the distance origin. The resolver can confirm the same junction across short label transitions. The plan places three planes along the common PV trunk before its first liver-side fork. The plane-layout QC records inlets and PV routes that cannot be measured. See [portal plane placement](../features/planes.md#portal-inlets-and-the-common-pv-trunk).
+
 ## v2.0.0
 
 Source and inference-model baseline. The current locked model resources were moved from `windows-models-20261106` to this normal version tag without changing model bytes or checksums. The obsolete `windows-models-20261017` release and both date-based tags were removed.

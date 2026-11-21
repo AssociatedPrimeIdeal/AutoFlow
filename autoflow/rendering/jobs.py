@@ -16,7 +16,7 @@ from ..task_control import check_cancelled, stop_process, task_scope
 from ..algorithms.flow_seeding import streamline_inputs_available
 
 
-def export_videos_in_process(workspace, out_dir, config, requested, progress_callback=None):
+def export_videos_in_process(workspace, out_dir, config, requested, progress_callback=None, *, export_time=None):
     """Render privately, then publish completed MP4s after successful export."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -87,6 +87,9 @@ def export_videos_in_process(workspace, out_dir, config, requested, progress_cal
                 if staged:
                     check_cancelled()
                     target = out_dir / Path(staged).name
+                    if export_time is not None:
+                        from ..case_output import timestamped_export_path
+                        target = Path(timestamped_export_path(out_dir, target.name, now=export_time))
                     if target.is_file():
                         os.chmod(staged, stat.S_IMODE(target.stat().st_mode))
                     os.replace(staged, target)

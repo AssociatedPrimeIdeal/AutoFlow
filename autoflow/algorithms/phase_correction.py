@@ -219,6 +219,7 @@ def apply_background_phase_correction_to_complex(
     progress_callback=None,
     source_mode="complex_source",
     cached_corr=None,
+    excluded_voxels=None,
 ):
     cfg = coerce_background_phase_correction_config(config)
     method = _normalize_correction_method(cfg.method)
@@ -278,12 +279,14 @@ def apply_background_phase_correction_to_complex(
                 np.asarray(arr[..., :4], dtype=np.complex64),
                 (4, 3, 2, 1, 0),
             )
+            exclusion = {} if excluded_voxels is None else {"excluded_voxels": excluded_voxels}
             if method == "msac":
                 corr_nvtzyx, stationary_mask, diag = execute_msac(
                     algorithm_input,
                     corr_fit_order=int(cfg.corr_fit_order),
                     th=float(cfg.threshold),
                     progress_callback=progress_callback,
+                    **exclusion,
                 )
             else:
                 corr_nvtzyx, stationary_mask, diag = execute_wrls_arto(
@@ -300,7 +303,10 @@ def apply_background_phase_correction_to_complex(
                     fista_iterations=int(cfg.wrls_fista_iterations),
                     gmm_iterations=int(cfg.wrls_gmm_iterations),
                     progress_callback=progress_callback,
+                    **exclusion,
                 )
+        except TaskCancelled:
+            raise
         except Exception as exc:
             report["skipped_reason"] = f"{type(exc).__name__}: {exc}"
             return arr.copy(), None, report
@@ -337,6 +343,7 @@ def apply_background_phase_correction_to_mag_flow(
     config=None,
     progress_callback=None,
     cached_corr=None,
+    excluded_voxels=None,
 ):
     cfg = coerce_background_phase_correction_config(config)
     flow_xyzt3, mag_xyzt = _ensure_mag_flow_time(flow, mag)
@@ -369,6 +376,7 @@ def apply_background_phase_correction_to_mag_flow(
         progress_callback=progress_callback,
         source_mode="synthetic_complex",
         cached_corr=cached_corr,
+        **({} if excluded_voxels is None else {"excluded_voxels": excluded_voxels}),
     )
     if not bool(report.get("applied", False)):
         return flow_xyzt3.copy(), stationary_mask, report
@@ -701,6 +709,7 @@ def _execute_wrls_arto_impl(
     fista_iterations=5000,
     gmm_iterations=1000,
     progress_callback=None,
+    excluded_voxels=None,
 ):
     raw = np.asarray(im)
     zero_corr = _zero_corr_nvtzyx(raw.shape)
@@ -737,6 +746,11 @@ def _execute_wrls_arto_impl(
     magnitude_xyz = np.transpose(np.mean(np.abs(reference), axis=0), (2, 1, 0))
     slice_max = np.max(magnitude_xyz, axis=(0, 1), keepdims=True)
     magnitude_mask = magnitude_xyz > (float(magnitude_threshold) * slice_max)
+    if excluded_voxels is not None:
+        excluded = _fit_exclusion(excluded_voxels, magnitude_xyz.shape)
+        if not isinstance(magnitude_xyz, np.ndarray):
+            excluded = torch.as_tensor(excluded, device=magnitude_xyz.device)
+        magnitude_mask &= ~excluded
     if not np.any(magnitude_mask):
         diag["skipped_reason"] = "no WRLS magnitude mask candidates"
         return zero_corr, np.zeros(raw.shape[2:], dtype=bool), diag
@@ -905,6 +919,7 @@ def _execute_wrls_arto_gpu(
     fista_iterations=5000,
     gmm_iterations=1000,
     progress_callback=None,
+    excluded_voxels=None,
 ):
     torch, reason = _available_torch_cuda()
     if torch is None:
@@ -923,6 +938,11 @@ def _execute_wrls_arto_gpu(
     magnitude_xyz = torch.abs(reference).mean(dim=0).permute(2, 1, 0).to(torch.float64)
     slice_max = magnitude_xyz.amax(dim=(0, 1), keepdim=True)
     magnitude_mask = magnitude_xyz > (float(magnitude_threshold) * slice_max)
+    if excluded_voxels is not None:
+        excluded = _fit_exclusion(excluded_voxels, magnitude_xyz.shape)
+        if not isinstance(magnitude_xyz, np.ndarray):
+            excluded = torch.as_tensor(excluded, device=magnitude_xyz.device)
+        magnitude_mask &= ~excluded
     if not bool(torch.any(magnitude_mask).item()):
         raise ValueError("no WRLS magnitude mask candidates")
 
@@ -1013,6 +1033,7 @@ def execute_wrls_arto(
     fista_iterations=5000,
     gmm_iterations=1000,
     progress_callback=None,
+    excluded_voxels=None,
 ):
     kwargs = {
         "corr_fit_order": corr_fit_order,
@@ -1028,6 +1049,8 @@ def execute_wrls_arto(
         "gmm_iterations": gmm_iterations,
         "progress_callback": progress_callback,
     }
+    if excluded_voxels is not None:
+        kwargs["excluded_voxels"] = excluded_voxels
     check_cancelled()
     torch, _reason = _available_torch_cuda()
     if torch is not None:
@@ -1040,7 +1063,14 @@ def execute_wrls_arto(
     return _execute_wrls_arto_impl(im, **kwargs)
 
 
-def execute_msac(im, corr_fit_order=3, th=0.2, progress_callback=None):
+def _fit_exclusion(excluded_voxels, shape):
+    exclusion = np.asarray(excluded_voxels, dtype=bool)
+    if exclusion.shape != tuple(shape):
+        raise ValueError("Vessel exclusion must match the spatial grid of the source encoding")
+    return exclusion
+
+
+def execute_msac(im, corr_fit_order=3, th=0.2, progress_callback=None, excluded_voxels=None):
     rng = np.random.RandomState(274612)
     raw = np.asarray(im)
     zero_corr = _zero_corr_nvtzyx(raw.shape)
@@ -1079,6 +1109,8 @@ def execute_msac(im, corr_fit_order=3, th=0.2, progress_callback=None):
     phase = np.mean(phase_im_t, axis=3)
     threshold = _magnitude_threshold(magnitude)
     mask_mgn = magnitude > threshold
+    if excluded_voxels is not None:
+        mask_mgn &= ~_fit_exclusion(excluded_voxels, mask_mgn.shape)
     m, n, l, _t, d = phase_im_t.shape
     run_4d = d == 3
     stationary_mask = np.zeros((m, n, l), dtype=bool)

@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 
+from ..case_output import case_venc_mode
 from ..case_types import InputCase, normalize_dicom_backend
 from .data import discover_h5_input_cases, load_h5_data
 from .dicom_conversion import converted_input_cases
@@ -62,7 +63,7 @@ def collect_input_cases(inputs, dicom_backend="dicom2h5", dicom_h5_dir=""):
     seen_paths = set()
 
     def append(case):
-        key = (os.path.realpath(case.input_path), str(case.source_group or ""))
+        key = (os.path.realpath(case.input_path), str(case.source_group or ""), case_venc_mode(case))
         if key not in seen_cases:
             seen_cases.add(key)
             discovered.append(case)
@@ -103,6 +104,8 @@ def load_input_data(
     reuse_existing_corr=False,
     preserve_source_sigma=False,
     parameter_overrides=None,
+    include_joint_magnitude=False,
+    correction_exclusion=None,
 ):
     """Load normalized H5 data; DICOM decoding belongs to Dicom2H5."""
     case = resolve_input_case(input_source, dicom_backend, dicom_h5_dir)
@@ -117,6 +120,8 @@ def load_input_data(
         reuse_existing_corr=reuse_existing_corr,
         preserve_source_sigma=preserve_source_sigma,
         parameter_overrides=parameter_overrides,
+        include_joint_magnitude=include_joint_magnitude,
+        correction_exclusion=correction_exclusion,
     )
     if case.metadata.get("dicom_backend"):
         loaded.metadata.update({

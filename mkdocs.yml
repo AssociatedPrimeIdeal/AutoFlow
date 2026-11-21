@@ -153,6 +153,7 @@ nav:
   - Development:
       - Architecture: en/developer/architecture.md
       - Windows builds and releases: en/developer/windows-packaging.md
+      - Feature inventory and acceptance: en/developer/feature-inventory.md
       - Modules and code owners: en/developer/feature-to-code-map.md
       - Configuration system: en/developer/config-system.md
       - Change recipes: en/developer/change-recipes.md

@@ -8,8 +8,11 @@ from pathlib import Path
 import h5py
 import nibabel as nib
 import numpy as np
-from ..data.h5_metadata import _canonical_h5_key, _find_h5_dataset_from_scopes, _h5_member_name_map, _resolve_h5_data_group
+from ..data.h5_metadata import _canonical_h5_key, _find_h5_attr, _find_h5_dataset_from_scopes, _h5_member_name_map, _resolve_h5_data_group
 from ..data.orientation import _reorient_spatial_only
+from ..data.h5_metadata import _coerce_h5_text_array, _read_h5_value_from_scopes
+from ...grid import CANONICAL_AXES, GridSpec
+from ...label_volume import checked_labels, label_time_view, static_label_frame
 
 from ._common import normalize_segmentation_volume, segmentation_timestamp
 from .channels import _nnunet_normalize_channel_name
@@ -32,13 +35,41 @@ def _load_segmentation_from_h5(path):
         preferred = []
         for name, ds in _collect_h5_datasets(f):
             lname = name.lower()
-            if lname.endswith("segmentation") or lname.endswith("segmask"):
+            if lname.rsplit('/', 1)[-1] in ('segmentation', 'segmask', 'seg'):
                 preferred.append((name, ds))
         if preferred:
-            return np.asarray(preferred[0][1][:], dtype=np.int16), preferred[0][0]
-        datasets = _collect_h5_datasets(f)
-        if len(datasets) == 1:
-            return np.asarray(datasets[0][1][:], dtype=np.int16), datasets[0][0]
+            selected = preferred[0]
+            if len(preferred) > 1:
+                raise ValueError('The H5 contains several segmentation datasets. Export the intended mask as a separate file.')
+        else:
+            datasets = _collect_h5_datasets(f)
+            selected = datasets[0] if len(datasets) == 1 else None
+        if selected is not None:
+            name, dataset = selected
+            def metadata(key):
+                value = _find_h5_attr(dataset, key)
+                return _read_h5_value_from_scopes((dataset.parent, f), key) if value is None else value
+
+            spacing, origin, axes = (metadata(key) for key in ('Resolution', 'Origin', 'SpatialOrder'))
+            geometry = {}
+            if spacing is not None:
+                geometry['resolution'] = np.asarray(spacing, dtype=float).reshape(3).tolist()
+            if origin is not None:
+                geometry['origin'] = np.asarray(origin, dtype=float).reshape(3).tolist()
+            if axes is not None:
+                geometry['spatial_order'] = _coerce_h5_text_array(axes, CANONICAL_AXES).tolist()
+                convention = _coerce_h5_text_array(metadata('OriginConvention'), ('canonical_voxel_center',))
+                if convention.size != 1 or convention[0].lower() not in ('canonical_voxel_center', 'stored_voxel_center'):
+                    raise ValueError('Unsupported segmentation H5 OriginConvention')
+                geometry['origin_convention'] = convention[0].lower()
+            saved = dataset.attrs.get('provenance_json', f.attrs.get('provenance_json', '{}'))
+            try:
+                saved = json.loads(saved)
+            except (TypeError, ValueError):
+                saved = None
+            if isinstance(saved, dict) and saved.get('grid'):
+                geometry['grid'] = saved['grid']
+            return dataset[...], name, geometry
     raise ValueError(f"could not find a segmentation dataset in {path}")
 
 
@@ -47,43 +78,58 @@ def load_segmentation_file(path, spatial_shape=None, time_count=1):
     lower_path = path.lower()
     ext = ".nii.gz" if lower_path.endswith(".nii.gz") else os.path.splitext(path)[1].lower()
     dataset_name = ""
+    geometry = {}
     if ext == ".npy":
-        arr = np.asarray(np.load(path), dtype=np.int16)
+        arr = np.load(path, allow_pickle=False)
     elif ext == ".npz":
-        payload = np.load(path)
-        keys = list(payload.keys())
-        for key in ["segmentation", "segmask", "labels", "arr_0"]:
-            if key in payload:
-                dataset_name = key
-                arr = np.asarray(payload[key], dtype=np.int16)
-                break
-        else:
+        with np.load(path, allow_pickle=False) as payload:
+            keys = list(payload.keys())
             if not keys:
                 raise ValueError(f"npz file has no arrays: {path}")
-            dataset_name = keys[0]
-            arr = np.asarray(payload[keys[0]], dtype=np.int16)
+            dataset_name = next((key for key in ('segmentation', 'segmask', 'labels', 'arr_0') if key in keys), keys[0])
+            arr = payload[dataset_name]
     elif ext in (".h5", ".hdf5"):
-        arr, dataset_name = _load_segmentation_from_h5(path)
+        arr, dataset_name, geometry = _load_segmentation_from_h5(path)
     elif ext in (".nii", ".nii.gz"):
         image = nib.load(path)
-        arr = np.asarray(image.get_fdata(), dtype=np.float32)
+        arr = np.asanyarray(image.dataobj)
         if arr.ndim not in (3, 4):
             raise ValueError(f"NIfTI segmentation must be 3D or 4D, got shape={arr.shape}")
-        arr = np.rint(arr).astype(np.int16)
         dataset_name = "nifti"
+        unit, _ = image.header.get_xyzt_units()
+        affine = image.affine.copy()
+        affine[:3] *= {'meter': 1000., 'micron': .001}.get(unit, 1.)
+        grid = GridSpec(arr.shape[:3], affine)
+        geometry.update(resolution=grid.spacing.tolist(), origin=grid.origin.tolist(), affine=grid.affine.tolist())
     elif ext == '.nrrd':
         try:
             import nrrd
         except ImportError as exc:
-            raise ValueError('NRRD segmentation requires pynrrd (included with Labeler).') from exc
+            raise ValueError('Install pynrrd to import an NRRD segmentation.') from exc
         values, nrrd_header = nrrd.read(path, index_order='F')
-        directions = np.asarray(nrrd_header.get('space directions'), float)[:3]
-        if (directions.shape != (3, 3) or not np.allclose(directions, np.diag(np.diag(directions)))
-                or np.any(np.diag(directions) <= 0)
-                or nrrd_header.get('space') != 'right-anterior-superior'):
-            raise ValueError('NRRD segmentation must use an axis-aligned positive RAS grid.')
-        arr = np.rint(values).astype(np.int16)
+        if values.ndim not in (3, 4):
+            raise ValueError(f"NRRD segmentation must be 3D or 4D, got shape={values.shape}")
+        directions = np.array([
+            direction if direction is not None else (np.nan, np.nan, np.nan)
+            for direction in nrrd_header.get('space directions', ())
+        ], dtype=float)
+        space = str(nrrd_header.get('space', '')).lower()
+        if (directions.shape != (values.ndim, 3)
+                or space not in ('right-anterior-superior', 'left-posterior-superior', 'ras', 'lps')):
+            raise ValueError('NRRD segmentation must declare three spatial directions in RAS or LPS.')
+        spatial = np.isfinite(directions).all(axis=1)
+        if spatial.sum() != 3 or not np.isnan(directions[~spatial]).all():
+            raise ValueError('NRRD segmentation must declare three spatial axes and at most one non-spatial phase axis.')
+        # Some NRRD writers place the non-spatial axis first.
+        arr = np.moveaxis(values, np.flatnonzero(spatial), (0, 1, 2))
+        affine = np.eye(4, dtype=float)
+        affine[:3, :3] = directions[spatial].T
+        affine[:3, 3] = nrrd_header.get('space origin', (0., 0., 0.))
+        if space in ('left-posterior-superior', 'lps'):
+            affine[:2] *= -1
+        grid = GridSpec(arr.shape[:3], affine)
         dataset_name = 'nrrd'
+        geometry.update(resolution=grid.spacing.tolist(), origin=grid.origin.tolist(), affine=grid.affine.tolist())
     else:
         raise ValueError(f"unsupported segmentation file type: {path}")
 
@@ -94,27 +140,75 @@ def load_segmentation_file(path, spatial_shape=None, time_count=1):
         "dataset": dataset_name,
         "created_at": segmentation_timestamp(),
     }
-    # Carry physical-grid metadata for portable 1-mm segmentation sidecars.
-    if ext in (".nii", ".nii.gz"):
-        provenance.update(resolution=np.linalg.norm(image.affine[:3, :3], axis=0).tolist(),
-                          origin=image.affine[:3, 3].tolist())
-    elif ext == '.nrrd':
-        provenance.update(resolution=np.diag(directions).tolist(),
-                          origin=np.asarray(nrrd_header.get('space origin', [0, 0, 0]), float).tolist())
-    elif ext in (".h5", ".hdf5"):
-        with h5py.File(path, "r") as handle:
-            for key, dest in (("Resolution", "resolution"), ("Origin", "origin")):
-                if key in handle:
-                    provenance[dest] = np.asarray(handle[key]).reshape(3).tolist()
-            if "provenance_json" in handle.attrs:
-                saved = json.loads(handle.attrs["provenance_json"])
-                if saved.get("grid"):
-                    provenance["grid"] = saved["grid"]
+    provenance.update(geometry)
     return seg, provenance
 
 
+def segmentation_alignment(labels, provenance, target):
+    """Classify a mask/grid pairing before showing import options."""
+    if 'affine' in provenance:
+        source = GridSpec(labels.shape[:3], provenance['affine'])
+    elif any(key in provenance for key in ('resolution', 'origin', 'spatial_order')):
+        spacing = provenance.get('resolution', target.spacing)
+        origin = provenance.get('origin', target.origin)
+        axes = provenance.get('spatial_order', CANONICAL_AXES)
+        if provenance.get('origin_convention') == 'canonical_voxel_center':
+            offset = GridSpec.axis_aligned(labels.shape[:3], spacing, (0., 0., 0.), axes=axes).canonical_origin()
+            origin = np.asarray(origin) - offset
+        source = GridSpec.axis_aligned(labels.shape[:3], spacing, origin, axes=axes)
+    elif labels.shape[:3] == target.shape:
+        return 'assumed_same_grid', target
+    else:
+        raise ValueError('This mask has no physical geometry. Use a matching label array or export it with an affine.')
+    if source.matches(target):
+        return 'same_grid', source
+    transform = source.transform_from(target)
+    matrix = transform[:3, :3]
+    integer = np.rint(matrix).astype(int)
+    if (np.allclose(matrix, integer, atol=1e-5, rtol=0)
+            and np.all(np.abs(integer).sum(axis=0) == 1)
+            and np.all(np.abs(integer).sum(axis=1) == 1)):
+        axes = np.argmax(np.abs(integer), axis=0)
+        flipped = integer[axes, np.arange(3)] < 0
+        offset = np.zeros(3, dtype=float)
+        offset[axes[flipped]] = np.asarray(source.shape)[axes[flipped]] - 1
+        if (tuple(np.asarray(source.shape)[axes]) == target.shape
+                and np.allclose(transform[:3, 3], offset, atol=1e-4, rtol=0)):
+            return 'reorient', source
+    return 'resample', source
+
+
+def align_segmentation(labels, source, target, mode):
+    if mode in ('same_grid', 'assumed_same_grid'):
+        return labels
+    transform = source.transform_from(target)
+    if mode == 'reorient':
+        axes = np.argmax(np.abs(transform[:3, :3]), axis=0)
+        aligned = np.transpose(labels, (*axes, *range(3, labels.ndim)))
+        flipped = np.flatnonzero(transform[axes, np.arange(3)] < 0)
+        return np.flip(aligned, axis=tuple(flipped))
+    if mode != 'resample':
+        raise ValueError(f'Unknown segmentation alignment {mode!r}')
+    from scipy.ndimage import affine_transform
+
+    def sample(frame):
+        return affine_transform(frame, transform, output_shape=target.shape,
+                                order=0, mode='grid-constant', cval=0, prefilter=False)
+
+    static = static_label_frame(labels)
+    if static is not None:
+        result = sample(static)
+    else:
+        result = np.empty(target.shape + (labels.shape[3],), dtype=np.int16)
+        for phase in range(labels.shape[3]):
+            result[..., phase] = sample(labels[..., phase])
+    if np.any(labels) and not np.any(result):
+        raise ValueError('The imported foreground does not overlap any target voxel centres. Check its affine and registration.')
+    return label_time_view(result, labels.shape[3], copy=False) if labels.ndim == 4 else result
+
+
 def save_segmentation_file(path, segmentation, resolution=None, origin=None, provenance=None):
-    arr = np.asarray(segmentation, dtype=np.int16)
+    arr = checked_labels(segmentation)
     path = str(path)
     lower_path = path.lower()
     ext = ".nii.gz" if lower_path.endswith(".nii.gz") else os.path.splitext(path)[1].lower()
@@ -133,6 +227,7 @@ def save_segmentation_file(path, segmentation, resolution=None, origin=None, pro
         affine[:3, :3] = np.diag(spacing)
         affine[:3, 3] = translation
         image = nib.Nifti1Image(arr, affine)
+        image.header.set_xyzt_units('mm')
         if provenance:
             image.header["descrip"] = str(json.dumps(provenance, ensure_ascii=False))[:79]
         nib.save(image, path)

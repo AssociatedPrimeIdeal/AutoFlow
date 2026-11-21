@@ -21,9 +21,12 @@ def build_segmentation_preprocess_qc(raw, vote_input, voted, retained, processed
     """
     raw = np.asarray(raw)
     source = np.asarray(vote_input)
+    same_input = raw is source
     if raw.ndim == 3:
         raw = raw[..., None]
-    if source.ndim == 3:
+    if same_input:
+        source = raw
+    elif source.ndim == 3:
         source = source[..., None]
     voted, retained = np.asarray(voted), np.asarray(retained)
     processed = np.asarray(processed, dtype=bool)
@@ -52,29 +55,38 @@ def build_segmentation_preprocess_qc(raw, vote_input, voted, retained, processed
         values, boxes = boxed
     for value in values:
         if boxes is None:
-            raw_presence, presence = raw == value, source == value
+            raw_presence = raw == value
+            presence = raw_presence if same_input else source == value
             support = np.any(raw_presence, axis=3) | np.any(presence, axis=3)
             support |= (voted == value) | (retained == value)
             region = find_objects(support, max_label=1)[0]
-            raw_presence = raw_presence[region].copy()
-            presence = presence[region].copy()
+            raw_presence = raw_presence[region]
+            presence = raw_presence if same_input else presence[region]
         else:
             region = boxes[value]
             raw_presence = raw[region] == value
-            presence = source[region] == value
-        voted_local, retained_local, processed_local = voted[region], retained[region], processed[region]
-        raw_counts = np.count_nonzero(raw_presence, axis=(0, 1, 2))
-        counts = np.count_nonzero(presence, axis=(0, 1, 2))
+            presence = raw_presence if same_input else source[region] == value
+        voted_local, retained_local = voted[region], retained[region]
+        # Phase statistics only need voxels where this label appears in any
+        # input phase, in the vote, or in the retained groups.
         union = np.any(presence, axis=3)
-        raw_union_count = int(np.count_nonzero(np.any(raw_presence, axis=3)))
+        raw_union = union if same_input else np.any(raw_presence, axis=3)
+        active = union | raw_union | (voted_local == value) | (retained_local == value)
+        raw_presence = raw_presence[active]
+        presence = raw_presence if same_input else presence[active]
+        union = union[active]
+        raw_union_count = int(np.count_nonzero(raw_union))
         union_count = int(np.count_nonzero(union))
+        raw_counts = np.count_nonzero(raw_presence, axis=0)
+        counts = raw_counts if same_input else np.count_nonzero(presence, axis=0)
+        voted_local, retained_local = voted_local[active], retained_local[active]
         winner, kept = voted_local == value, retained_local == value
-        processed_for_label = processed_local
+        processed_for_label = processed[region][active]
         if processed_groups is not None and groups.get(value):
             processed_for_label = np.zeros(voted_local.shape, dtype=bool)
             for group in groups[value]:
                 if group in processed_groups:
-                    processed_for_label |= np.asarray(processed_groups[group], dtype=bool)[region]
+                    processed_for_label |= np.asarray(processed_groups[group], dtype=bool)[region][active]
         voted_count, kept_count = int(np.count_nonzero(winner)), int(np.count_nonzero(kept))
         union_lost = union & ~winner
         lost_count = int(np.count_nonzero(union_lost))
@@ -85,18 +97,19 @@ def build_segmentation_preprocess_qc(raw, vote_input, voted, retained, processed
             morphology_for_label = np.zeros(voted_local.shape, dtype=bool)
             for group in groups.get(value, []):
                 if group in morphology_groups:
-                    morphology_for_label |= np.asarray(morphology_groups[group], dtype=bool)[region]
+                    morphology_for_label |= np.asarray(morphology_groups[group], dtype=bool)[region][active]
             component_removed = int(np.count_nonzero(winner & morphology_for_label & ~processed_for_label))
             morphology_removed = int(np.count_nonzero(winner & ~morphology_for_label))
         component_input = voted_count if morphology_for_label is None else int(np.count_nonzero(winner & morphology_for_label))
         morphology_input = kept_count if morphology_for_label is None else voted_count
+        temporal_local = None if temporal_group_mask is None else np.asarray(temporal_group_mask)[region][active]
         phases = []
         for phase_index in range(source.shape[3]):
             current = presence[..., phase_index]
             original_count, count = int(raw_counts[phase_index]), int(counts[phase_index])
             overlap = int(np.count_nonzero(current & winner))
             removed = count - overlap
-            cleanup_removed = original_count - int(np.count_nonzero(raw_presence[..., phase_index] & current))
+            cleanup_removed = 0 if same_input else original_count - int(np.count_nonzero(raw_presence[..., phase_index] & current))
             loss = current & ~winner
             background = int(np.count_nonzero(loss & (voted_local == 0)))
             phase_component_removed = int(np.count_nonzero(current & winner & ~kept))
@@ -104,8 +117,8 @@ def build_segmentation_preprocess_qc(raw, vote_input, voted, retained, processed
             if morphology_for_label is not None:
                 phase_component_input = int(np.count_nonzero(current & winner & morphology_for_label))
                 phase_component_removed = int(np.count_nonzero(current & winner & morphology_for_label & ~processed_for_label))
-            temporal_kept = None if temporal_group_mask is None else int(np.count_nonzero(
-                current & np.asarray(temporal_group_mask)[region][..., min(phase_index, temporal_group_mask.shape[3] - 1)]
+            temporal_kept = None if temporal_local is None else int(np.count_nonzero(
+                current & temporal_local[:, min(phase_index, temporal_local.shape[1] - 1)]
             ))
             phases.append({
                 "phase_index": int(phase_index),
@@ -179,13 +192,15 @@ def _label_support_boxes(raw, source, voted, retained):
     arrays = (raw, source, voted, retained)
     if any(array.dtype.kind not in "iub" for array in arrays):
         return None
-    largest = max(int(raw.max(initial=0)), int(source.max(initial=0)))
+    largest = int(raw.max(initial=0))
+    if raw is not source:
+        largest = max(largest, int(source.max(initial=0)))
     if largest > 4096:
         return None
     if largest <= 0:
         return [], {}
     raw_boxes = find_objects(raw, max_label=largest)
-    source_boxes = find_objects(source, max_label=largest)
+    source_boxes = raw_boxes if source is raw else find_objects(source, max_label=largest)
     voted_boxes = find_objects(voted, max_label=largest)
     retained_boxes = find_objects(retained, max_label=largest)
     values, boxes = [], {}

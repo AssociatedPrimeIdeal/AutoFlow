@@ -3,5 +3,6 @@
   "skip_derived": false,
   "skip_plane_metrics": false,
   "use_multithread": true,
+  "plane_metric_worker_limit": 0,
   "reuse_planes": ""
 }

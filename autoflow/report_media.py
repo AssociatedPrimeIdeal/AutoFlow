@@ -35,7 +35,29 @@ def media_signature(ws, *, family=None):
                ws.derived_params.to_dict(), ws.streamline_params.to_dict(), ws.plane_gen_params.to_dict()]
     if family in {"pcmra", "current_view"}:
         payload += [token(ws.pcmra_array), token(ws.pcmra_render_mask), token(ws.pcmra_render_weight)]
+    if family == "pcmra":
+        from .rendering.style import pcmra_colormap
+
+        payload.append(pcmra_colormap(ws))
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def review_signature(workspace):
+    """Invalidate an open HTML view when a computed review layer changes."""
+    streams = sorted((phase, id(mesh)) for phase, mesh in workspace.streamline_cache.items())
+    pathlines = sorted((index, sorted((phase, id(mesh)) for phase, mesh in frames.items()))
+                       for index, frames in workspace.pathline_cache.items())
+    settings = workspace.render_settings
+    display_settings = [settings.get(key) for key in (
+        "render_style_cfg", "streamline_clim", "wss_clim", "tke_clim")]
+    metadata = workspace.input_state.metadata
+    from .plane_io import plane_names
+
+    return hashlib.sha256(repr((media_signature(workspace, family="pcmra"), workspace.pipeline.completed,
+                                workspace.pipeline.errors, streams, pathlines, workspace.pathline_colors,
+                                metadata.get("quality_reviews"), metadata.get("report_videos"),
+                                display_settings, plane_names(workspace),
+                                workspace.segmentation.label_names)).encode()).hexdigest()
 
 
 def video_config_signature(config):

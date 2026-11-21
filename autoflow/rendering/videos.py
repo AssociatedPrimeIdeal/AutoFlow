@@ -293,7 +293,7 @@ def _time_and_azimuth(frame_idx, rotation_frames, n_time, time_repeat=1):
 
 def _build_union_surface(ws, smoothing_iteration=200):
     cache_key = (
-        id(getattr(ws, "segmentation_analysis_binary", None) if getattr(ws, "segmentation_analysis_binary", None) is not None else ws.segmask_binary),
+        id(ws.segmask_binary),
         id(getattr(ws, "segmask_3d", None)),
         int(smoothing_iteration),
         tuple(np.asarray(ws.resolution, dtype=float).reshape(3)),
@@ -302,16 +302,16 @@ def _build_union_surface(ws, smoothing_iteration=200):
     cache = getattr(ws, "_video_union_surface_cache", {})
     if cache_key in cache:
         return cache[cache_key]
-    if (getattr(ws, "segmentation_analysis_binary", None) if getattr(ws, "segmentation_analysis_binary", None) is not None else ws.segmask_binary) is not None:
-        mask3d = np.asarray((getattr(ws, "segmentation_analysis_binary", None) if getattr(ws, "segmentation_analysis_binary", None) is not None else ws.segmask_binary), dtype=bool)
+    if ws.segmask_binary is not None:
+        mask3d = np.asarray(ws.segmask_binary, dtype=bool)
         if mask3d.ndim == 4:
             mask3d = np.any(mask3d, axis=3)
     elif ws.segmask_3d is None:
         return None, None
     else:
         mask3d = np.asarray(ws.segmask_3d, dtype=bool)
-    spacing = ws.segmentation_spacing if getattr(ws, "segmentation_analysis_binary", None) is not None else ws.resolution
-    origin = np.asarray(ws.origin)-0.5*spacing if getattr(ws, "segmentation_analysis_binary", None) is not None else ws.origin
+    spacing = np.asarray(ws.resolution)
+    origin = np.asarray(ws.origin) - 0.5 * spacing
     mesh = create_uniform_grid(mask3d, spacing, origin=origin)
     mesh = mesh.threshold(0.1)
     if mesh is None or mesh.n_cells == 0:
@@ -338,7 +338,8 @@ def _build_group_surfaces(ws, smoothing_iteration=200):
         return []
     cache_key = (
         id(getattr(ws, "segmask_3d", None)),
-        group_order,
+        tuple((name, id(ws.multilabel_groups[name].get("segmask_3d")))
+              for name in group_order if name in ws.multilabel_groups),
         int(smoothing_iteration),
         tuple(np.asarray(ws.resolution, dtype=float).reshape(3)),
         tuple(np.asarray(ws.origin, dtype=float).reshape(3)),
@@ -351,14 +352,13 @@ def _build_group_surfaces(ws, smoothing_iteration=200):
     groups = getattr(ws, "multilabel_groups", {}) or {}
     for group_name in group_order:
         state = groups.get(group_name, {}) or {}
-        mask = state.get("geometry_mask_3d", state.get("segmask_3d"))
-        fine = state.get("geometry_mask_3d") is not None
+        mask = state.get("segmask_3d")
         if mask is None or not np.any(mask):
             continue
         surface = build_cell_mask_surface(
             np.asarray(mask, dtype=bool),
-            ws.segmentation_spacing if fine else ws.resolution,
-            origin=np.asarray(ws.origin)-0.5 if fine else ws.origin,
+            ws.resolution,
+            origin=np.asarray(ws.origin) - 0.5 * np.asarray(ws.resolution),
             smooth_iter=smoothing_iteration,
         )
         if surface is None or surface.n_points == 0:
@@ -825,6 +825,7 @@ def render_streamlines_video(
     elevation_deg=None,
     time_repeat=1,
     window_size=None,
+    capture_review=False,
 ):
     if ws.flow_raw is None:
         return None
@@ -871,17 +872,22 @@ def render_streamlines_video(
                 seed_mode=params.seed_mode, seed_count=params.seed_count,
                 integration_step_mm=params.integration_step_mm,
                 integration_backend=params.integration_backend))
+        review_mesh = sl if capture_review else None
         sl = clip_flow_lines(sl, params.display_min_speed_cm_s)
         if sl is not None and sl.n_lines and params.display_style == "tubes":
             sl = sl.tube(radius=getattr(scene_object(ws, "streamlines_live"), "tube_radius", params.tube_radius), n_sides=12)
-        return tidx, sl
+        return tidx, sl, review_mesh
 
     worker_count = min(n_time, 8, max(1, os.cpu_count() or 1))
     if worker_count > 1:
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
-            streamline_cache = dict(pool.map(_build_streamline, range(n_time)))
+            frames = list(pool.map(_build_streamline, range(n_time)))
     else:
-        streamline_cache = dict(_build_streamline(tidx) for tidx in range(n_time))
+        frames = [_build_streamline(tidx) for tidx in range(n_time)]
+    streamline_cache = {phase: mesh for phase, mesh, _ in frames}
+    if capture_review:
+        ws.streamline_cache.update({phase: mesh for phase, _, mesh in frames if mesh is not None})
+    del frames
 
     plotter = _make_plotter(window_size=_resolve_window_size(window_size), background=_video_background(ws), workspace=ws)
     try:

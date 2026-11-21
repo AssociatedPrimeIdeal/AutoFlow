@@ -218,13 +218,20 @@ QLabel[measurementRole="secondary"] { font-size: 14px; color: @detail_label; }
 QLabel[measurementRole="statValue"] { font-size: 18px; font-weight: 600; color: @detail_value; }
 QLabel#browserTitle { font-size: 16px; font-weight: 600; color: @text; }
 QTreeView#browserObjects { font-size: 14px; }
-QFrame#browserInlineInspector {
-    background: @window;
+QFrame#selectionDetails, QFrame#cardiacTimeline {
+    background: @panel;
     border: 1px solid @border;
-    border-left: 2px solid @accent;
     border-radius: 5px;
 }
-QFrame#browserInlineInspector QGroupBox { border: 0; padding-top: 0; margin-top: 0; }
+QSplitter#workspaceColumns::handle:horizontal, QSplitter#imageColumns::handle:horizontal {
+    background: @border;
+    margin: 0 3px;
+}
+QSplitter#workspaceColumns::handle:horizontal:hover, QSplitter#imageColumns::handle:horizontal:hover {
+    background: @accent;
+    margin: 0 2px;
+}
+QFrame#selectionDetails QGroupBox { border: 0; padding-top: 0; margin-top: 0; }
 QToolButton#browserAppearanceToggle {
     text-align: left;
     color: @detail_label;
@@ -265,13 +272,13 @@ QPushButton:disabled {
     border-color: @border;
     color: @disabled_text;
 }
-QPushButton[role="primary"] {
+QPushButton[role="primary"], QToolButton[role="primary"] {
     background: @accent;
     border-color: @accent;
     color: @on_accent;
     font-weight: 600;
 }
-QPushButton[role="primary"]:hover {
+QPushButton[role="primary"]:hover, QToolButton[role="primary"]:hover {
     background: @accent_hover;
     border-color: @accent_hover;
 }
@@ -394,7 +401,7 @@ QCheckBox::indicator:unchecked, QTreeView::indicator:unchecked {
 QCheckBox::indicator:unchecked:hover, QTreeView::indicator:unchecked:hover {
     border-color: @accent;
 }
-QPushButton[role="primary"]:disabled {
+QPushButton[role="primary"]:disabled, QToolButton[role="primary"]:disabled {
     background: @disabled_bg;
     border-color: @border;
     color: @disabled_text;

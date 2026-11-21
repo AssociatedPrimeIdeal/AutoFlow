@@ -7,6 +7,8 @@ import json
 from PySide6 import QtCore, QtGui, QtWidgets
 from .parameter_help import bind_help, compact_label, parameter_help
 
+DISPLAY_COLORMAPS = ("jet", "turbo", "viridis", "plasma", "gray", "inferno", "RdBu_r")
+
 SHARED_FIELDS = {
     ("contours", "smoothing"), ("contours", "minimum_points"), ("contours", "snap_distance"),
     ("view", "linked_zoom"), ("view", "order"), ("guides", "values"),
@@ -153,7 +155,7 @@ class DisplaySettingsPanel(QtWidgets.QWidget):
         return widget
 
     def _build_fields(self):
-        cmap = [(name, name) for name in ("jet", "turbo", "viridis", "plasma", "gray", "inferno", "RdBu_r")]
+        cmap = [(name, name) for name in DISPLAY_COLORMAPS]
         f = self._field
         f("Image", "image", "cmap", "Colormap", "choice", [("Content default", "auto")] + cmap)
         f("Image", "image", "range_mode", "Range", "choice", [("Auto per slice", "slice"), ("Auto current phase", "frame"), ("Lock across phases", "all"), ("Manual", "manual")])

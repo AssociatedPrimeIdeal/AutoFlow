@@ -39,13 +39,14 @@ _LOCAL_SUPPORT_MESH_CACHE_MAX = 16
 class PlaneSamplingContext:
     """Read-only geometry shared by the two passes of one metrics job.
 
-    Never reuse this object across cases, mutations or worker threads. Fields
+    Never reuse this object across cases, input mutations or worker threads. Fields
     retain their original numeric sampling path; only support/slice preparation
     is shared. Missing cache entries safely rebuild using the existing path.
     """
     def __init__(self, mask, spacing, origin, planes, *, branch_labels_3d=None,
                  segmentation_labels_3d=None, segmentation_labels_4d=None,
-                 max_bytes=512 * 1024 ** 2, voxel_centered=False):
+                 max_bytes=512 * 1024 ** 2, voxel_centered=False,
+                 explicit_roi_only=False):
         check_cancelled()
         self.source_mask = mask
         self.mask = _ensure_mask4d(mask)
@@ -54,14 +55,16 @@ class PlaneSamplingContext:
         self.thread_id = threading.get_ident()
         self.voxel_centered = bool(voxel_centered)
         self.grid_origin = self.origin-0.5*self.spacing if self.voxel_centered else self.origin
-        self.branch_grid = _build_branch_grid(branch_labels_3d, self.spacing, self.grid_origin)
-        self.phase_lookup = _build_mask_phase_lookup(self.mask)
-        self.support_mesh_cache = _build_plane_support_mesh_cache(
-            self.mask, self.phase_lookup, self.spacing, self.grid_origin, planes=planes)
-        _add_labeled_plane_support_meshes(
-            self.support_mesh_cache, self.mask,
-            segmentation_labels_4d if segmentation_labels_4d is not None else segmentation_labels_3d,
-            planes, self.spacing, self.grid_origin)
+        self.branch_grid = None if explicit_roi_only else _build_branch_grid(branch_labels_3d, self.spacing, self.grid_origin)
+        self.phase_lookup = list(range(self.mask.shape[3])) if explicit_roi_only else _build_mask_phase_lookup(self.mask)
+        self.support_mesh_cache = {}
+        if not explicit_roi_only:
+            self.support_mesh_cache = _build_plane_support_mesh_cache(
+                self.mask, self.phase_lookup, self.spacing, self.grid_origin, planes=planes)
+            _add_labeled_plane_support_meshes(
+                self.support_mesh_cache, self.mask,
+                segmentation_labels_4d if segmentation_labels_4d is not None else segmentation_labels_3d,
+                planes, self.spacing, self.grid_origin)
         self.slice_caches = {}
         self.max_bytes = int(max_bytes)
         self.hits = 0
@@ -668,8 +671,15 @@ def _get_raw_plane_metric_slice_spec(slice_cache, mask4d, phase_lookup, support_
                                     segmentation_labels_3d=None, segmentation_labels_4d=None, voxel_centered=False):
     """Select the observed/edited ROI of exactly one frame without filling."""
     t = int(frame_index)
-    rep_t = int(phase_lookup[t])
+    rep_t = int(phase_lookup[0 if len(phase_lookup) == 1 else t])
     mask_t = np.asarray(mask4d[..., rep_t], dtype=bool)
+    operations = (getattr(plane, 'roi_edit_operations', {}) or {}).get(str(t), [])
+    if any(op.get('mode') == 'replace' and len(op.get('polygon', [])) >= 3 for op in operations):
+        # Replacement polygons define their entire support canvas. Identical
+        # edits share cut cells across phases, while velocity/derived fields
+        # and ROI provenance continue to use each requested phase separately.
+        return _get_cached_plane_slice_spec(slice_cache, ('replacement', repr(operations)),
+            mask_t, plane, spacing, origin, frame_index=t, voxel_centered=voxel_centered)
     label = int(getattr(plane, "segmentation_label", 0) or 0)
     labels4d = None if segmentation_labels_4d is None else np.asarray(segmentation_labels_4d)
     labels3d = None if segmentation_labels_3d is None else np.asarray(segmentation_labels_3d)
@@ -687,9 +697,8 @@ def _get_raw_plane_metric_slice_spec(slice_cache, mask4d, phase_lookup, support_
         if labels_t is not None and labels_t.shape == mask_t.shape:
             mask_t = mask_t & (labels_t == label)
     label_phase = support_cache.get(("seg_phase", t, label), t) if support_cache is not None else t
-    key = (rep_t, t) if getattr(plane, "roi_edit_operations", {}) else (
-        (rep_t, label_phase) if label > 0 and labels4d is not None else rep_t
-    )
+    key = ('masked', rep_t, label_phase if label > 0 and labels4d is not None else None,
+           repr(operations))
     support = label_support if label > 0 else (
         support_cache.get(rep_t) if support_cache is not None else None
     )

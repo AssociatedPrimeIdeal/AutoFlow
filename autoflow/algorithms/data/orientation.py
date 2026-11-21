@@ -72,17 +72,19 @@ def reorient(mag, flow, segmask, venc, resolution, spatial_order, venc_order,
     tb2 = [_axis_pair(v) for v in target_venc_order]
     comp_perm = np.array([vb.index(x) for x in tb2], dtype=int)
 
-    flow_r = flow_r[..., comp_perm]
     venc_r = venc[comp_perm]
 
     sign3 = np.array([(-1.0 if _need_flip(venc_order[comp_perm[i]], target_venc_order[i]) else 1.0)
                       for i in range(3)], dtype=np.float32)
-    sign_shape = (1,) * (flow_r.ndim - 1) + (int(sign3.shape[0]),)
-    flow_r = flow_r * sign3.reshape(sign_shape)
+    oriented = np.empty(flow_r.shape[:-1] + (3,), dtype=np.result_type(flow_r.dtype, sign3.dtype))
+    for target, source in enumerate(comp_perm):
+        np.multiply(flow_r[..., source], sign3[target], out=oriented[..., target])
+    flow_r = oriented
 
     if return_velocity:
         venc_shape = (1,) * (flow_r.ndim - 1) + (int(venc_r.shape[0]),)
-        flow_r = (flow_r / np.pi) * venc_r.reshape(venc_shape)
+        flow_r /= np.pi
+        flow_r *= venc_r.reshape(venc_shape)
 
     if normalize_mag:
         mag_max = np.max(np.abs(mag_r))
@@ -181,7 +183,7 @@ def _reorient_real_valued_fields(
     target_venc_order,
     return_velocity=False,
 ):
-    segmask_for_reorient = segmask if segmask is not None else np.zeros(np.asarray(mag).shape, dtype=np.int16)
+    segmask_for_reorient = segmask if segmask is not None else np.zeros((1, 1, 1), dtype=np.int16)
     flow_r, mag_r, seg_r, venc_r, resolution_r = reorient(
         mag,
         flow,

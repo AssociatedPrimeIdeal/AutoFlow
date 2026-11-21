@@ -16,6 +16,7 @@ import numpy as np
 from .core.plane_state import metric_validity, selected_metric, workspace_signature
 from .quality import _json_value, build_quality_report
 from .qc_locations import iter_issues
+from .plane_io import plane_names
 
 
 def _report_json_value(value):
@@ -39,13 +40,21 @@ def _processing_steps(workspace):
         flow = state.get("cycle_cleanup") or {}
         opening = flow.get("lumen_cycle_opening") or {}
         clip = flow.get("mask_clip") or {}
+        area_step = ("Loop opening", opening.get("decisions"), "lumen fan area coverage")
+        flow_step = ("Flow-C filtering", flow.get("removed_paths"), "low flow agreement")
+        loop_paths = flow.get("loop_path_cleanup")
+        loop_steps = (("Loop path cleanup", loop_paths["removed_paths"], "lowest Flow-C on loop"),) if loop_paths else ()
+        # Saved graphs from the earlier pipeline evaluated Flow-C first.
+        ordered = (area_step, flow_step) if opening.get("schema") == "autoflow.lumen_cycle_opening.v2" else (flow_step, area_step)
         for name, rows, reason in (
             ("Triangle contraction", junction.get("triangle_records"), "contracted triangle"),
             ("Junction routing", junction.get("removed_edges"), "outside required junction routes"),
+            ("Terminal ring removal", junction.get("terminal_rings"), "single attachment"),
             ("Mask clipping", clip.get("records"), "outside mask"),
-            ("Flow-C filtering", flow.get("removed_paths"), "low flow agreement"),
+            *ordered,
+            *loop_steps,
             ("Terminal pruning", flow.get("terminal_records"), "short terminal"),
-            ("Loop opening", opening.get("decisions"), "filled disk inside lumen"),
+            ("Post-pruning ring removal", flow.get("terminal_rings_after_pruning"), "single attachment"),
         ):
             step = steps.setdefault(name, {"name": name, "records": [], "missing": []})
             if rows is None:
@@ -54,6 +63,8 @@ def _processing_steps(workspace):
             if name == "Flow-C filtering" and flow.get("status") == "skipped":
                 step["missing"].append(f"{group} ({flow.get('reason', 'skipped')})")
             for index, record in enumerate(rows):
+                if name == "Mask clipping" and record.get("decision") == "retained":
+                    continue
                 if name == "Loop opening" and record.get("decision") != "opened":
                     continue
                 points = record.get("removed_edge_points_mm", record.get("points_mm", []))
@@ -81,6 +92,7 @@ def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, qual
         raise ValueError("Quality report belongs to a different result revision")
     quality = copy.deepcopy(quality)
     selected = set(selected_plane_ids) if selected_plane_ids is not None else None
+    names = plane_names(workspace)
     planes = []
     for index, plane in enumerate(workspace.planes):
         check_cancelled()
@@ -104,12 +116,12 @@ def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, qual
                         metric[key] = [item if ok else None for item, ok in zip(value, valid)]
                 for key in ("netflow_mL_beat", "net_netflow_signed_mL_beat", "peakv_cm_s", "meanv_cm_s", "reflux_fraction"):
                     metric[key] = None
-        planes.append({"index": index, **plane.identity_dict(), "center_mm": np.asarray(plane.center).tolist(),
+        planes.append({"index": index, **plane.identity_dict(), "name": names[index][0], "center_mm": np.asarray(plane.center).tolist(),
                        "normal": np.asarray(plane.normal).tolist(), "path_index": plane.path_index,
                        "segmentation_label": int(getattr(plane, "segmentation_label", 0) or 0),
                        "group": plane.group_name, "validity": state, "metrics": metric, "review_slices": slices,
                        "roi_operations": copy.deepcopy(plane.roi_edit_operations)})
-    payload = {"schema": "autoflow.report.v1", "template_version": 2,
+    payload = {"schema": "autoflow.report.v1", "template_version": 3,
         "created_at": datetime.now(timezone.utc).isoformat(), "dependency_signature": signature,
         "analysis_revision": workspace.analysis_revision, "source": str(workspace.paths.flow_path),
         "source_metadata": copy.deepcopy(workspace.input_state.metadata),
@@ -130,6 +142,9 @@ def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, qual
     payload["metric_output_status"] = metric_family_status(workspace)
     payload["videos"] = report_video_records(workspace)
     if include_spatial:
+        from .report_review_evidence import build_review_evidence
+        payload["review_assets"] = build_review_evidence(
+            workspace, payload["metric_output_status"], {plane["index"] for plane in planes})
         try:
             payload["spatial_context"] = build_spatial_context(
                 workspace, quality, selected_plane_ids=selected, limits=spatial_limits)

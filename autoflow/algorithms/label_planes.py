@@ -240,8 +240,9 @@ def _select_main_paths(options, paths, smooth_paths, side, flow, mask, spacing, 
 
 def generate_label_planes(paths, segmentation_labels, label_map, rules, *,
                           flow_xyzt3=None, segmask_binary_4d=None, fork_points=None,
-                          branch_labels_3d=None, filter_defaults=None, flow_spacing=None, **kwargs):
-    """Apply the configured plane count independently to every inflow/outflow root."""
+                          branch_labels_3d=None, filter_defaults=None, flow_spacing=None,
+                          source_segmentation=None, **kwargs):
+    """Generate label-specific planes and apply any case-level label condition."""
     rules = normalize_label_plane_rules(rules)
     # Root identity and placement share sample indices. Only placement uses
     # smoothing; root selection continues to use the unsmoothed geometry.
@@ -273,6 +274,17 @@ def generate_label_planes(paths, segmentation_labels, label_map, rules, *,
             if value in resolved_labels:
                 raise ValueError(f"Multiple plane rules resolve to segmentation label {value}")
             resolved_labels.add(value)
+        condition = rule.get("when_labels_present")
+        condition_applied = None
+        if condition and rule["plane_count"] > 0 and value in present:
+            required = [(label_map or {}).get(label) for label in condition["labels"]]
+            condition_applied = all(label is not None and (
+                int(label) in present or (
+                    source_segmentation is not None and np.any(source_segmentation == int(label))
+                )
+            ) for label in required)
+            if condition_applied:
+                rule = dict(rule, plane_count=condition["plane_count"], placements=condition["placements"])
         placement_paths = smooth_paths
         label_candidates, label_topology_candidates = candidates, topology_candidates
         label_topology_paths = topology_paths
@@ -297,6 +309,8 @@ def generate_label_planes(paths, segmentation_labels, label_map, rules, *,
               "requested_plane_count": 0, "actual_plane_count": 0,
               "rule": dict(rule), "candidates": options, "topology_candidates": topology_options,
               "status": "label_absent"}
+        if condition_applied is not None:
+            qc["label_presence_condition_applied"] = condition_applied
         labels_qc.append(qc)
         if rule["plane_count"] == 0:
             qc.update(status="disabled", reason="disabled_by_plane_config")

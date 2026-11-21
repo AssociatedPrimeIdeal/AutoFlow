@@ -21,10 +21,8 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "label_longest",
-          "scope": "label",
+          "anchor": "mpa_connected_trunk",
           "position": "random",
-          "fraction_reference": "flow_end",
           "fraction_range": [
             0.1,
             0.9
@@ -248,7 +246,9 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "straight_label_trunk",
+          "anchor": "label_branch",
+          "scope": "label",
+          "path_selection": "hf_longest",
           "position": "random",
           "fraction_range": [
             0.1,
@@ -322,10 +322,7 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "flow_inlet_branch",
-          "scope": "label",
-          "inlet_selection": "terminal",
-          "path_selection": "longest",
+          "anchor": "ba_pca_fork_entry",
           "position": "random",
           "fraction_range": [
             0.1,
@@ -339,10 +336,7 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "flow_inlet_branch",
-          "scope": "label",
-          "inlet_selection": "terminal",
-          "path_selection": "longest",
+          "anchor": "ba_pca_fork_entry",
           "position": "random",
           "fraction_range": [
             0.1,

@@ -47,6 +47,16 @@ class LoaderCapabilities:
         )
 
 
+@dataclass(frozen=True)
+class WorkspaceAvailability:
+    has_input: bool
+    has_segmentation: bool
+    has_velocity: bool
+    has_wrapped_phase: bool
+    has_tke: bool
+    needs_dual_venc_reconstruction: bool
+
+
 @dataclass
 class BackgroundPhaseCorrectionConfig:
     enabled: bool = True
@@ -125,6 +135,7 @@ class PhaseUnwrappingConfig:
     # loaded.  Selecting ``method`` is now the sole user-facing opt-in.
     enabled: bool = False
     method: str = "none"
+    dv_target: str = "hv"
     mask_source: str = "auto"
     device: str = "auto"
     tfc: bool = True
@@ -138,6 +149,7 @@ class PhaseUnwrappingConfig:
     def to_dict(self):
         return {
             "method": str(self.method),
+            "dv_target": str(self.dv_target),
             "mask_source": str(self.mask_source),
             "device": str(self.device),
             "tfc": bool(self.tfc),
@@ -170,6 +182,7 @@ class PhaseUnwrappingConfig:
         return PhaseUnwrappingConfig(
             enabled=bool(payload.get("enabled", False)),
             method=method,
+            dv_target=str(payload.get("dv_target", "hv")).lower(),
             mask_source=mask_source,
             device=str(payload.get("device", "auto") or "auto"),
             tfc=bool(payload.get("tfc", True)),
@@ -286,10 +299,16 @@ class LoadedCase:
     capabilities: LoaderCapabilities = field(default_factory=LoaderCapabilities)
     flow_low: Optional[np.ndarray] = None
     flow_high: Optional[np.ndarray] = None
+    joint_magnitude: Dict[str, np.ndarray] = field(default_factory=dict)
 
     @property
     def segmask(self):
         return self.segmentation
+
+    @property
+    def grid(self):
+        from .grid import GridSpec
+        return GridSpec.axis_aligned(self.mag.shape[:3], self.resolution, self.origin)
 
 
 @dataclass

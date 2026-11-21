@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AutoFlow Review QC</title>
+<style>
+:root{color-scheme:light;--paper:#f3f6fa;--white:#fff;--text:#182b3d;--muted:#566b7e;--line:#dce5ee;--blue:#145eab;--navy:#102437;--light:#e9f3ff;--red:#aa303b;--orange:#895117;--teal:#167b77;font:14px/1.45 system-ui,"Segoe UI",sans-serif}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--paper);color:var(--text)}button,select,input{font:inherit}button,select{color:inherit}button{cursor:pointer}button:focus-visible,select:focus-visible,input:focus-visible,canvas:focus-visible{outline:2px solid #398ce3;outline-offset:3px}button:disabled{cursor:default;opacity:.55}h1,h2,h3,p,figure{margin:0}h1{font-size:clamp(26px,3vw,37px);letter-spacing:-.045em;line-height:1.1}h2{font-size:16px;letter-spacing:-.012em}h3{font-size:14px}small,.small{font-size:12px;color:var(--muted)}strong{font-weight:650}.muted{color:var(--muted)}.tabrow,.topin,main{max-width:1440px;margin:auto}.top{background:var(--navy);color:#edf6ff}.topin{height:51px;padding:0 clamp(16px,4vw,56px);display:flex;align-items:center;gap:12px;font-weight:650}.brand{display:flex;align-items:center;gap:9px}.brandmark{width:17px;height:17px;border:2px solid #6ac7ed;border-radius:4px;transform:rotate(45deg);position:relative}.brandmark:after{content:"";position:absolute;inset:4px;border-radius:1px;background:#6ac7ed}.crumb{color:#b3c8da;font-weight:450;border-left:1px solid #496174;padding-left:12px}.head{background:var(--white);border-bottom:1px solid var(--line)}.identity{padding:25px clamp(16px,4vw,56px) 19px;display:flex;align-items:end;justify-content:space-between;gap:10px}.identity p{margin:4px 0 0}.case{font-size:12px;color:var(--muted);text-align:right;white-space:nowrap}.tabs{padding:0 clamp(16px,4vw,56px);display:flex;gap:23px}.tabs button{border:0;border-bottom:3px solid transparent;background:none;padding:11px 1px 10px;color:var(--muted);font-weight:650;white-space:nowrap}.tabs button[aria-selected=true]{color:var(--blue);border-color:var(--blue)}main{padding:22px clamp(16px,4vw,56px) 32px}.card{background:var(--white);border:1px solid var(--line);border-radius:10px;min-width:0;overflow:hidden}.bar{padding:13px 15px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.pad{padding:14px 15px}.inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.spaced{justify-content:space-between}.action,select{border:1px solid #cbd9e7;background:var(--white);padding:5px 9px;border-radius:6px;font-weight:600}.action:hover,select:hover{border-color:#70a4d6;background:#f1f7ff}.action.primary{color:var(--blue);background:#edf6ff;border-color:#c4dcf4}.issue{display:grid;grid-template-columns:78px minmax(0,1fr) auto;gap:14px;align-items:center;padding:18px 20px;border-top:1px solid var(--line)}.issue:first-of-type{border-top:0}.issue p{margin-top:4px}.issue .evidence{margin-top:6px;font-size:12px;color:var(--muted)}.status{padding:3px 7px;border-radius:5px;width:max-content;font-size:11px;font-weight:750;line-height:1.35}.error{background:#fce9ec;color:#a12533}.warning{background:#fff0dc;color:#844504}.missing{background:#e9eef3;color:#435a6e}
+.grid{display:grid;grid-template-columns:215px minmax(0,1fr) 262px;gap:14px;align-items:start}.stack{display:grid;gap:12px;min-width:0}.stage-group{padding:10px 11px 3px;color:var(--muted);font-size:11px;font-weight:650}.stage-group:first-child{padding-top:6px}.stage-list{padding:5px;max-height:480px;overflow:auto;scrollbar-width:thin;position:relative}.stage,.change,.pick{background:none;border:1px solid transparent;border-radius:6px;text-align:left;width:100%;padding:7px 8px;display:flex;align-items:center;justify-content:space-between;gap:6px;font-weight:550}.stage:hover,.change:hover,.pick:hover{background:#f0f5fa}.stage[aria-pressed=true],.change[aria-pressed=true],.pick[aria-pressed=true]{color:#15569a;background:#eaf4ff;border-color:#c8def6}.stage .dot{background:#b26624;width:6px;height:6px;border-radius:50%;flex:none}.compare{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:#31485a}.compare figcaption{padding:7px 12px;color:#ebf4fc;background:#172c40;display:flex;justify-content:space-between;gap:5px;font-size:12px}.compare figcaption span{color:#bbd0e4}.viewport{background:#0e1e2e;position:relative;overflow:hidden}.viewport canvas{display:block;width:100%;height:clamp(245px,34vw,475px);touch-action:none;cursor:grab}.viewport canvas:active{cursor:grabbing}.compare .viewport canvas{height:clamp(220px,27vw,363px)}.keys{display:flex;gap:13px;flex-wrap:wrap;color:var(--muted);font-size:12px}.key:before{content:"";display:inline-block;width:13px;height:3px;vertical-align:middle;margin-right:5px;border-radius:2px;background:var(--swatch)}.sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.change{font-size:12px}.change em{font-style:normal;color:var(--muted)}.change-detail{margin-top:11px;padding-top:11px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}.change-detail strong{color:var(--text)}.controls{display:grid;gap:7px}.controls label,.check{display:flex;align-items:center;gap:7px;font-size:13px;cursor:pointer}.controls input,.check input{margin:0;accent-color:var(--blue)}.planes{border-top:1px solid var(--line);margin:13px -15px -10px;padding:10px 7px 3px}.planes h3{padding:0 8px 5px}.pick{font-size:12px;justify-content:flex-start}.pick span{font-weight:700;font-variant-numeric:tabular-nums}.phase{display:flex;align-items:center;gap:10px;padding:10px 13px;border-top:1px solid var(--line)}input[type=range]{flex:1;min-width:45px;accent-color:var(--blue)}output{min-width:48px;text-align:right;font-variant-numeric:tabular-nums}.scale{position:absolute;left:12px;bottom:11px;background:#162b41f0;border:1px solid #3c5a72;border-radius:6px;padding:7px 8px;color:#edf7ff;font-size:11px;pointer-events:none}.scale i{display:block;height:5px;width:122px;margin:4px 0 2px;background:linear-gradient(90deg,#306bac,#31babb,#fbd25c,#fa6870);border-radius:3px}.scale div{display:flex;justify-content:space-between}.scale section+section{margin-top:7px}.scale .tke i{background:linear-gradient(90deg,#594b9d,#a27cf7,#ffd2f5)}.plane-tools{display:flex;gap:5px;flex-wrap:wrap}.plane-tools select{max-width:100%;font-size:12px}.plane-tools label{font-size:12px}.slice{display:block;width:100%;height:185px;background:#18232e;border-radius:6px;margin-top:8px}.mini{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:11px 0 9px}.mini div{border:1px solid var(--line);border-radius:6px;padding:6px 7px}.mini strong{display:block;font-size:15px;font-variant-numeric:tabular-nums}.flow{width:100%;display:block;height:92px;cursor:crosshair}.volumes{display:grid;grid-template-columns:auto 1fr;gap:4px 8px;margin:7px 0 0;font-size:12px}.volumes dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}.plane-note{padding-top:8px;color:#844504;font-size:12px}.stage-foot{border-top:1px solid var(--line);padding:9px 12px}
+@media(max-width:1060px){.grid{grid-template-columns:175px minmax(0,1fr) 232px;gap:9px}.grid .pad{padding:11px}.planes{margin-left:-11px;margin-right:-11px}.bar{padding:10px 11px}}
+@media(max-width:870px){.grid{grid-template-columns:175px minmax(0,1fr)}.grid>.inspector{grid-column:2}.viewport canvas{height:330px}}
+@media(max-width:575px){.identity{align-items:start}.case{white-space:normal}.tabs{gap:15px}.grid{grid-template-columns:1fr}.grid>.inspector{grid-column:1}.stage-list{max-height:155px;overflow:auto}.issue{grid-template-columns:1fr auto;gap:7px;padding:13px}.issue>.status{grid-column:1/-1}.issue .action{font-size:12px}.compare .viewport canvas{height:205px}.viewport canvas{height:290px}}
+
+.controls label:has(input:disabled){color:var(--muted);cursor:default}.layer-note{color:var(--muted);font-size:11px;margin:-5px 0 1px 20px}.change span{overflow-wrap:anywhere}.slice{width:min(100%,188px);height:auto;aspect-ratio:1;margin-inline:auto}.loading{min-height:100px;padding:15px}.planes{max-height:330px;overflow:auto}.stage-list{scrollbar-color:#afc4d8 #edf3f8}.plane-tools{align-items:flex-start;column-gap:11px}.plane-tools select{width:100%}.inspector .pad{padding-top:10px}.focus-change{font-size:12px;margin-top:10px}.inspector #measure{font-size:12px}.inspector #waveTitle{font-size:13px}
+.corr-tools{justify-content:flex-start}.corr-tools label{display:inline-flex;align-items:center;gap:5px}.corr-tools output{min-width:85px;text-align:left}.corr-tools input{width:100px}#changes{max-height:350px;overflow:auto}.issue .evidence{overflow-wrap:anywhere}.viewport{background:radial-gradient(circle at 50% 44%,#233b53,#0d1b2a 85%)}.viewport canvas.qc-gpu{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.viewport canvas.qc-foreground{position:relative}#layerLoad{position:absolute;bottom:0;right:0;padding:4px 8px;color:#e2edfa;background:#102030cd;z-index:2;pointer-events:none}</style>
+<style>
+.identity p{overflow-wrap:anywhere}
+.print-report{margin-top:6px}
+.source-evidence{margin-top:14px}
+.source-evidence summary{padding:10px 14px;cursor:pointer;font-weight:650}
+.source-evidence .panel{border:1px solid var(--line);border-radius:8px;margin-top:12px;padding:10px 12px}
+.source-evidence .panel-heading{margin-bottom:8px}
+.source-evidence .table-wrap{overflow:auto}
+.source-evidence table{border-collapse:collapse;width:100%;font-size:13px}
+.source-evidence th,.source-evidence td{padding:5px 9px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+.source-evidence td small{display:block}
+.source-evidence pre{max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.source-evidence img,.source-evidence video{max-width:min(100%,640px)}
+@media print{body{background:white}.top,.tabs,.print-report,.card button,.corr-tools,.stage-foot,.phase{display:none!important}main{padding:6mm}.source-evidence{break-inside:auto}}
+</style>
+</head>
+<body>
+<header class="top"><div class="topin"><span class="brand"><i class="brandmark" aria-hidden="true"></i>AutoFlow</span><span class="crumb">Review QC</span></div></header>
+<div class="head"><div class="tabrow">
+<div class="identity"><div><h1>Case quality review</h1><p class="muted">{{CASE_TITLE}}</p></div><div class="case">{{CASE_META}}<br><button class="action print-report" id="printReport" type="button">Print / Save PDF</button></div></div>
+<nav class="tabs" role="tablist" aria-label="Quality review">
+<button id="tab-overview" role="tab" aria-selected="true" aria-controls="overview">Overview</button>
+<button id="tab-processing" role="tab" aria-selected="false" aria-controls="processing" tabindex="-1">Processing</button>
+<button id="tab-review" role="tab" aria-selected="false" aria-controls="review" tabindex="-1">3D Review</button>
+</nav></div></div>
+<main>
+<section id="overview" role="tabpanel" aria-labelledby="tab-overview">
+<div class="card">
+<div class="bar"><h2>Needs review</h2><span class="small" id="issueCount"></span></div><div id="issueList"></div></div></section>
+<section id="processing" role="tabpanel" aria-labelledby="tab-processing" hidden>
+<div class="grid">
+<aside class="card"><div class="bar"><h2>Processing steps</h2></div><div class="stage-list" id="stageList"></div></aside>
+<div class="card">
+<div class="bar"><h2 id="stageTitle"></h2><div class="inline"><button class="action" id="resetSteps">Reset view</button></div></div>
+<div id="corrTools" class="bar corr-tools" hidden><label>View <select id="corrAxis"><option value="2">Axial</option><option value="1">Coronal</option><option value="0">Sagittal</option></select></label><label class="sr" for="corrMode">Projection</label><select id="corrMode"><option value="slice">Slice</option><option value="mip">MIP</option></select><label>Phase <select id="corrPhase"></select></label><label id="slicePosition">Slice <input id="corrSlice" type="range"><output id="corrPosition"></output></label></div><div class="compare">
+<figure><figcaption><strong>Before</strong><span id="beforeCount"></span></figcaption><div class="viewport"><canvas id="before" tabindex="0" aria-label="Stage input geometry"></canvas></div></figure>
+<figure><figcaption><strong>After</strong><span id="afterCount"></span></figcaption><div class="viewport"><canvas id="after" tabindex="0" aria-label="Stage output geometry"></canvas></div></figure>
+</div>
+<div class="stage-foot keys" id="stageLegend"></div>
+<div id="stageFooter" class="stage-foot inline spaced"><label class="check"><input type="checkbox" id="showChanges" checked> Highlight changes</label><span class="small">Drag to rotate · Shift-drag to pan · Scroll to zoom</span></div>
+</div>
+<aside class="card inspector">
+<div class="bar"><h2 id="changeTitle">Decisions</h2><span class="small" id="changeCount"></span></div>
+<div class="pad"><div id="changes"></div><div id="decisionListEnd"></div><div class="change-detail" id="changeDetail"></div><button class="action focus-change" id="focusChange" hidden>Focus segment</button></div>
+</aside>
+</div>
+</section>
+<section id="review" role="tabpanel" aria-labelledby="tab-review" hidden>
+<div class="grid">
+<aside class="card">
+<div class="bar"><h2>Browser</h2></div>
+<div class="pad">
+<div id="layers" class="controls">
+<label><input type="checkbox" data-layer="mask" checked> Segmentation mask</label>
+<label><input type="checkbox" data-layer="center" checked> Final centerline</label>
+<label><input type="checkbox" data-layer="planes" checked> Measurement planes</label>
+<label><input type="checkbox" data-layer="streams"> Streamlines</label>
+<label><input type="checkbox" data-layer="paths"> Pathlines</label>
+<label><input type="checkbox" data-layer="tke"> TKE</label>
+<label><input type="checkbox" data-layer="wss"> WSS</label>
+</div>
+<div class="planes" id="planeBrowser"><h3>Planes</h3></div>
+</div>
+</aside>
+<div class="card">
+<div class="bar"><h2>3D view</h2><button class="action" id="resetScene">Reset view</button></div>
+<div class="viewport"><canvas id="scene" tabindex="0" aria-label="Interactive case anatomy. Select a plane here or from the Browser."></canvas><div class="scale" id="scale" hidden></div><p id="layerLoad" class="small" hidden role="status"></p></div>
+<div class="phase"><button class="action" id="play" aria-label="Play cardiac cycle">Play</button><label for="phase">Phase</label><input id="phase" type="range" min="0" value="0"><output id="phaseNumber" for="phase"></output></div>
+<div class="stage-foot small">Drag to rotate · Shift-drag to pan · Scroll to zoom · Click a plane to inspect</div>
+</div>
+<aside class="card inspector" aria-label="Plane inspection">
+<div class="bar"><h2 id="planeTitle">Measurement planes</h2><button id="toggleSlice" class="action" aria-expanded="true" aria-controls="sliceGroup">Hide 2D</button></div>
+<div class="pad" id="planeInspector">
+<div class="small" id="planeName"></div>
+<div class="plane-note" id="planeNote" hidden></div>
+<div id="sliceGroup">
+<div class="plane-tools" style="margin-top:8px"><label class="sr" for="imageMode">Slice background</label><select id="imageMode"><option value="image">PC-MRA</option><option value="support">Support only</option></select><label class="check"><input type="checkbox" id="contour" checked> Contour</label><label class="check"><input type="checkbox" id="excluded" checked> Excluded support</label></div>
+<canvas id="slice" class="slice" width="216" height="185" role="img" aria-label="Oblique slice through the selected plane"></canvas>
+<div class="small" id="sliceUnit" style="margin-top:4px"></div>
+</div>
+<div class="mini" id="readings"></div>
+<div id="waveControls" class="inline spaced"><h3 id="waveTitle">Flow waveform</h3><select id="measure" aria-label="Waveform measurement"></select></div><svg id="wave" class="flow" viewBox="0 0 220 92" role="img" aria-label="Selected measurement across the available cardiac phases. Click to select a phase."></svg>
+<dl class="volumes" id="volumes"></dl>
+</div></aside>
+</div>
+</section>
+{{SOURCE_EVIDENCE}}
+<noscript><p class="pad">Enable JavaScript for interactive review. Source evidence remains readable.</p></noscript>
+</main>

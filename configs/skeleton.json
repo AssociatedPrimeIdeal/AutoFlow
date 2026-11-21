@@ -1,9 +1,7 @@
 {
   "geometry_spacing_mm": 1.0,
   "remove_small_cc": true,
-  "special_handling": "three_pass_merge",
   "special_merge_radius_mm": 1.5,
-  "separate_special_label_contacts": true,
   "special_contact_labels": [
     "BCT",
     "LCarotid",
@@ -20,6 +18,10 @@
   "graph_connectivity": 26,
   "cycle_flow_threshold": 0.25,
   "cycle_preserve_connectivity": true,
+  "loop_path_cleanup_enabled": true,
+  "loop_path_excluded_labels": ["PCA", "MCA", "ACA", "BA"],
+  "loop_path_flow_threshold": 0.60,
+  "loop_path_preserve_label_contacts": false,
   "junction_cluster_enabled": true,
   "junction_cluster_max_extent_voxels": 0.0,
   "junction_cluster_min_cycle_rank": 2,

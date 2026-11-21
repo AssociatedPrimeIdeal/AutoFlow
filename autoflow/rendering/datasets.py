@@ -29,7 +29,7 @@ def tke_display_mesh(workspace, t):
     # painting the vessel's outermost cells.
     spacing = np.asarray(workspace.resolution, dtype=float)
     grid = pv.ImageData(dimensions=np.array(volume.shape) + 2, spacing=spacing,
-                        origin=np.asarray(workspace.origin) - (1.0 if workspace.segmentation_labels_1mm is not None else 0.5) * spacing)
+                        origin=np.asarray(workspace.origin) - spacing)
     grid.point_data['TKE'] = np.pad(np.where(mask & np.isfinite(volume), volume, 0.0), 1).ravel(order='F')
     return grid
 
@@ -120,8 +120,7 @@ def noise_display_points(workspace, max_points=40000, *, phase=None):
     if indices.size > max_points:
         indices = np.sort(np.random.default_rng(0).choice(indices, max_points, replace=False))
     voxels = np.column_stack(np.unravel_index(indices, rejected.shape))
-    offset = 0.0 if workspace.segmentation_labels_1mm is not None else 0.5
-    points = np.asarray(workspace.origin) + (voxels + offset) * np.asarray(workspace.resolution)
+    points = np.asarray(workspace.origin) + voxels * np.asarray(workspace.resolution)
     cloud = pv.PolyData(points)
     cloud.point_data['Noise mask'] = values.reshape(-1)[indices]
     return cloud
@@ -135,6 +134,27 @@ _METRIC_FIELDS = {
     "q_criterion_volume": ("q_criterion_array", "Q-Criterion", "vortex_support_mask"),
     "swirling_strength_volume": ("swirling_strength_array", "Swirling Strength", "vortex_support_mask"),
 }
+
+
+def metric_display_source_key(workspace, data_key):
+    """Identify the values, support and geometry needed by one metric layer."""
+    from .style import configured_metric_style, render_style_settings
+
+    ws = workspace
+    derived = ws.derived
+    if data_key == "wss_surface_live":
+        field = tuple(id(surface) for surface in derived.wss_surfaces)
+    else:
+        field_name, _, support_name = _METRIC_FIELDS[data_key]
+        field = (id(getattr(derived, field_name)), id(getattr(derived, support_name, None)) if support_name else None)
+    mode = configured_metric_style(ws, data_key).get("mode")
+    if data_key == "tke_volume":
+        field += (id(derived.tke_volume),)
+        if mode == "volume":
+            return (mode, field, id(ws.segmask_binary), id(ws.segmask_3d), ws.segmentation.revision)
+    return (field, id(ws.segmask_binary), id(ws.segmask_labels), id(ws.segmask_labels_3d),
+            id(ws.segmask_3d), ws.segmentation.revision,
+            repr(render_style_settings(ws).get("metric_surface", {})))
 
 
 def _display_phase(array, t):
@@ -184,8 +204,6 @@ def metric_display_mesh(workspace, data_key, t):
            **render_style_settings(workspace).get("metric_surface", {})}
     spacing = np.asarray(workspace.resolution, float)
     origin = np.asarray(workspace.origin, float)
-    is_fine = getattr(workspace, "segmentation_labels_1mm", None) is not None
-    offset = 0. if is_fine else .5
     native_mask = getattr(workspace, "segmask_binary", None)
     native_mask = None if native_mask is None else _display_phase(native_mask, t).astype(bool)
     native_labels = getattr(workspace, "segmask_labels", None)
@@ -213,19 +231,16 @@ def metric_display_mesh(workspace, data_key, t):
         if native_mask is not None:
             support &= native_mask
 
-    geometry_labels = getattr(workspace, "segmentation_analysis_labels_3d", None)
-    fine_geometry = geometry_labels is not None
-    if geometry_labels is None:
-        geometry_labels = getattr(workspace, "segmask_labels_3d", None)
+    geometry_labels = getattr(workspace, "segmask_labels_3d", None)
     if geometry_labels is None:
         geometry_labels = getattr(workspace, "segmask_3d", None)
     temporal_geometry = geometry_labels is None
     if geometry_labels is None:
         geometry_labels = native_mask if native_mask is not None else support
-    if geometry_labels is None or not np.any(geometry_labels):
+    if geometry_labels is None:
         return None
-    geometry_spacing = np.asarray(workspace.segmentation_spacing if fine_geometry else spacing, float)
-    geometry_origin = origin-.5*geometry_spacing if fine_geometry else origin
+    geometry_spacing = spacing
+    geometry_origin = origin - .5 * spacing
     revision = int(getattr(getattr(workspace, "segmentation", None), "revision", 0))
     key = (id(geometry_labels), int(t) if temporal_geometry else -1, revision, tuple(geometry_spacing), tuple(origin),
            int(cfg["surface_smoothing_iterations"]), int(cfg["surface_taubin_iterations"]))
@@ -259,36 +274,60 @@ def metric_display_mesh(workspace, data_key, t):
             np.divide((np.nan_to_num(samples)*weights).sum(axis=1), denominator,
                       out=values, where=available)
     elif np.any(support):
-        sigma = float(cfg["smoothing_sigma"])
-        smooth_weight = gaussian_filter(support.astype(np.float32), sigma)
-        filtered = gaussian_filter(np.where(support, volume, 0.).astype(np.float32), sigma)
-        filtered /= np.maximum(smooth_weight, 1e-6)
+        sigma = max(0.0, float(cfg["smoothing_sigma"]))
+        # Only supported voxels are sampled below. Include the Gaussian's
+        # full finite support so original image-edge reflection is preserved.
+        from scipy.ndimage import find_objects
+        occupied_box = find_objects(support, max_label=1)[0]
+        radius = int(4.0 * sigma + 0.5)
+        box = tuple(slice(max(0, part.start - radius), min(size, part.stop + radius))
+                    for part, size in zip(occupied_box, support.shape))
+        local_support = support[box]
+        smooth_weight = gaussian_filter(local_support.astype(np.float32), sigma)
+        local_field = gaussian_filter(np.where(local_support, volume[box], 0.).astype(np.float32), sigma)
+        filtered = np.empty(volume.shape, np.float32)
+        np.divide(local_field, np.maximum(smooth_weight, 1e-6), out=filtered[box])
         lumen = native_mask if native_mask is not None else support
-        if native_labels is None or native_labels.shape != volume.shape:
-            native_labels = np.ones(volume.shape, np.uint8)
-        occupied = np.argwhere(lumen)
-        if len(occupied):
-            _, nearest = cKDTree((occupied+offset)*spacing+origin).query(
-                surface.points, workers=4 if surface.n_points >= 8192 else 1)
-            surface_labels = native_labels[tuple(occupied[nearest].T)]
-            # Scan the native volume once, then group only supported cells.
-            # Re-scanning XYZ for every anatomical label dominates cold play.
-            support_coordinates = np.argwhere(support)
-            support_labels = native_labels[tuple(support_coordinates.T)]
-            for label in np.unique(surface_labels):
-                target = np.flatnonzero(surface_labels == label)
-                coordinates = support_coordinates[support_labels == label]
-                if not len(coordinates):
-                    continue
-                k = min(4, len(coordinates))
-                dist, indices = cKDTree((coordinates+offset)*spacing+origin).query(
-                    surface.points[target], k=k, workers=4 if len(target) >= 8192 else 1)
-                if k == 1:
-                    dist, indices = dist[:, None], indices[:, None]
-                weights = 1./np.maximum(dist, .03)**2
-                samples = filtered[tuple(coordinates[indices].transpose(2, 0, 1))]
-                available = dist[:, 0] <= max_distance
-                values[target[available]] = ((samples*weights).sum(axis=1)/weights.sum(axis=1))[available]
+        cache = getattr(workspace, "_cycle_projection_cache", None)
+        stamp = None
+        projection = None
+        if cache is not None:
+            stamp = (key, int(t), max_distance, support.shape, np.packbits(support).tobytes())
+            projection = cache.get(stamp)
+        if projection is None:
+            projection = []
+            if native_labels is None or native_labels.shape != volume.shape:
+                native_labels = np.broadcast_to(np.uint8(1), volume.shape)
+            occupied = np.argwhere(lumen)
+            if len(occupied):
+                _, nearest = cKDTree(occupied*spacing+origin).query(
+                    surface.points, workers=4 if surface.n_points >= 8192 else 1)
+                surface_labels = native_labels[tuple(occupied[nearest].T)]
+                # Scan the native volume once, then group only supported cells.
+                # Re-scanning XYZ for every anatomical label dominates cold play.
+                support_coordinates = np.argwhere(support)
+                support_labels = native_labels[tuple(support_coordinates.T)]
+                for label in np.unique(surface_labels):
+                    target = np.flatnonzero(surface_labels == label)
+                    coordinates = support_coordinates[support_labels == label]
+                    if not len(coordinates):
+                        continue
+                    k = min(4, len(coordinates))
+                    dist, indices = cKDTree(coordinates*spacing+origin).query(
+                        surface.points[target], k=k, workers=4 if len(target) >= 8192 else 1)
+                    if k == 1:
+                        dist, indices = dist[:, None], indices[:, None]
+                    weights = 1./np.maximum(dist, .03)**2
+                    available = dist[:, 0] <= max_distance
+                    sample_ids = np.ravel_multi_index(coordinates[indices[available]].transpose(2, 0, 1), volume.shape)
+                    projection.append((target[available], sample_ids, weights[available]))
+            if cache is not None:
+                size = len(stamp[-1]) + sum(arr.nbytes for entry in projection for arr in entry)
+                if cache.get("bytes", 0) + size <= 128 * 1024**2:
+                    cache[stamp] = projection
+                    cache["bytes"] = cache.get("bytes", 0) + size
+        for target, indices, weights in projection:
+            values[target] = (filtered.ravel()[indices] * weights).sum(axis=1) / weights.sum(axis=1)
     result = surface.copy(deep=True)
     operator = None
     if cfg["scalar_smoothing_iterations"] and np.any(np.isfinite(values)):

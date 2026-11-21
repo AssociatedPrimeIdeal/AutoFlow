@@ -6,6 +6,7 @@ from vtkmodules.vtkInteractionWidgets import vtkHandleWidget, vtkPointHandleRepr
 
 from ..core.models import ObjectKind
 from ..rendering.content import ScalarContentSource
+from ..rendering.style import pcmra_colormap
 
 
 def content_data_key(content):
@@ -57,13 +58,15 @@ class ContentRenderingMixin:
         cfg["plane_index"] = plane_index
         obj = next((obj for obj in self.workspace.scene_objects.values() if obj.data_key == key), None)
         if obj is None:
+            cmap = pcmra_colormap(self.workspace) if key == "pcmra_volume" else style["cmap"]
             uid = self.workspace.add_object(name=f"{title} · 3D Volume", kind=ObjectKind.AUX,
                                             data_key=key, visible=True, opacity=0.85,
-                                            scalars=title, cmap=style["cmap"], dynamic=True)
+                                            scalars=title, cmap=cmap, dynamic=True)
             obj = self.workspace.scene_objects[uid]
         obj.visible = True
         obj.scalars = title
-        self.invalidate_cache(key)
+        if not self.prepare_render_cycles([obj], retry=True):
+            return None
         self.readd_object(obj, refresh_scalar_bar=False)
         self.select_content_render(obj.uid)
         getattr(self, "request_render", self.plotter.render)()
@@ -76,7 +79,6 @@ class ContentRenderingMixin:
         self.content_render_settings(obj.data_key).update(settings)
         if "cmap" in settings:
             obj.cmap = settings["cmap"]
-        self._render_cycles.pop(obj.data_key, None)
         self._clear_content_widgets()
         self.readd_object(obj, refresh_scalar_bar=False)
         self._sync_content_widgets()
@@ -90,7 +92,7 @@ class ContentRenderingMixin:
         shape = np.asarray(grid.dimensions, dtype=int) - 2
         spacing = np.asarray(self.workspace.resolution, dtype=float)
         origin = np.asarray(self.workspace.origin, dtype=float)
-        center = origin + (0.5 + np.asarray(cfg["positions"]) * np.maximum(shape - 1, 0)) * spacing
+        center = origin + np.asarray(cfg["positions"]) * np.maximum(shape - 1, 0) * spacing
         name = grid.active_scalars_name
         dims = tuple(grid.dimensions)
         values = np.asarray(grid.point_data[name]).reshape(dims, order="F")
@@ -153,11 +155,8 @@ class ContentRenderingMixin:
             if style.get("clim") is not None:
                 grid.field_data["Content display range"] = style["clim"]
             return grid
-        signature = ""
-        if cfg["content"] == 27 and cfg.get("plane_index") is not None:
-            idx = cfg["plane_index"]
-            signature = f"_plane_{idx}_{tuple(self.workspace.planes[idx].normal)}"
-        grid = self._cached(key + signature, self.workspace.current_t, build)
+        source = self._content_source.frame_source_key(cfg["content"], cfg.get("plane_index"))
+        grid = self._cached(key, (self.workspace.current_t, source), build)
         return self._content_slice_dataset(key, grid)
 
     def select_content_render(self, uid):
@@ -184,8 +183,7 @@ class ContentRenderingMixin:
         if shape is None:
             return None
         spacing = np.asarray(self.workspace.resolution, dtype=float)
-        offset = 0.0 if self.workspace.segmentation_labels_1mm is not None else 0.5
-        lower = np.asarray(self.workspace.origin, dtype=float) + offset * spacing
+        lower = np.asarray(self.workspace.origin, dtype=float)
         span = np.maximum(np.asarray(shape) - 1, 0) * spacing
         return lower, span
 
@@ -290,8 +288,9 @@ class ContentRenderingMixin:
             return
         cfg = self.content_render_settings(obj.data_key)
         cfg["positions"][axis] = float(np.clip(fraction, 0.0, 1.0))
-        self._render_cycles.pop(obj.data_key, None)
-        if not self._content_widget_dragging:
+        if self._content_widget_dragging:
+            self._render_cycles.pop(obj.data_key, None)
+        else:
             self.prepare_render_cycles([obj])
         self._update_dynamic_object(obj)
         self._position_content_widgets(obj)

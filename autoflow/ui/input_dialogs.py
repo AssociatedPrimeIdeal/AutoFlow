@@ -2,6 +2,7 @@
 
 from .theme import SemanticButtonBox
 from PySide6 import QtCore, QtWidgets
+from ..algorithms.data.discovery import summarize_h5_preview
 
 
 class H5CaseSelectDialog(QtWidgets.QDialog):
@@ -17,12 +18,6 @@ class H5CaseSelectDialog(QtWidgets.QDialog):
     def _build_ui(self):
         layout = QtWidgets.QVBoxLayout(self)
 
-        intro = QtWidgets.QLabel(
-            "Select the H5 data-group path to load when one file contains multiple supported cases."
-        )
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
-
         splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         layout.addWidget(splitter, 1)
 
@@ -37,6 +32,8 @@ class H5CaseSelectDialog(QtWidgets.QDialog):
         form = QtWidgets.QFormLayout(info_group)
         self.label_case_info = QtWidgets.QLabel("-")
         self.label_case_info.setWordWrap(True)
+        self.label_case_info.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self.label_case_info.setTextFormat(QtCore.Qt.PlainText)
         self.label_case_group = QtWidgets.QLabel("-")
         self.label_case_output = QtWidgets.QLabel("-")
         form.addRow("Case", self.label_case_info)
@@ -66,7 +63,7 @@ class H5CaseSelectDialog(QtWidgets.QDialog):
             return
         case = self._cases[row]
         self._selected_case = case
-        self.label_case_info.setText(case.display_name or case.input_path)
+        self.label_case_info.setText(summarize_h5_preview(case.metadata))
         self.label_case_group.setText(str(case.source_group or "<root>"))
         self.label_case_output.setText(case.output_name or case.input_path)
 
@@ -76,6 +73,10 @@ class H5CaseSelectDialog(QtWidgets.QDialog):
     def accept(self):
         if self._selected_case is None:
             QtWidgets.QMessageBox.warning(self, "No Case Selected", "Select an H5 case before continuing.")
+            return
+        errors = self._selected_case.metadata.get("preview", {}).get("errors", [])
+        if errors:
+            QtWidgets.QMessageBox.warning(self, "Invalid input", "\n".join(errors))
             return
         super().accept()
 

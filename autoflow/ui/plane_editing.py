@@ -3,7 +3,6 @@
 from .theme import semantic_button
 from .theme import SemanticButtonBox
 import copy
-import re
 
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -11,9 +10,14 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..core.models import ObjectKind, PlaneData
 from ..core.plane_state import (invalidate_planes, metric_validity, mutation_snapshot,
     plane_signature, refresh_plane_consistency, selected_metric, stamp_metric, workspace_signature)
-from ..algorithms.paths import _project_point_to_path
-from ..plane_io import make_manual_plane
+from ..algorithms.paths import (_path_cumulative_distance, _path_point_at_distance,
+    _path_tangent_from_segment, _project_point_to_path)
+from ..plane_io import assign_plane_names, make_manual_plane, set_contour_plane_name
 from .plane_tasks import PlaneCalculationQueue
+
+
+_FREE_PLANE_NORMAL = (0.0, 0.0, 1.0)
+_DEFAULT_NORMAL_OFFSET_MM = 15.0
 
 
 def _basis(normal):
@@ -73,6 +77,7 @@ class PlaneEditingMixin:
 
     def _initialize_plane_transactions(self):
         self._plane_edit_session = None
+        self._plane_preview_result = None
         self._plane_draft_undo, self._plane_draft_redo = [], []
         self._plane_gesture_before = None
         self._plane_undo_stack = QtGui.QUndoStack(self)
@@ -84,10 +89,111 @@ class PlaneEditingMixin:
         self._plane_preview_timer.setSingleShot(True)
         self._plane_preview_timer.setInterval(30)
         self._plane_preview_timer.timeout.connect(self._preview_plane_geometry)
+        self._plane_flow_timer = QtCore.QTimer(self)
+        self._plane_flow_timer.setSingleShot(True)
+        self._plane_flow_timer.setInterval(120)
+        self._plane_flow_timer.timeout.connect(self._calculate_draft_plane_flow)
+
+    def _plane_display_metric(self, index):
+        """Keep draft readings in the GUI, outside committed/exported metrics."""
+        session = self._plane_edit_session
+        if session is not None and session['index'] == int(index):
+            result = self._plane_preview_result
+            plane = self.workspace.planes[int(index)]
+            if (result and result['metric'] and result['signature'] == plane_signature(plane)
+                    and result['input_signature'] == workspace_signature(self.workspace, include_analysis=False)):
+                return dict(result['metric'], _preview=True)
+            return None
+        return selected_metric(self.workspace, index)
+
+    def _queue_draft_plane_flow(self, *, immediate=False):
+        if self._plane_edit_session is None:
+            return
+        self._plane_preview_result = None
+        if self._plane_gesture_before is not None:
+            self._plane_flow_timer.stop()
+        else:
+            self._plane_flow_timer.start(0 if immediate else 120)
+        self.ortho_viewer._update_plane_metric_label()
+
+    def _calculate_draft_plane_flow(self):
+        session = self._plane_edit_session
+        if session is None or self._plane_gesture_before is not None:
+            return
+        index = session['index']
+        plane = self.workspace.planes[index]
+        self._schedule_plane_calculation(index, auto_contour=self._draft_needs_auto_contour(plane, session),
+                                         preview=True, name_from_contour=session['kind'] == 'add')
+        self.ortho_viewer._update_plane_metric_label()
+
+    def _draft_needs_auto_contour(self, plane, session):
+        from ..core.plane_state import requires_manual_contour, has_manual_contour
+        from ..algorithms.geometry_grid import measurement_segmentation
+        geometry = measurement_segmentation(self.workspace)
+        if geometry.binary is None or session.get('auto_contour_initialized'):
+            return False
+        missing = any(str(t) not in plane.roi_edit_operations for t in range(self.workspace.time_count()))
+        return bool(session.get('geometry_changed') or requires_manual_contour(plane)
+                    and (not has_manual_contour(plane) or missing))
+
+    def _record_plane_roi_draft(self):
+        if self._plane_edit_session is None:
+            return False
+        plane = self.workspace.planes[self._plane_edit_session['index']]
+        self._plane_draft_undo.append({'plane': copy.deepcopy(plane),
+            'u': copy.deepcopy(self._plane_axis_u), 'v': copy.deepcopy(self._plane_axis_v)})
+        self._plane_draft_redo.clear()
+        return True
+
+    def _plane_roi_preview_changed(self, index):
+        if self._plane_edit_session is None or self._plane_edit_session['index'] != int(index):
+            return
+        self.ortho_viewer.refresh_plane_contours()
+        self._queue_draft_plane_flow()
+        self._refresh_plane_edit_controls()
+
+    def _toggle_plane_contour_tool(self, checked):
+        viewer = self.ortho_viewer
+        index = viewer._selected_plane_idx
+        if not checked:
+            viewer._roi_transaction = None
+            viewer._stop_plane_roi_editor()
+            viewer.set_plane_rotation_enabled(self._plane_edit_enabled)
+            self._refresh_plane_edit_controls()
+            return
+        if index is None or not 0 <= int(index) < len(self.workspace.planes):
+            return
+        if self._plane_edit_session is None:
+            self._activate_plane_drag_widgets(int(index))
+        if self._plane_edit_session is None or self._plane_edit_session['index'] != int(index):
+            return
+        plane = self.workspace.planes[int(index)]
+        viewer._plane_browse_offsets = dict.fromkeys(viewer._plane_browse_offsets, 0.0)
+        viewer._roi_transaction = (plane, copy.deepcopy(viewer._snapshot_plane_roi(plane)))
+        viewer._roi_edit_frame = int(self.workspace.current_t)
+        viewer._roi_scope_base = copy.deepcopy(plane.roi_edit_operations)
+        viewer._plane_roi_workspace = self.workspace
+        viewer._plane_roi_planes = tuple(self.workspace.planes)
+        blocker = QtCore.QSignalBlocker(viewer.btn_edit_contour)
+        viewer.btn_edit_contour.setChecked(True)
+        del blocker
+        viewer.set_plane_rotation_enabled(False)
+        viewer.roi_edit_tools.show()
+        viewer.btn_undo_plane_roi.hide()
+        viewer.btn_redo_plane_roi.hide()
+        viewer.roi_edit_tools.layout().addWidget(viewer.btn_reset_plane_roi, 0, 0, 1, 3)
+        viewer.btn_apply_plane_roi.hide()
+        viewer.btn_cancel_plane_roi.hide()
+        for name, view in viewer.slice_views.items():
+            view.set_contour_editing(name == 'axial')
+        viewer._edit_boundary = viewer._current_edit_boundary()
+        viewer._edit_boundary_ready = True
+        self._refresh_plane_edit_controls()
 
     def _build_plane_transaction_controls(self, layout, *, source_layout=None, actions_layout=None):
         self.combo_plane_add_source = QtWidgets.QComboBox()
-        self.combo_plane_add_source.addItems(["At cursor", "On selected path"])
+        self.combo_plane_add_source.addItems(["At cursor", "On selected path", "After previous plane"])
+        self.combo_plane_add_source.setCurrentIndex(2)
         (source_layout if source_layout is not None else layout).addWidget(self.combo_plane_add_source)
         self.plane_edit_tools = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(self.plane_edit_tools)
@@ -122,7 +228,7 @@ class PlaneEditingMixin:
                 row_layout.addWidget(spin)
             form.addRow(caption, row)
             bind_help(form, row, "Local physical centre coordinates in millimetres, ordered LR/AP/FH." if target is self.plane_center_controls
-                      else "Plane normal direction in LR/AP/FH. A non-zero vector is normalised on Apply.")
+                      else "Plane normal direction in LR/AP/FH. A non-zero vector is normalised on Done.")
         self.check_plane_path_locked = QtWidgets.QCheckBox("Locked to path")
         self.check_plane_path_locked.toggled.connect(self._plane_path_lock_changed)
         self.spin_plane_distance = QtWidgets.QDoubleSpinBox()
@@ -200,7 +306,12 @@ class PlaneEditingMixin:
         self._plane_edit_session = {"kind": kind, "index": index, "before": before,
                                     "original": original, "had_metrics": bool(original.metrics),
                                     "path_locked": kind == "add" and original.path_index >= 0}
+        self._plane_preview_result = None
         self._plane_draft_undo, self._plane_draft_redo = [], []
+        from ..algorithms.geometry_grid import measurement_segmentation
+        blocker = QtCore.QSignalBlocker(self.ortho_viewer.check_roi_all_frames)
+        self.ortho_viewer.check_roi_all_frames.setChecked(measurement_segmentation(self.workspace).binary is None)
+        del blocker
         return True
 
     def _add_plane_at_coordinates(self):
@@ -234,7 +345,8 @@ class PlaneEditingMixin:
             nonlocal plane
             try:
                 plane = make_manual_plane(ws, [field.value() for field in fields],
-                                          coordinate_system="world" if frame.currentIndex() else "local")
+                                          coordinate_system="world" if frame.currentIndex() else "local",
+                                          normal=_FREE_PLANE_NORMAL)
             except ValueError as exc:
                 QtWidgets.QMessageBox.warning(dialog, "Add Plane at Coordinates", str(exc))
                 return
@@ -247,12 +359,185 @@ class PlaneEditingMixin:
             self._add_manual_plane(initial_plane=plane)
             self._sync_context_panels()
 
+    def _open_3d_path_context_menu(self, uid, index, position):
+        if self._edit_mode is not None or self._plane_edit_enabled:
+            return
+        previous = getattr(self, "_path_context_menu", None)
+        if previous is not None:
+            previous.close()
+            previous.deleteLater()
+        menu = QtWidgets.QMenu(self)
+        self._path_context_menu = menu
+        menu.addAction("Generate Planes…", lambda: self._generate_planes_on_path(uid, index))
+        menu.popup(position)
+
+    def _generate_planes_on_path(self, uid, index):
+        if self._edit_mode is not None or self._plane_edit_session is not None:
+            return
+        if self._pipeline_running_guard("generating planes") or self._autoseg_running_guard("generating planes"):
+            return
+        ws = self.workspace
+        obj = ws.scene_objects.get(uid)
+        paths = ws.centerline_paths_smooth or ws.centerline_paths
+        if not ws.data_loaded or obj is None or not 0 <= index < len(paths):
+            return
+        source = paths[index]
+        path = np.asarray(source, dtype=float).reshape(-1, 3)
+        if len(path) < 2 or not np.all(np.isfinite(path)):
+            self.statusBar().showMessage("The selected path has no usable centerline.", 6000)
+            return
+        steps = np.linalg.norm(np.diff(path, axis=0), axis=1)
+        path = path[np.r_[True, steps > 1e-12]]
+        length = float(_path_cumulative_distance(path)[-1])
+        if not np.isfinite(length) or length <= 0:
+            self.statusBar().showMessage("The selected path needs a positive arc length.", 6000)
+            return
+
+        distances = self._ask_path_plane_layout(path, length)
+        paths = ws.centerline_paths_smooth or ws.centerline_paths
+        if (distances is None or self.workspace is not ws or ws.scene_objects.get(uid) is not obj
+                or index >= len(paths) or paths[index] is not source):
+            return
+        if self._pipeline_running_guard("generating planes") or self._autoseg_running_guard("generating planes"):
+            return
+
+        planes = []
+        for distance in distances:
+            center, segment, _, _ = _path_point_at_distance(path, distance)
+            normal, _, _, _ = _path_tangent_from_segment(path, segment)
+            if not np.any(normal):
+                tangent = path[segment + 1] - path[segment]
+                normal = tangent / np.linalg.norm(tangent)
+            planes.append(PlaneData(center=center, normal=normal, label=index + 1,
+                                    path_index=index, distance=float(distance), group_name=obj.group_name,
+                                    placement={"geometry_source": "manual"}))
+        before = mutation_snapshot(ws)
+        first_index = len(ws.planes)
+        ws.planes.extend(planes)
+        group = ws.multilabel_groups.get(obj.group_name)
+        if group is not None:
+            group_planes = group.setdefault("planes", [])
+            if not group_planes:
+                group["plane_index_offset"] = first_index
+            group_planes.extend(planes)
+        invalidate_planes(ws, [plane.plane_id for plane in planes], "Planes added to path")
+        refresh_plane_consistency(ws)
+        self._last_quality_report = None
+        self._sync_plane_scene(before["planes"])
+        self._plane_undo_stack.push(_PlaneCommand(self, before, mutation_snapshot(ws), "Generate planes on path"))
+        self._refresh_browser()
+        self._select_view_plane(self._find_uid_by_indexed_data_key("plane", first_index))
+        self._persist_plane_outputs(include_pixelwise=False)
+        self.statusBar().showMessage(f"Added {len(planes)} planes to the selected path.", 6000)
+
+    def _ask_path_plane_layout(self, path, length):
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("Generate Planes on Path")
+        form = QtWidgets.QFormLayout(dialog)
+        form.setSizeConstraint(QtWidgets.QLayout.SetFixedSize)
+        count = QtWidgets.QSpinBox()
+        count.setRange(1, 1000)
+        count.setValue(3)
+        form.addRow("Plane count", count)
+
+        advanced_toggle = QtWidgets.QToolButton()
+        advanced_toggle.setText("Advanced Parameters")
+        advanced_toggle.setCheckable(True)
+        advanced_toggle.setArrowType(QtCore.Qt.RightArrow)
+        advanced_toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        form.addRow(advanced_toggle)
+        advanced = QtWidgets.QWidget()
+        advanced_form = QtWidgets.QFormLayout(advanced)
+        advanced_form.setContentsMargins(0, 0, 0, 0)
+        advanced_form.addRow("Path length", QtWidgets.QLabel(f"{length:.3f} mm"))
+        form.addRow(advanced)
+        advanced.hide()
+
+        mode = QtWidgets.QComboBox()
+        mode.addItems(["Even spacing", "Fixed spacing"])
+        advanced_form.addRow("Placement", mode)
+
+        def distance_field(label, value):
+            field = QtWidgets.QDoubleSpinBox()
+            field.setDecimals(3)
+            field.setRange(0, length)
+            field.setValue(value)
+            field.setSuffix(" mm")
+            advanced_form.addRow(label, field)
+            return field
+
+        start = distance_field("Start margin", length * 0.1)
+        end = distance_field("End margin", length * 0.1)
+        for field, point in ((start, path[0]), (end, path[-1])):
+            coords = ", ".join(f"{value:.2f}" for value in point)
+            field.setToolTip(f"Path endpoint in local LR / AP / FH (mm)\n{coords}")
+        spacing = distance_field("Spacing", 0)
+        summary = QtWidgets.QLabel()
+        summary.setWordWrap(True)
+        form.addRow(summary)
+        buttons = SemanticButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        generate = buttons.button(QtWidgets.QDialogButtonBox.Ok)
+        generate.setText("Generate")
+        form.addRow(buttons)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        closed_path = np.linalg.norm(path[-1] - path[0]) <= 1e-12
+        distances = None
+
+        def update_layout():
+            nonlocal distances
+            n = count.value()
+            lo, hi = start.value(), length - end.value()
+            fixed = mode.currentIndex() == 1 and n > 1
+            spacing.setReadOnly(not fixed)
+            spacing.setEnabled(n > 1)
+            if not fixed and n > 1:
+                with QtCore.QSignalBlocker(spacing):
+                    spacing.setValue(max(0, (hi - lo) / (n - 1)))
+            distances = None
+            message = ""
+            if hi <= lo:
+                message = "The margins must leave a positive length."
+            elif n == 1:
+                distances = np.array([(lo + hi) * 0.5])
+                if advanced_toggle.isChecked():
+                    message = f"Plane at {distances[0]:.3f} mm from the start."
+            else:
+                last = lo + (n - 1) * spacing.value() if fixed else hi
+                if fixed and spacing.value() <= 0:
+                    message = "Enter a positive spacing."
+                elif last > hi + 1e-9:
+                    message = "The planes do not fit. Reduce the count, spacing, or margins."
+                elif closed_path and lo <= 1e-12 and last >= length - 1e-12:
+                    message = "Leave a margin at either end of the closed path."
+                else:
+                    distances = np.linspace(lo, min(hi, last), num=n)
+                    if fixed and advanced_toggle.isChecked():
+                        message = f"Actual end margin: {length - distances[-1]:.3f} mm."
+            summary.setText(message)
+            summary.setVisible(bool(message))
+            generate.setEnabled(distances is not None)
+
+        def toggle_advanced(expanded):
+            advanced_toggle.setArrowType(QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow)
+            advanced.setVisible(expanded)
+            update_layout()
+
+        advanced_toggle.toggled.connect(toggle_advanced)
+        for field in (count, start, end, spacing):
+            field.valueChanged.connect(update_layout)
+        mode.currentIndexChanged.connect(update_layout)
+        update_layout()
+        count.setFocus()
+        count.selectAll()
+        return distances if dialog.exec() == QtWidgets.QDialog.Accepted else None
+
     def _add_manual_plane(self, *, initial_plane=None):
         if getattr(self, "_edit_mode", None) is not None:
             self.statusBar().showMessage("Finish the geometry edit first.", 4000)
             return
         if self._plane_edit_session is not None:
-            self.statusBar().showMessage("Apply or cancel the current plane draft first.", 6000)
+            self.statusBar().showMessage("Finish or cancel the current plane first.", 6000)
             return
         if self._pipeline_running_guard("adding a plane") or self._autoseg_running_guard("adding a plane"):
             return
@@ -263,7 +548,22 @@ class PlaneEditingMixin:
         before = mutation_snapshot(ws)
         center = np.asarray(ws.ortho_cursor, dtype=float) * np.asarray(ws.resolution, dtype=float)
         plane = initial_plane if initial_plane is not None else PlaneData(
-            center=center, normal=np.array([1., 0., 0.]), label=0, path_index=-1)
+            center=center, normal=np.array(_FREE_PLANE_NORMAL), label=0, path_index=-1)
+        source = self.combo_plane_add_source.currentIndex()
+        if initial_plane is None and source == 2 and ws.planes:
+            selected = int(self._selected_plane_index)
+            previous = ws.planes[selected if 0 <= selected < len(ws.planes) else -1]
+            normal = np.asarray(previous.normal, float).copy()
+            normal /= np.linalg.norm(normal)
+            step = self._next_plane_offset()
+            plane = PlaneData(center=np.asarray(previous.center, float)+step*normal, normal=normal,
+                label=previous.label, segmentation_label=previous.segmentation_label,
+                path_index=previous.path_index, group_name=previous.group_name)
+            if previous.placement.get('reverse_forward'):
+                plane.placement['reverse_forward'] = True
+            paths = ws.centerline_paths_smooth or ws.centerline_paths
+            if 0 <= plane.path_index < len(paths):
+                plane.distance = float(_project_point_to_path(paths[plane.path_index], plane.center)[3])
         if initial_plane is None and self.combo_plane_add_source.currentIndex() == 1:
             paths = ws.centerline_paths_smooth or ws.centerline_paths
             index = int(ws.selected_path_index)
@@ -283,16 +583,29 @@ class PlaneEditingMixin:
             plane = PlaneData(center=center, normal=normal/np.linalg.norm(normal), label=index+1,
                               path_index=index, distance=distance, group_name=group)
         plane.placement["contour_source"] = "manual"
+        assign_plane_names(ws)
         ws.planes.append(plane)
+        set_contour_plane_name(ws, plane, 0)
         ws.derived.plane_metrics = [dict(p.metrics or {}) for p in ws.planes]
         self._start_plane_session(len(ws.planes)-1, "add", before)
+        self._plane_edit_session['path_locked'] = initial_plane is None and source == 1
         self._sync_plane_scene(before["planes"])
         self._selected_plane_index = len(ws.planes)-1
         self._activate_plane_drag_widgets(self._selected_plane_index)
         self._refresh_browser()
         self._select_browser_item_by_uid(self._find_uid_by_indexed_data_key("plane", self._selected_plane_index))
         self._refresh_selection_info()
-        self.log("New plane preview. Apply to save, or Cancel / Esc to discard.")
+        self.ortho_viewer.focus_new_plane()
+        self._queue_draft_plane_flow(immediate=True)
+        self.log("New plane: flow measurements update while editing. Done fixes and saves the plane.")
+
+    def _next_plane_offset(self):
+        settings = self.workspace.render_settings.get('plane_editing') or {}
+        try:
+            value = float(settings.get('normal_offset_mm', _DEFAULT_NORMAL_OFFSET_MM))
+        except (TypeError, ValueError):
+            return _DEFAULT_NORMAL_OFFSET_MM
+        return value if np.isfinite(value) and value > 0 else _DEFAULT_NORMAL_OFFSET_MM
 
     def _activate_plane_drag_widgets(self, plane_idx):
         if getattr(self, "_edit_mode", None) is not None:
@@ -301,10 +614,11 @@ class PlaneEditingMixin:
         index = int(plane_idx)
         if not 0 <= index < len(self.workspace.planes):
             return
+        self._selected_plane_index = index
         if self._plane_edit_session is None:
             self._start_plane_session(index)
         elif self._plane_edit_session["index"] != index:
-            self.log("Apply or cancel the current plane draft first.")
+            self.log("Choose Done or cancel the current plane draft first.")
             return
         self._plane_internal_setup = True
         try:
@@ -322,6 +636,7 @@ class PlaneEditingMixin:
             self._plane_handles.set_mode("move")
         self.ortho_viewer.set_plane_rotation_enabled(self._plane_edit_enabled)
         self._preview_plane_geometry()
+        self._queue_draft_plane_flow()
         if not self._plane_edit_enabled:
             self._cancel_plane_edit()
 
@@ -345,7 +660,8 @@ class PlaneEditingMixin:
             if not self._plane_edit_session:
                 self._toggle_selected_plane_edit()
         elif self._plane_edit_session:
-            self._finalize_plane_drag(self._plane_edit_session["index"])
+            # Only Done commits an edit; a tool toggle never fixes a draft.
+            self.check_plane_unlocked.setChecked(True)
         self._refresh_plane_edit_controls()
 
     def _step_plane_from_2d(self, name, delta):
@@ -431,7 +747,7 @@ class PlaneEditingMixin:
             return False
         state = self._plane_gesture_before
         index = self._plane_edit_session["index"]
-        self.workspace.planes[index] = state["plane"]
+        self.workspace.planes[index].__dict__.update(copy.deepcopy(vars(state['plane'])))
         self._plane_axis_u, self._plane_axis_v = state["u"], state["v"]
         self._plane_gesture_before = None
         viewer._plane_gesture_active = False
@@ -446,6 +762,7 @@ class PlaneEditingMixin:
         self._plane_preview_timer.stop()
         self._preview_plane_geometry()
         self._refresh_plane_edit_controls()
+        self._queue_draft_plane_flow()
         return True
 
     def _snap_plane_to_path(self):
@@ -484,9 +801,14 @@ class PlaneEditingMixin:
                 self._activate_plane_drag_widgets(int(self._selected_plane_index))
 
     def _begin_plane_gesture(self):
+        if self.ortho_viewer._roi_transaction is not None:
+            self._toggle_plane_contour_tool(False)
         if self._play_timer.isActive():
             self._on_pause()
         if self._plane_edit_session:
+            self._plane_flow_timer.stop()
+            index = self._plane_edit_session['index']
+            self._plane_jobs.cancel_plane(self.workspace.planes[index].plane_id)
             self.ortho_viewer._plane_gesture_active = True
             self.scene.set_interaction_preview(True, render=False)
             self._plane_gesture_before = {"plane": copy.deepcopy(self.workspace.planes[self._plane_edit_session["index"]]),
@@ -505,9 +827,29 @@ class PlaneEditingMixin:
         self._preview_plane_geometry()
         self._refresh_plane_edit_controls()
         self.scene.request_render()
+        self._queue_draft_plane_flow(immediate=True)
 
     def _update_plane_from_drag(self, plane_idx, center=None, normal=None):
+        plane = self.workspace.planes[int(plane_idx)]
+        before = (np.asarray(plane.center).copy(), np.asarray(plane.normal).copy())
         self._legacy_update_plane_from_drag(plane_idx, center=center, normal=normal)
+        if self._plane_edit_session and (not np.array_equal(before[0], plane.center)
+                                        or not np.array_equal(before[1], plane.normal)):
+            # Contours describe a physical cut. Clear them as soon as the cut
+            # changes, so a later contour stroke belongs to the new geometry.
+            plane.roi_polygon_uv_mm = []
+            plane.roi_edit_operations = {}
+            self._plane_edit_session['geometry_changed'] = True
+            self._plane_edit_session['auto_contour_initialized'] = False
+            self._plane_preview_result = None
+            viewer = self.ortho_viewer
+            viewer._contour_display_override = None
+            viewer._edit_boundary = None
+            viewer._edit_boundary_ready = False
+            for group in ('plane_region', 'plane_content', 'plane_contours', 'plane_roi_history'):
+                viewer._cache.pop(group, None)
+            if self._plane_gesture_before is None:
+                self._plane_flow_timer.start()
         self._sync_plane_numeric_controls()
         if self._plane_edit_session and not self._plane_preview_timer.isActive():
             self._plane_preview_timer.start()
@@ -524,7 +866,7 @@ class PlaneEditingMixin:
                 return  # Keep the slice image fixed under the center drag; reslice on release.
             self.ortho_viewer._draft_plane_basis = (self._plane_axis_u.copy(), self._plane_axis_v.copy())
             self.ortho_viewer.set_selected_plane(self._plane_edit_session["index"], geometry_preview=True)
-            self.ortho_viewer.label_plane_metric.setText("Plane preview · Apply to update measurements")
+            self.ortho_viewer._update_plane_metric_label()
 
     def _apply_plane_numeric_controls(self):
         if not self._plane_edit_session:
@@ -579,46 +921,47 @@ class PlaneEditingMixin:
             return self._legacy_finalize_plane_drag(plane_idx)
         plane = self.workspace.planes[session["index"]]
         if not np.all(np.isfinite(plane.center)) or not np.all(np.isfinite(plane.normal)) or np.linalg.norm(plane.normal) <= 1e-12:
-            self.log("Enter finite coordinates and a non-zero plane normal before Apply.")
+            self.log("Enter finite coordinates and a non-zero plane normal before Done.")
             return
-        plane.normal = np.asarray(plane.normal) / np.linalg.norm(plane.normal)
+        magnitude = float(np.linalg.norm(plane.normal))
+        if not np.isclose(magnitude, 1., rtol=0, atol=1e-12):
+            plane.normal = np.asarray(plane.normal) / magnitude
         if self.workspace.flow_raw is not None:
             bounds = np.asarray(self.workspace.flow_raw.shape[:3])*np.asarray(self.workspace.resolution)
             if np.any(plane.center < 0) or np.any(plane.center > bounds):
-                self.log("Plane center is outside the loaded physical field of view. Move it inside before Apply.")
+                self.log("Plane center is outside the loaded physical field of view. Move it inside before Done.")
                 return
-        # Re-express attached manual UV contours in the final canonical basis.
-        # Continuous handle axes can differ when the reference-axis selector
-        # changes at a normal-component tie.
+        # ROI strokes are stored in the canonical plane basis even while the
+        # display uses continuously transported axes. Do not overwrite new
+        # strokes with the contours from the start of this edit.
         old = session["original"]
-        if self._plane_axis_u is not None and self._plane_axis_v is not None:
-            final_u, final_v = _basis(plane.normal)
-            matrix = np.array([[np.dot(self._plane_axis_u, final_u), np.dot(self._plane_axis_v, final_u)],
-                               [np.dot(self._plane_axis_u, final_v), np.dot(self._plane_axis_v, final_v)]])
-            def converted(points):
-                return (np.asarray(points, dtype=float).reshape(-1, 2) @ matrix.T).tolist() if points else []
-            plane.roi_polygon_uv_mm = converted(old.roi_polygon_uv_mm)
-            plane.roi_edit_operations = copy.deepcopy(old.roi_edit_operations)
-            for operations in plane.roi_edit_operations.values():
-                for operation in operations:
-                    if "polygon" in operation:
-                        operation["polygon"] = converted(operation["polygon"])
         geometry_changed = (not np.allclose(plane.center, old.center, rtol=0, atol=1e-10)
                             or not np.allclose(plane.normal, old.normal, rtol=0, atol=1e-10))
-        cleared_roi = geometry_changed and bool(plane.roi_polygon_uv_mm or plane.roi_edit_operations)
-        if geometry_changed:
-            # A different physical cut needs its own contour: use the mask
-            # when present, or ask for a new explicit contour without a mask.
-            plane.roi_polygon_uv_mm = []
-            plane.roi_edit_operations = {}
-        plane.placement.pop("_draft", None)
+        roi_changed = (plane.roi_polygon_uv_mm != old.roi_polygon_uv_mm
+                       or plane.roi_edit_operations != old.roi_edit_operations)
         changed = session["kind"] == "add" or plane_signature(plane) != plane_signature(old)
+        auto_contour = self._draft_needs_auto_contour(plane, session)
+        if session['kind'] == 'add' and auto_contour:
+            set_contour_plane_name(self.workspace, plane, 0)
+            self._update_plane_browser_name(session['index'])
+        preview = self._plane_display_metric(session['index'])
+        self._plane_flow_timer.stop()
+        self.ortho_viewer._roi_transaction = None
+        self.ortho_viewer._stop_plane_roi_editor()
+        for key in ('_draft', '_roi_draft'):
+            plane.placement.pop(key, None)
         self._legacy_clear_plane_drag_widgets()
         self._plane_preview_timer.stop()
         self._plane_edit_session = None
+        self._plane_preview_result = None
         if changed:
             plane.placement["manual_geometry"] = True
-            invalidate_planes(self.workspace, [plane.plane_id], "Plane geometry changed", geometry=True, roi=cleared_roi)
+            invalidate_planes(self.workspace, [plane.plane_id], "Plane edit completed",
+                              geometry=geometry_changed, roi=roi_changed)
+            if preview:
+                preview.pop('_preview', None)
+                plane.metrics = stamp_metric(plane, preview, session['index'])
+                self.workspace.derived.plane_metrics = [dict(p.metrics or {}) for p in self.workspace.planes]
             self._last_quality_report = None
             after = mutation_snapshot(self.workspace)
             self._plane_undo_stack.push(_PlaneCommand(self, session["before"], after,
@@ -627,31 +970,48 @@ class PlaneEditingMixin:
         if changed:
             self.ortho_viewer._contour_display_override = None
             self.ortho_viewer.refresh()
-        if calculate and (changed or selected_metric(self.workspace, session["index"]) is None):
-            self._schedule_plane_calculation(session["index"], auto_contour=changed and not bool(plane.roi_polygon_uv_mm or plane.roi_edit_operations))
+        if calculate:
+            self._schedule_plane_calculation(session["index"], auto_contour=auto_contour,
+                                             name_from_contour=session['kind'] == 'add')
         self._refresh_plane_edit_controls()
         self._refresh_selection_info()
         self.scene.request_render()
+        return True
 
     def _cancel_plane_edit(self):
         session = self._plane_edit_session
         if session is None:
             return
+        self._plane_flow_timer.stop()
+        self._plane_preview_result = None
+        self._plane_jobs.cancel_plane(self.workspace.planes[session['index']].plane_id)
+        self.ortho_viewer._roi_transaction = None
+        self.ortho_viewer._stop_plane_roi_editor()
         self._plane_preview_timer.stop()
         self._legacy_clear_plane_drag_widgets()
         self._plane_edit_session = None
-        self._restore_plane_snapshot(session["before"], persist=False)
+        # Other completed planes can finish their background summaries while
+        # this draft is open. Cancelling it must not roll those results back.
+        snapshot = dict(session['before'])
+        current = {p.plane_id: p for i, p in enumerate(self.workspace.planes) if i != session['index']}
+        snapshot['planes'] = [copy.deepcopy(current.get(p.plane_id, p)) for p in snapshot['planes']]
+        snapshot['metrics'] = [dict(p.metrics or {}) for p in snapshot['planes']]
+        self._restore_plane_snapshot(snapshot, persist=False, cancel_jobs=False)
         self.statusBar().showMessage("Plane draft discarded.", 5000)
 
-    def _restore_plane_snapshot(self, snapshot, persist=True):
+    def _restore_plane_snapshot(self, snapshot, persist=True, *, cancel_jobs=True):
         ws = self.workspace
         if snapshot.get("case_identity") != (id(ws), str(ws.paths.flow_path), ws.input_state.source_group):
             self.log("Plane undo belongs to another case and was discarded.")
             return
-        self._plane_jobs.cancel()
+        if cancel_jobs:
+            self._plane_jobs.cancel()
         previous = list(self.workspace.planes)
         same_input = snapshot["input_signature"] == workspace_signature(ws, include_analysis=False)
         ws.planes = copy.deepcopy(snapshot["planes"])
+        overrides = {plane.plane_id: plane.name for plane in previous}
+        for plane in ws.planes:
+            plane.name = overrides.get(plane.plane_id, plane.name)
         ws.derived.plane_metrics = copy.deepcopy(snapshot["metrics"])
         ws.derived.plane_qc = copy.deepcopy(snapshot["qc"])
         ws.derived.pwv_results = copy.deepcopy(snapshot["pwv"])
@@ -662,10 +1022,13 @@ class PlaneEditingMixin:
         ws.analysis_revision += 1
         if not same_input:
             invalidate_planes(ws, [p.plane_id for p in ws.planes], "Input changed since this undo snapshot")
-        by_id = {plane.plane_id: plane for plane in ws.planes}
+        indices = {plane.plane_id: index for index, plane in enumerate(ws.planes)}
         for key, ids in snapshot["group_plane_ids"].items():
             if key in ws.multilabel_groups:
-                ws.multilabel_groups[key]["planes"] = [by_id[uid] for uid in ids if uid in by_id]
+                group = ws.multilabel_groups[key]
+                members = [indices[uid] for uid in ids if uid in indices]
+                group["planes"] = [ws.planes[index] for index in members]
+                group["plane_index_offset"] = min(members, default=0)
         self._last_quality_report = None
         self._sync_plane_scene(previous)
         self._selected_plane_index = min(int(self._selected_plane_index), len(ws.planes)-1)
@@ -675,7 +1038,20 @@ class PlaneEditingMixin:
         if persist:
             self._persist_plane_outputs(include_pixelwise=False)
 
+    def _update_plane_browser_name(self, index):
+        uid = self._find_uid_by_indexed_data_key("plane", index)
+        obj = self.workspace.scene_objects.get(uid)
+        if obj is not None:
+            obj.name = self.workspace.planes[index].display_name
+            item = self._find_browser_item_by_uid(uid)
+            if item is not None:
+                blocker = QtCore.QSignalBlocker(self.tree_objects)
+                item.setText(0, obj.name)
+                item.setToolTip(0, obj.name)
+                del blocker
+
     def _sync_plane_scene(self, previous_planes):
+        assign_plane_names(self.workspace)
         ids = {i: plane.plane_id for i, plane in enumerate(previous_planes)}
         indices = {plane.plane_id: i for i, plane in enumerate(self.workspace.planes)}
         present = set()
@@ -689,14 +1065,13 @@ class PlaneEditingMixin:
                         continue
                     index = indices[uid]
                     obj.data_key = obj.data_key.rsplit("_", 1)[0] + "_" + str(index)
-                    if re.fullmatch(r"plane\s+\d+", obj.name):
-                        obj.name = f"plane {index}"
+                    obj.name = self.workspace.planes[index].display_name
                     self.scene.update_plane_geometry(obj.uid, render=False)
                     present.add(uid)
             for plane in self.workspace.planes:
                 if plane.plane_id not in present:
                     i = indices[plane.plane_id]
-                    self.workspace.add_object(name=f"plane {i}", kind=ObjectKind.PLANE,
+                    self.workspace.add_object(name=plane.display_name, kind=ObjectKind.PLANE,
                         data_key=self._plane_data_key("plane", i), group_name=plane.group_name,
                         visible=True, opacity=.75, color="yellow", line_width=2)
             self.scene.sync_from_workspace(rebuild_prefixes=())
@@ -717,19 +1092,26 @@ class PlaneEditingMixin:
             index = self._plane_edit_session["index"]
             target.append({"plane": copy.deepcopy(self.workspace.planes[index]), "u": copy.deepcopy(self._plane_axis_u), "v": copy.deepcopy(self._plane_axis_v)})
             state = source.pop()
-            self.workspace.planes[index] = state["plane"]
+            self.workspace.planes[index].__dict__.update(copy.deepcopy(vars(state['plane'])))
             self._plane_axis_u, self._plane_axis_v = state["u"], state["v"]
             self.scene.update_plane_geometry(self._find_uid_by_indexed_data_key("plane", index))
             self._position_plane_handles()
             self._sync_plane_numeric_controls()
             self._preview_plane_geometry()
             self._refresh_plane_edit_controls()
+            viewer = self.ortho_viewer
+            viewer._contour_display_override = None
+            viewer._edit_boundary = None
+            viewer._edit_boundary_ready = False
+            if viewer._roi_transaction is not None:
+                viewer._roi_scope_base = copy.deepcopy(self.workspace.planes[index].roi_edit_operations)
+                viewer.refresh_plane_contours()
+            self._queue_draft_plane_flow()
 
     def _commit_plane_edits_for_metrics(self):
         if self._plane_edit_session is not None:
-            self._finalize_plane_drag(self._plane_edit_session["index"], calculate=False)
-            if self._plane_edit_session is not None:
-                return False
+            self.statusBar().showMessage('Flow previews update automatically. Choose Done before calculating and saving all planes.', 6000)
+            return False
         self._suspend_plane_calculation = True
         try:
             self.ortho_viewer._apply_plane_roi()
@@ -738,7 +1120,7 @@ class PlaneEditingMixin:
         self._plane_jobs.cancel()
         return True
 
-    def _schedule_plane_calculation(self, index, *, auto_contour=False):
+    def _schedule_plane_calculation(self, index, *, auto_contour=False, preview=False, name_from_contour=False):
         ws = self.workspace
         if getattr(self, "_suspend_plane_calculation", False):
             return
@@ -750,17 +1132,28 @@ class PlaneEditingMixin:
         noise_signature = measurement_noise_signature(ws.mag_raw, ws.flow_raw, ws.measurement_noise_params,
             spacing=ws.resolution, venc=ws.venc)
         geometry = measurement_segmentation(ws, manual_planes=[plane])
+        if geometry.source == 'manual_contours':
+            from ..algorithms.geometry_grid import MeasurementSegmentation
+            canvas_key = (id(ws), id(ws.flow_raw), ws.flow_raw.shape[:4])
+            cached = getattr(self, '_plane_manual_canvas', None)
+            if cached is None or cached[0] != canvas_key:
+                cached = (canvas_key, np.broadcast_to(False, ws.flow_raw.shape[:4]))
+                self._plane_manual_canvas = cached
+            geometry = MeasurementSegmentation(cached[1], None, None, None,
+                np.asarray(ws.resolution), 'manual_contours')
         from ..core.plane_state import requires_manual_contour, has_manual_contour
         if auto_contour and geometry.binary is None:
             from ..algorithms.geometry_grid import MeasurementSegmentation
             geometry = MeasurementSegmentation(np.broadcast_to(False, ws.flow_raw.shape[:4]),
                 None, None, None, np.asarray(ws.resolution), 'manual_contours')
         if geometry.binary is None or (not auto_contour and requires_manual_contour(plane) and not has_manual_contour(plane)):
-            message = f"Plane {index}: draw a contour and Apply ROI to calculate measurements."
-            self.log(message)
+            message = f"Plane {index}: draw a contour to preview flow measurements."
+            if not preview:
+                self.log(message)
             self.statusBar().showMessage(message, 8000)
             return
-        payload = {"plane": copy.deepcopy(plane), "signature": plane_signature(plane), "auto_contour": auto_contour,
+        payload = {"plane": copy.deepcopy(plane), "signature": plane_signature(plane), "auto_contour": auto_contour, 'preview': preview,
+            "name_from_contour": name_from_contour,
             "input_signature": workspace_signature(ws, include_analysis=False),
             "data": {"flow": ws.flow_raw, "mag": ws.mag_raw, "pcmra": ws.pcmra_array, "mask": geometry.binary, "spacing": geometry.spacing.copy(),
                 "measurement_noise_config": ws.measurement_noise_params.to_dict(), "venc": np.asarray(ws.venc).copy(),
@@ -779,11 +1172,11 @@ class PlaneEditingMixin:
         if geometry.source == 'manual_contours':
             stale.update(("wss", "tke", "pressure"))
         for family, keys in (("wss", ("wss",)), ("tke", ("tke",)), ("pressure", ("pg", "pressure", "pressure_support"))):
-            if family in stale:
+            if preview or family in stale:
                 for key in keys:
                     payload["data"][key] = [] if key == "wss" else None
         self._plane_jobs.submit(payload)
-        self.statusBar().showMessage(f"Updating plane {index} measurements…")
+        self.statusBar().showMessage(f"Updating plane {index} {'flow preview' if preview else 'measurements'}…")
 
     @QtCore.Slot(object)
     def _plane_result_ready(self, result):
@@ -794,14 +1187,47 @@ class PlaneEditingMixin:
         index = next((i for i, p in enumerate(ws.planes) if p.plane_id == request["plane"].plane_id), None)
         if index is None or plane_signature(ws.planes[index]) != request["signature"]:
             return
-        if any(ws.planes[index].placement.get(key) for key in ('_draft', '_roi_draft')):
+        is_preview = bool(request.get('preview'))
+        if is_preview:
+            if self._plane_edit_session is None or self._plane_edit_session['index'] != index:
+                return
+            if request.get('auto_contour'):
+                self._plane_edit_session['auto_contour_initialized'] = True
+        elif any(ws.planes[index].placement.get(key) for key in ('_draft', '_roi_draft')):
             return
         if "measurement_noise_mask" in result:
             ws.measurement_noise_mask = result["measurement_noise_mask"]
             ws.measurement_noise_result = result["measurement_noise_result"]
             ws._measurement_noise_signature = request["data"].get("noise_signature")
+        if is_preview:
+            if request.get('auto_contour') and request.get('name_from_contour'):
+                set_contour_plane_name(ws, ws.planes[index], result.get('contour_label', 0))
+                self._update_plane_browser_name(index)
+            if request.get('auto_contour') and result['metric']:
+                ws.planes[index].roi_edit_operations = copy.deepcopy(request['plane'].roi_edit_operations)
+                ws.planes[index].placement['contour_source'] = 'automatic_lumen'
+                viewer = self.ortho_viewer
+                if viewer._roi_transaction is not None:
+                    viewer._roi_scope_base = copy.deepcopy(ws.planes[index].roi_edit_operations)
+                    viewer._edit_boundary_ready = False
+                for group in ('plane_region', 'plane_content', 'plane_contours', 'plane_roi_history'):
+                    viewer._cache.pop(group, None)
+                viewer.refresh_plane_contours()
+            self._plane_preview_result = dict(signature=plane_signature(ws.planes[index]),
+                input_signature=request['input_signature'], metric=result['metric'])
+            self._refresh_selection_info()
+            self._refresh_plane_curve_metric_options()
+            self._refresh_analysis_panel()
+            self.ortho_viewer._update_plane_metric_label()
+            contour_note = result.get('contour_note')
+            self.statusBar().showMessage(contour_note or f"Plane {index} flow preview updated.",
+                                         8000 if contour_note else 3000)
+            return
         if request.get('auto_contour') and result['metric']:
             before = mutation_snapshot(ws)
+            if request.get('name_from_contour'):
+                set_contour_plane_name(ws, ws.planes[index], result.get('contour_label', 0))
+                self._update_plane_browser_name(index)
             ws.planes[index].roi_edit_operations = copy.deepcopy(request['plane'].roi_edit_operations)
             ws.planes[index].placement['contour_source'] = 'automatic_lumen'
             invalidate_planes(ws, [ws.planes[index].plane_id], 'Automatic lumen contour', roi=True)
@@ -815,7 +1241,11 @@ class PlaneEditingMixin:
         self._last_quality_report = None
         self._persist_plane_outputs(include_pixelwise=False)
         self._refresh_selection_info()
-        self.ortho_viewer.refresh()
+        self._refresh_plane_curve_metric_options()
+        self._refresh_analysis_panel()
+        self.ortho_viewer._update_plane_metric_label()
+        if request.get('auto_contour'):
+            self.ortho_viewer.refresh_plane_contours()
         self.statusBar().showMessage(f"Plane {index} measurements updated.", 5000)
 
     def _recompute_dragged_plane_metrics(self, persist=False, frame_only=False):

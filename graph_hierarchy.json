@@ -129,10 +129,11 @@
       "undirected_cycle_rank": 0,
       "graph_connectivity": 26,
       "cycle_cleanup": {
-        "schema": "autoflow.flow_cycle_cleanup.v3",
+        "schema": "autoflow.flow_cycle_cleanup.v6",
+        "connectivity_scope": "full_physical_graph",
         "status": "unchanged",
         "algorithm": "flow_alignment_filter",
-        "sampling": "native_uniform_same_label",
+        "sampling": "native_centerline_nearest",
         "flow_threshold": 0.25,
         "preserve_connectivity": true,
         "stage": "before_terminal_pruning",
@@ -153,6 +154,7 @@
             "component_count": 1,
             "removed_path_count": 0,
             "rejected_path_count": 0,
+            "removed_component_count": 0,
             "cycle_rank_after": 0,
             "component_connectivity_preserved": true
           }
@@ -447,25 +449,23 @@
             "direction_confidence": 1.0,
             "flow_alignment": 1.0,
             "flow_threshold": 0.25,
-            "decision": "retained",
             "flow_evidence": {
               "flow_sign": 1,
               "flow_confidence": 1.0,
               "flow_alignment": 1.0,
               "flow_signal_available": true,
               "flow_direction_status": "reliable",
-              "weighting": "uniform",
+              "sampling": "native_centerline_nearest",
+              "weighting": "none",
               "min_spacing_mm": 2.0,
-              "radius_mm": 4.0,
               "numerator": 2640.0,
               "denominator": 2640.0,
               "valid_segment_phase_pairs": 88,
               "midpoint_count": 44,
-              "possible_segment_phase_pairs": 88,
-              "neighbors_min": 18,
-              "neighbors_max": 19,
-              "neighbors_mean": 18.681818181818183
+              "possible_segment_phase_pairs": 88
             },
+            "decision": "retained",
+            "evaluation_pass": 1,
             "reason": "flow_C_at_or_above_threshold"
           }
         ],
@@ -473,6 +473,8 @@
         "removed_edge_count": 0,
         "cross_label_candidate_edge_count": 0,
         "cross_label_removed_edge_count": 0,
+        "chain_build_count": 1,
+        "filter_pass_count": 0,
         "evaluated_path_count": 1,
         "candidate_count": 0,
         "flow_unavailable_path_count": 0,
@@ -481,19 +483,37 @@
         "component_connectivity_preserved": true,
         "label_component_connectivity_preserved": true,
         "label_presence_preserved": true,
+        "removed_component_count": 0,
+        "loop_path_cleanup": {
+          "schema": "autoflow.loop_path_cleanup.v1",
+          "status": "unchanged",
+          "stage": "after_flow_c_before_terminal_pruning",
+          "excluded_labels": [],
+          "flow_threshold": 0.6,
+          "preserve_label_contacts": false,
+          "cycle_rank_before": 0,
+          "cycle_rank_after": 0,
+          "removed_paths": [],
+          "retained_reasons": {}
+        },
         "mask_clip": {
-          "schema": "autoflow.graph_mask_clip.v1",
+          "schema": "autoflow.graph_mask_clip.v2",
+          "mask_source": "skeleton_working_mask",
           "input_edges": 44,
           "output_edges": 44,
           "changed_edges": 0,
           "outside_mm": 0.0,
+          "retained_outside_mm": 0.0,
           "records": [],
           "removed_isolated": 0,
+          "boundary_nodes": [],
           "status": "unchanged"
         },
         "terminal_records": [],
+        "terminal_rings_after_pruning": [],
         "lumen_cycle_opening": {
-          "schema": "autoflow.lumen_cycle_opening.v1",
+          "schema": "autoflow.lumen_cycle_opening.v2",
+          "min_area_fraction": 0.9,
           "status": "unchanged",
           "cycle_rank_before": 0,
           "cycle_rank_after": 0,
@@ -541,7 +561,8 @@
           "removed_edge_points_mm": []
         },
         "interface_port_policy": "preserve_external_ports_and_each_contact_patch",
-        "triangle_records": []
+        "triangle_records": [],
+        "terminal_rings": []
       }
     }
   ],

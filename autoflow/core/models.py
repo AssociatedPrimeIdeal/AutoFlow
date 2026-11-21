@@ -1,4 +1,5 @@
 import colorsys
+import hashlib
 import copy, json, uuid
 from dataclasses import dataclass, field
 from enum import Enum
@@ -7,6 +8,8 @@ import numpy as np
 from ..plane_rules import default_label_plane_rules, normalize_label_plane_rules, smoothing_options
 
 from ..case_types import BackgroundPhaseCorrectionConfig, PhaseUnwrappingConfig, NoiseRemovalConfig, MeasurementNoiseConfig, InputState, LoadedCase, LoaderCapabilities, normalize_dicom_backend
+from ..case_types import WorkspaceAvailability
+from ..label_volume import checked_labels, label_time_view, static_label_frame
 
 
 PATHLINE_CATEGORICAL_COLORS = (
@@ -42,6 +45,7 @@ class ObjectKind(Enum):
 
 
 class StepId(Enum):
+    SEGMENT_AND_BGC = "step_segment_and_bgc"
     BACKGROUND_CORRECTION = "step_background_correction"
     REMOVE_NOISE = "step_noise_removal"
     UNWRAP_PHASE = "step_unwrap_phase"
@@ -62,6 +66,7 @@ class StepId(Enum):
     @property
     def label(self):
         return {
+            StepId.SEGMENT_AND_BGC: "Segment & BGC",
             StepId.BACKGROUND_CORRECTION: "Background Correction",
             StepId.REMOVE_NOISE: "Noise Removal",
             StepId.UNWRAP_PHASE: "Unwrap Phase",
@@ -123,15 +128,21 @@ def validate_graph_connectivity(value):
     return int(value)
 
 
-def validate_cycle_cleanup_parameters(threshold, preserve_connectivity):
+def _validate_flow_c_threshold(threshold, name):
+    message = f"{name} must be finite and between 0 and 1"
     if isinstance(threshold, (bool, np.bool_)):
-        raise ValueError("cycle_flow_threshold must be finite and between 0 and 1")
+        raise ValueError(message)
     try:
         threshold = float(threshold)
     except (TypeError, ValueError):
-        raise ValueError("cycle_flow_threshold must be finite and between 0 and 1") from None
+        raise ValueError(message) from None
     if not np.isfinite(threshold) or not 0 <= threshold <= 1:
-        raise ValueError("cycle_flow_threshold must be finite and between 0 and 1")
+        raise ValueError(message)
+    return threshold
+
+
+def validate_cycle_cleanup_parameters(threshold, preserve_connectivity):
+    threshold = _validate_flow_c_threshold(threshold, "cycle_flow_threshold")
     if not isinstance(preserve_connectivity, (bool, np.bool_)):
         raise ValueError("cycle_preserve_connectivity must be a boolean")
     return threshold, bool(preserve_connectivity)
@@ -154,16 +165,29 @@ def validate_junction_cluster_parameters(enabled, max_extent_voxels, min_cycle_r
     return bool(enabled), extent, int(min_cycle_rank)
 
 
+DEFAULT_LOOP_PATH_EXCLUDED_LABELS = ("PCA", "MCA", "ACA", "BA")
+DEFAULT_LOOP_PATH_FLOW_THRESHOLD = 0.60
+
+
+def validate_loop_path_cleanup(enabled, excluded_labels, flow_threshold, preserve_label_contacts):
+    if not isinstance(enabled, (bool, np.bool_)):
+        raise ValueError("loop_path_cleanup_enabled must be a boolean")
+    if not isinstance(excluded_labels, (list, tuple)) or any(
+            not isinstance(label, str) or not label.strip() for label in excluded_labels):
+        raise ValueError("loop_path_excluded_labels must be an array of label names")
+    if flow_threshold is not None:
+        flow_threshold = _validate_flow_c_threshold(flow_threshold, "loop_path_flow_threshold")
+    if not isinstance(preserve_label_contacts, (bool, np.bool_)):
+        raise ValueError("loop_path_preserve_label_contacts must be a boolean")
+    names = list(dict.fromkeys(label.strip().upper() for label in excluded_labels))
+    return bool(enabled), names, flow_threshold, bool(preserve_label_contacts)
+
+
 @dataclass
 class SkeletonParams:
     geometry_spacing_mm: float = 1.0
     remove_small_cc: bool = True
-    # How a configured special-label group is prepared before skeletonization.
-    # ``three_pass_merge`` is the default experiment requested for the aortic
-    # branches; ``contact_surface`` retains the previous contact-cutting path.
-    special_handling: str = "three_pass_merge"
     special_merge_radius_mm: float = 1.5
-    separate_special_label_contacts: bool = True
     special_contact_labels: List[str] = field(default_factory=lambda: ["BCT", "LCarotid", "LSA", "HA", "SMA", "LRA", "RRA"])
     min_cc_volume_mm3: float = 50.0
     cc_filter_mode: str = "hybrid"
@@ -174,6 +198,10 @@ class SkeletonParams:
     graph_connectivity: int = 26
     cycle_flow_threshold: float = 0.25
     cycle_preserve_connectivity: bool = True
+    loop_path_cleanup_enabled: bool = True
+    loop_path_excluded_labels: List[str] = field(default_factory=lambda: list(DEFAULT_LOOP_PATH_EXCLUDED_LABELS))
+    loop_path_flow_threshold: Optional[float] = DEFAULT_LOOP_PATH_FLOW_THRESHOLD
+    loop_path_preserve_label_contacts: bool = False
     junction_cluster_enabled: bool = True
     junction_cluster_max_extent_voxels: float = 0.0
     junction_cluster_min_cycle_rank: int = 2
@@ -195,14 +223,15 @@ class SkeletonParams:
         if not np.isfinite(self.geometry_spacing_mm) or self.geometry_spacing_mm < 0:
             raise ValueError("geometry_spacing_mm must be finite and nonnegative; legacy values migrate to the shared 1-mm grid")
         threshold, preserve = validate_cycle_cleanup_parameters(self.cycle_flow_threshold, self.cycle_preserve_connectivity)
+        loop_enabled, loop_exclusions, loop_threshold, loop_preserve_contacts = validate_loop_path_cleanup(
+            self.loop_path_cleanup_enabled, self.loop_path_excluded_labels,
+            self.loop_path_flow_threshold, self.loop_path_preserve_label_contacts)
         junction_enabled, junction_extent, junction_rank = validate_junction_cluster_parameters(
             self.junction_cluster_enabled, self.junction_cluster_max_extent_voxels, self.junction_cluster_min_cycle_rank)
         return {
             "geometry_spacing_mm": float(self.geometry_spacing_mm),
             "remove_small_cc": self.remove_small_cc,
-            "special_handling": str(self.special_handling or "three_pass_merge"),
             "special_merge_radius_mm": float(self.special_merge_radius_mm),
-            "separate_special_label_contacts": self.separate_special_label_contacts,
             "special_contact_labels": [str(value) for value in self.special_contact_labels],
             "min_cc_volume_mm3": self.min_cc_volume_mm3,
             "cc_filter_mode": str(self.cc_filter_mode),
@@ -211,6 +240,10 @@ class SkeletonParams:
             "graph_connectivity": validate_graph_connectivity(self.graph_connectivity),
             "cycle_flow_threshold": threshold,
             "cycle_preserve_connectivity": preserve,
+            "loop_path_cleanup_enabled": loop_enabled,
+            "loop_path_excluded_labels": loop_exclusions,
+            "loop_path_flow_threshold": loop_threshold,
+            "loop_path_preserve_label_contacts": loop_preserve_contacts,
             "junction_cluster_enabled": junction_enabled,
             "junction_cluster_max_extent_voxels": junction_extent,
             "junction_cluster_min_cycle_rank": junction_rank,
@@ -266,40 +299,31 @@ class SkeletonParams:
             preprocess = cfg.get("preprocess", {})
             cfg["preprocess"] = copy.deepcopy(preprocess) if isinstance(preprocess, dict) else {}
             cfg["preprocess"].pop("radius_tree_policy", None)
+            for key in ("special_handling", "separate_special_label_contacts", "separate_label_contacts"):
+                cfg.pop(key, None)
+                cfg["preprocess"].pop(key, None)
             label_groups[str(group_name)] = cfg
         raw_special_labels = payload.get("special_contact_labels", ["BCT", "LCarotid", "LSA", "HA", "SMA", "LRA", "RRA"])
         if not isinstance(raw_special_labels, (list, tuple)):
             raw_special_labels = [raw_special_labels]
         special_labels = [str(value).strip() for value in raw_special_labels if str(value).strip()]
-        # Accept the pre-rename key when opening an older workspace/config.
-        separate_special = payload.get("separate_special_label_contacts", payload.get("separate_label_contacts", True))
-        raw_special_handling = str(payload.get("special_handling", "three_pass_merge") or "three_pass_merge").strip().lower().replace("-", "_")
-        special_handling_aliases = {
-            "three_pass": "three_pass_merge",
-            "three_pass_merge": "three_pass_merge",
-            "contact": "contact_surface",
-            "contact_surface": "contact_surface",
-        }
-        special_handling = special_handling_aliases.get(raw_special_handling)
-        if special_handling is None:
-            raise ValueError(
-                "special_handling must be one of 'three_pass_merge' or 'contact_surface', "
-                f"got {raw_special_handling!r}"
-            )
         threshold, preserve = validate_cycle_cleanup_parameters(payload.get("cycle_flow_threshold", .25),
                                                                payload.get("cycle_preserve_connectivity", True))
         junction_enabled, junction_extent, junction_rank = validate_junction_cluster_parameters(
             payload.get("junction_cluster_enabled", True), payload.get("junction_cluster_max_extent_voxels", 0.0),
             payload.get("junction_cluster_min_cycle_rank", 2))
+        loop_enabled, loop_exclusions, loop_threshold, loop_preserve_contacts = validate_loop_path_cleanup(
+            payload.get("loop_path_cleanup_enabled", True),
+            payload.get("loop_path_excluded_labels", DEFAULT_LOOP_PATH_EXCLUDED_LABELS),
+            payload.get("loop_path_flow_threshold", DEFAULT_LOOP_PATH_FLOW_THRESHOLD),
+            payload.get("loop_path_preserve_label_contacts", False))
         geometry_spacing = float(payload.get("geometry_spacing_mm", 1.0))
         if not np.isfinite(geometry_spacing) or geometry_spacing < 0:
             raise ValueError("geometry_spacing_mm must be finite and nonnegative; legacy values migrate to the shared 1-mm grid")
         return SkeletonParams(
             geometry_spacing_mm=1.0,
             remove_small_cc=bool(payload.get("remove_small_cc", True)),
-            special_handling=special_handling,
             special_merge_radius_mm=max(0.0, float(payload.get("special_merge_radius_mm", 1.5))),
-            separate_special_label_contacts=bool(separate_special),
             special_contact_labels=special_labels,
             min_cc_volume_mm3=float(payload.get("min_cc_volume_mm3", 50.0)),
             cc_filter_mode=str(payload.get("cc_filter_mode", "hybrid") or "hybrid"),
@@ -308,6 +332,10 @@ class SkeletonParams:
             graph_connectivity=validate_graph_connectivity(payload.get("graph_connectivity", 26)),
             cycle_flow_threshold=threshold,
             cycle_preserve_connectivity=preserve,
+            loop_path_cleanup_enabled=loop_enabled,
+            loop_path_excluded_labels=loop_exclusions,
+            loop_path_flow_threshold=loop_threshold,
+            loop_path_preserve_label_contacts=loop_preserve_contacts,
             junction_cluster_enabled=junction_enabled,
             junction_cluster_max_extent_voxels=junction_extent,
             junction_cluster_min_cycle_rank=junction_rank,
@@ -353,17 +381,18 @@ class SkeletonParams:
         cfg = self.label_groups.get(str(group_name), {})
         overrides = cfg.get("preprocess", {}) if isinstance(cfg.get("preprocess", {}), dict) else {}
         overrides = dict(overrides)
-        # Allow the special strategy to be written directly on a label-group
-        # entry as well as inside its general preprocess mapping.
+        # Accept group-specific overrides at either level.
         for key in (
-            "special_handling",
             "special_merge_radius_mm",
-            "separate_special_label_contacts",
             "special_contact_labels",
             "min_edge_points",
             "graph_connectivity",
             "cycle_flow_threshold",
             "cycle_preserve_connectivity",
+            "loop_path_cleanup_enabled",
+            "loop_path_excluded_labels",
+            "loop_path_flow_threshold",
+            "loop_path_preserve_label_contacts",
             "junction_cluster_enabled",
             "junction_cluster_max_extent_voxels",
             "junction_cluster_min_cycle_rank",
@@ -372,9 +401,7 @@ class SkeletonParams:
                 overrides[key] = cfg[key]
         params = SkeletonParams(
             remove_small_cc=self.remove_small_cc,
-            special_handling=self.special_handling,
             special_merge_radius_mm=self.special_merge_radius_mm,
-            separate_special_label_contacts=self.separate_special_label_contacts,
             special_contact_labels=list(self.special_contact_labels),
             min_cc_volume_mm3=self.min_cc_volume_mm3,
             cc_filter_mode=self.cc_filter_mode,
@@ -383,6 +410,10 @@ class SkeletonParams:
             graph_connectivity=self.graph_connectivity,
             cycle_flow_threshold=self.cycle_flow_threshold,
             cycle_preserve_connectivity=self.cycle_preserve_connectivity,
+            loop_path_cleanup_enabled=self.loop_path_cleanup_enabled,
+            loop_path_excluded_labels=list(self.loop_path_excluded_labels),
+            loop_path_flow_threshold=self.loop_path_flow_threshold,
+            loop_path_preserve_label_contacts=self.loop_path_preserve_label_contacts,
             junction_cluster_enabled=self.junction_cluster_enabled,
             junction_cluster_max_extent_voxels=self.junction_cluster_max_extent_voxels,
             junction_cluster_min_cycle_rank=self.junction_cluster_min_cycle_rank,
@@ -397,9 +428,7 @@ class SkeletonParams:
         )
         for key in [
             "remove_small_cc",
-            "special_handling",
             "special_merge_radius_mm",
-            "separate_special_label_contacts",
             "special_contact_labels",
             "min_cc_volume_mm3",
             "cc_filter_mode",
@@ -408,6 +437,10 @@ class SkeletonParams:
             "graph_connectivity",
             "cycle_flow_threshold",
             "cycle_preserve_connectivity",
+            "loop_path_cleanup_enabled",
+            "loop_path_excluded_labels",
+            "loop_path_flow_threshold",
+            "loop_path_preserve_label_contacts",
             "junction_cluster_enabled",
             "junction_cluster_max_extent_voxels",
             "junction_cluster_min_cycle_rank",
@@ -420,28 +453,19 @@ class SkeletonParams:
             "opening_iters",
             "closing_iters",
         ]:
-            if key in overrides and overrides.get(key) is not None:
-                setattr(params, key, overrides.get(key))
-        params.special_handling = str(params.special_handling or "three_pass_merge").strip().lower().replace("-", "_")
-        if params.special_handling == "three_pass":
-            params.special_handling = "three_pass_merge"
-        elif params.special_handling == "contact":
-            params.special_handling = "contact_surface"
-        if params.special_handling not in {"three_pass_merge", "contact_surface"}:
-            raise ValueError(
-                "special_handling must be one of 'three_pass_merge' or 'contact_surface', "
-                f"got {params.special_handling!r}"
-            )
+            if key in overrides and (overrides[key] is not None or key == "loop_path_flow_threshold"):
+                setattr(params, key, overrides[key])
         params.special_merge_radius_mm = max(0.0, float(params.special_merge_radius_mm))
         params.min_edge_points = max(0, int(params.min_edge_points))
         params.graph_connectivity = validate_graph_connectivity(params.graph_connectivity)
         params.cycle_flow_threshold, params.cycle_preserve_connectivity = validate_cycle_cleanup_parameters(
             params.cycle_flow_threshold, params.cycle_preserve_connectivity)
+        (params.loop_path_cleanup_enabled, params.loop_path_excluded_labels,
+         params.loop_path_flow_threshold, params.loop_path_preserve_label_contacts) = validate_loop_path_cleanup(
+            params.loop_path_cleanup_enabled, params.loop_path_excluded_labels,
+            params.loop_path_flow_threshold, params.loop_path_preserve_label_contacts)
         params.junction_cluster_enabled, params.junction_cluster_max_extent_voxels, params.junction_cluster_min_cycle_rank = validate_junction_cluster_parameters(
             params.junction_cluster_enabled, params.junction_cluster_max_extent_voxels, params.junction_cluster_min_cycle_rank)
-        # Group-level configs written before the rename remain readable.
-        if "separate_special_label_contacts" not in overrides and "separate_label_contacts" in overrides:
-            params.separate_special_label_contacts = bool(overrides.get("separate_label_contacts"))
         return params
 
 
@@ -575,19 +599,24 @@ class StreamlineParams:
     pathline_min_seeds: int = 50
     pathline_seed_mode: str = "fixed"
     pathline_max_seeds: int = 250
-    pathline_terminal_speed: float = 0.01
+    pathline_terminal_speed: float = 0.0
+    pathline_release_mode: str = 'continuous'
     pathline_rng_seed: int = 0
     pathline_tube_radius: float = 0.25
     pathline_color: str = "deepskyblue"
-    pathline_color_mode: str = "per_plane"
+    pathline_color_mode: str = "random_per_plane"
     pathline_temporal_cache_mb: float = 512.0
     pathline_seed_region: str = "segmentation"
-    pathline_seed_distribution: str = "random"
+    pathline_seed_distribution: str = "uniform"
     pathline_grid_spacing_mm: float = 1.0
     pathline_integration_step_mm: Optional[float] = None
-    pathline_display_style: str = "history"
+    pathline_display_style: str = "trails"
     pathline_display_min_speed_cm_s: float = 0.0
-    pathline_trail_duration_ms: float = 100.0
+    pathline_trail_duration_ms: float = 50.0
+    pathline_trail_length_mm: float = 16.0
+    pathline_visible_seed_fraction: float = .05
+    pathline_head_style: str = 'dot'
+    pathline_arrow_length_mm: float = 3.0
 
     def to_dict(self):
         return {
@@ -613,6 +642,7 @@ class StreamlineParams:
             "pathline_seed_mode": str(self.pathline_seed_mode),
             "pathline_max_seeds": self.pathline_max_seeds,
             "pathline_terminal_speed": self.pathline_terminal_speed,
+            "pathline_release_mode": self.pathline_release_mode,
             "pathline_rng_seed": self.pathline_rng_seed,
             "pathline_tube_radius": self.pathline_tube_radius,
             "pathline_color": str(self.pathline_color),
@@ -625,6 +655,10 @@ class StreamlineParams:
             "pathline_display_style": self.pathline_display_style,
             "pathline_display_min_speed_cm_s": float(self.pathline_display_min_speed_cm_s),
             "pathline_trail_duration_ms": float(self.pathline_trail_duration_ms),
+            "pathline_trail_length_mm": float(self.pathline_trail_length_mm),
+            "pathline_visible_seed_fraction": float(self.pathline_visible_seed_fraction),
+            "pathline_head_style": self.pathline_head_style,
+            "pathline_arrow_length_mm": float(self.pathline_arrow_length_mm),
         }
 
     @staticmethod
@@ -654,11 +688,12 @@ class StreamlineParams:
             pathline_min_seeds=int(d.get("pathline_min_seeds", d.get("min_seeds", 50))),
             pathline_seed_mode=("ratio" if str(d.get("pathline_seed_mode", "fixed") or "fixed").strip().lower() == "ratio" else "fixed"),
             pathline_max_seeds=max(1, int(d.get("pathline_max_seeds", 250))),
-            pathline_terminal_speed=float(d.get("pathline_terminal_speed", d.get("terminal_speed", 0.01))),
+            pathline_terminal_speed=float(d.get("pathline_terminal_speed", 0.0)),
+            pathline_release_mode=('single' if d.get('pathline_release_mode') == 'single' else 'continuous'),
             pathline_rng_seed=int(d.get("pathline_rng_seed", d.get("rng_seed", 0))),
             pathline_tube_radius=float(d.get("pathline_tube_radius", d.get("tube_radius", 0.25))),
             pathline_color=str(d.get("pathline_color", d.get("plane_pathline_color", "deepskyblue")) or "deepskyblue"),
-            pathline_color_mode=(str(d.get("pathline_color_mode", "per_plane") or "per_plane").strip().lower() if str(d.get("pathline_color_mode", "per_plane") or "per_plane").strip().lower() in {"uniform", "per_plane", "per_group", "velocity", "age"} else "per_plane"),
+            pathline_color_mode=(str(d.get("pathline_color_mode", "random_per_plane") or "random_per_plane").strip().lower() if str(d.get("pathline_color_mode", "random_per_plane") or "random_per_plane").strip().lower() in {"uniform", "per_plane", "random_per_plane", "per_group", "velocity", "age"} else "random_per_plane"),
             pathline_temporal_cache_mb=max(0.0, float(d.get("pathline_temporal_cache_mb", 512.0))),
             pathline_seed_region=str(d.get("pathline_seed_region", "segmentation")),
             pathline_seed_distribution=str(d.get("pathline_seed_distribution", "random")),
@@ -667,6 +702,10 @@ class StreamlineParams:
             pathline_display_style=str(d.get("pathline_display_style", "history")),
             pathline_display_min_speed_cm_s=max(0., float(d.get("pathline_display_min_speed_cm_s", 0.0))),
             pathline_trail_duration_ms=max(.001, float(d.get("pathline_trail_duration_ms", 100.0))),
+            pathline_trail_length_mm=max(0., float(d.get('pathline_trail_length_mm', 16.0))),
+            pathline_visible_seed_fraction=min(1., max(.001, float(d.get('pathline_visible_seed_fraction', .05)))),
+            pathline_head_style='arrow' if d.get('pathline_head_style') == 'arrow' else 'dot',
+            pathline_arrow_length_mm=max(.01, float(d.get('pathline_arrow_length_mm', 3.0))),
         )
 
 
@@ -692,6 +731,7 @@ class DerivedMetricsParams:
     step_size: int = 5
     tube_radius: float = 0.1
     use_multithread: bool = False
+    plane_metric_worker_limit: int = 0
 
     def to_dict(self):
         return {
@@ -715,6 +755,7 @@ class DerivedMetricsParams:
             "step_size": self.step_size,
             "tube_radius": self.tube_radius,
             "use_multithread": self.use_multithread,
+            "plane_metric_worker_limit": self.plane_metric_worker_limit,
         }
 
     @staticmethod
@@ -759,6 +800,7 @@ class DerivedMetricsParams:
             step_size=int(payload.get("step_size", 5)),
             tube_radius=float(payload.get("tube_radius", 0.1)),
             use_multithread=bool(payload.get("use_multithread", False)),
+            plane_metric_worker_limit=max(0, int(payload.get("plane_metric_worker_limit") or 0)),
         )
 
     @property
@@ -865,6 +907,9 @@ class LabelParams:
             cfg["preprocess"] = copy.deepcopy(preprocess) if isinstance(preprocess, dict) else {}
             cfg.pop("radius_tree_policy", None)
             cfg["preprocess"].pop("radius_tree_policy", None)
+            for key in ("special_handling", "separate_special_label_contacts", "separate_label_contacts"):
+                cfg.pop(key, None)
+                cfg["preprocess"].pop(key, None)
             label_groups[str(group_name)] = cfg
         return LabelParams(
             label_map=label_map,
@@ -1063,6 +1108,8 @@ class PathsState:
     flow_path: str = ""
     workspace_path: str = ""
     output_dir: str = ""
+    output_case_id: str = ""
+    output_case_name: str = ""
 
 
 @dataclass
@@ -1126,6 +1173,12 @@ class PlaneData:
     plane_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     geometry_revision: int = 0
     roi_revision: int = 0
+    name: str = ""
+    default_name: str = ""
+
+    @property
+    def display_name(self):
+        return self.name or self.default_name
 
     def __post_init__(self):
         self.plane_id = str(self.plane_id or self.metrics.get("plane_id") or uuid.uuid4())
@@ -1244,9 +1297,12 @@ class SegmentationState:
     auto_label_map: str = ""
     force_recompute_auto_cache: bool = False
     write_auto_cache: bool = True
+    transient_island_mode: str = "3d"
+    transient_island_max_volume_mm3: float = 20.0
     cleanup_4d_components: bool = False
     cleanup_4d_mode: str = "absolute"
     cleanup_4d_min_volume_mm3: float = 50.0
+    surface_grid_3d: str = "native"
 
     @staticmethod
     def _coerce_threshold_value(value):
@@ -1275,6 +1331,7 @@ class SegmentationState:
             "threshold": self.threshold.to_dict(),
             "auto": self.auto.to_dict(),
             "active_source": self.active_source,
+            "surface_grid_3d": self.surface_grid_3d,
             "visible": bool(self.visible),
             "opacity": float(self.opacity),
             "active_label": int(self.active_label),
@@ -1308,6 +1365,8 @@ class SegmentationState:
             "auto_label_map": self.auto_label_map,
             "force_recompute_auto_cache": bool(self.force_recompute_auto_cache),
             "write_auto_cache": bool(self.write_auto_cache),
+            "transient_island_mode": str(self.transient_island_mode),
+            "transient_island_max_volume_mm3": float(self.transient_island_max_volume_mm3),
             "cleanup_4d_components": bool(self.cleanup_4d_components),
             "cleanup_4d_mode": str(self.cleanup_4d_mode),
             "cleanup_4d_min_volume_mm3": float(self.cleanup_4d_min_volume_mm3),
@@ -1326,6 +1385,7 @@ class SegmentationState:
             threshold=SegmentationVersion.from_dict(payload.get("threshold", {})),
             auto=SegmentationVersion.from_dict(payload.get("auto", {})),
             active_source=str(payload.get("active_source", "")),
+            surface_grid_3d="1mm" if payload.get("surface_grid_3d") == "1mm" else "native",
             visible=bool(payload.get("visible", True)),
             opacity=float(payload.get("opacity", 0.35)),
             active_label=int(payload.get("active_label", 1)),
@@ -1359,6 +1419,8 @@ class SegmentationState:
             auto_label_map=str(payload.get("auto_label_map", "")),
             force_recompute_auto_cache=bool(payload.get("force_recompute_auto_cache", False)),
             write_auto_cache=bool(payload.get("write_auto_cache", True)),
+            transient_island_mode=str(payload.get("transient_island_mode", "3d") or "3d").lower(),
+            transient_island_max_volume_mm3=float(payload.get("transient_island_max_volume_mm3", 20.0)),
             cleanup_4d_components=bool(payload.get("cleanup_4d_components", False)),
             cleanup_4d_mode=str(payload.get("cleanup_4d_mode", "absolute") or "absolute"),
             cleanup_4d_min_volume_mm3=float(payload.get("cleanup_4d_min_volume_mm3", 50.0) or 50.0),
@@ -1535,7 +1597,12 @@ class Workspace:
         version = self._segmentation_version(source)
         if version is None:
             raise ValueError(f"unknown segmentation source: {source}")
-        version.data = None if data is None else np.asarray(data, dtype=np.int16).copy()
+        if data is None:
+            version.data = None
+        else:
+            labels = checked_labels(data)
+            nt = labels.shape[3] if labels.ndim == 4 and labels.shape[3] > 1 else self.time_count()
+            version.data = label_time_view(labels, nt)
         version.provenance = copy.deepcopy(provenance or {})
         self.invalidate_segmentation_display()
         if version.data is None and self.segmentation.active_source == source:
@@ -1565,9 +1632,23 @@ class Workspace:
         if data is None:
             return False
         self.segmentation.active_source = str(source)
-        self.segmask_raw = np.asarray(data, dtype=np.int16).copy()
+        self.segmask_raw = label_time_view(data, self.time_count(), copy=static_label_frame(data) is None)
         self.clear_working_segmentation()
         return True
+
+    @property
+    def availability(self):
+        pending_dv = self.needs_dual_venc_reconstruction()
+        return WorkspaceAvailability(
+            has_input=bool(self.data_loaded),
+            has_segmentation=self.get_active_segmentation() is not None,
+            has_velocity=self.flow_raw is not None and not pending_dv,
+            has_wrapped_phase=self.phase_wrapped is not None,
+            has_tke=(self.source_sigma is not None and self.input_state.capabilities.has_complex_source
+                     or any(field is not None for field in (
+                         self.source_tke_array, self.derived.tke_array, self.derived.tke_volume))),
+            needs_dual_venc_reconstruction=pending_dv,
+        )
 
     def clear_working_segmentation(self):
         self.segmentation.working_labels_3d = None
@@ -1601,15 +1682,35 @@ class Workspace:
             return np.broadcast_to(data[..., None], data.shape+(max(1, self.time_count()),))
         return data
 
+    def segmentation_surface_grid(self):
+        """Return XYZT labels centred on acquired voxels for scene and slice rendering."""
+        seg = self.segmentation
+        working = seg.working_labels_4d if seg.working_labels_4d is not None else seg.working_labels_3d
+        labels = self.segmask_raw
+        spacing = np.asarray(self.resolution)
+        if working is not None:
+            from ..algorithms.geometry_grid import labels_on_flow_grid
+            target = self.flow_raw if self.flow_raw is not None else labels
+            stamp = (seg.revision, tuple(target.shape[:3]), tuple(spacing))
+            cached = getattr(self, "_segmentation_display_cache", None)
+            if cached is None or cached[0] is not working or cached[1] != stamp:
+                cached = (working, stamp, labels_on_flow_grid(working, self))
+                self._segmentation_display_cache = cached
+            labels = cached[2]
+        if labels is not None and labels.ndim == 3:
+            labels = np.broadcast_to(labels[..., None], labels.shape + (max(1, self.time_count()),))
+        return labels, spacing
+
     def segmentation_display_3d(self):
         from ..algorithms.geometry_grid import prepare_segmentation_geometry
         return prepare_segmentation_geometry(self, display=True)[0]
 
     def display_unique_labels(self):
-        display = self.segmentation_display_4d()
+        display, _ = self.segmentation_surface_grid()
         if display is None:
             return []
-        return sorted(int(x) for x in np.unique(display) if int(x) != 0)
+        static = static_label_frame(display)
+        return sorted(int(x) for x in np.unique(static if static is not None else display) if int(x) != 0)
 
     def uses_dual_venc_reconstruction(self):
         info = self.input_state.metadata.get("dual_venc", {})
@@ -1628,7 +1729,8 @@ class Workspace:
     def unique_labels(self):
         if self.segmask_raw is None:
             return []
-        return sorted(int(x) for x in np.unique(self.segmask_raw) if x != 0)
+        static = static_label_frame(self.segmask_raw)
+        return sorted(int(x) for x in np.unique(static if static is not None else self.segmask_raw) if x != 0)
 
     def add_object(self, name, kind, data_key, **kw):
         uid = str(uuid.uuid4())
@@ -1671,6 +1773,14 @@ class Workspace:
         mode = str(getattr(self.streamline_params, "pathline_color_mode", "per_plane") or "per_plane").strip().lower()
         if mode == "uniform":
             return str(self.streamline_params.pathline_color or "deepskyblue")
+        if mode == 'random_per_plane':
+            identity = self.planes[plane_idx].plane_id if 0 <= plane_idx < len(self.planes) else str(plane_idx)
+            digest = hashlib.sha256(f'{self.streamline_params.pathline_rng_seed}:{identity}'.encode()).digest()
+            hue = int.from_bytes(digest[:8], 'big') / float(2**64)
+            saturation = .35 + .20*digest[8]/255.
+            value = .72 + .12*digest[9]/255.
+            rgb = colorsys.hsv_to_rgb(hue, saturation, value)
+            return '#' + ''.join(f'{round(channel*255):02x}' for channel in rgb)
         if mode == "per_group":
             plane_groups = [str(getattr(plane, "group_name", "") or "Global") for plane in self.planes]
             group_order = list(dict.fromkeys(
@@ -1826,6 +1936,7 @@ class Workspace:
         self.pcmra_array = None
         self._loaded_input_source = None
         self._loaded_input_kwargs = {}
+        self._loaded_joint_inputs = None
 
     def snapshot_dict(self):
         def arr(v):
@@ -1835,6 +1946,7 @@ class Workspace:
             graph_state = state.get("graph", GraphData())
             group_payload[str(group_name)] = {
                 "labels": [int(x) for x in state.get("labels", [])],
+                "contact_merge": copy.deepcopy(state.get("contact_merge", {})),
                 "browser_color": str(state.get("browser_color", "") or ""),
                 "scene_color": str(state.get("scene_color", "") or ""),
                 "segmask_binary": arr(state.get("segmask_binary")),
@@ -1855,7 +1967,8 @@ class Workspace:
                 "junction_cluster_cleanup": copy.deepcopy(state.get("junction_cluster_cleanup", {})),
                 "graph_review_outputs": copy.deepcopy(state.get("graph_review_outputs", {})),
                 "forks": copy.deepcopy(state.get("forks", [])),
-                "planes": [{**p.identity_dict(), "center": arr(p.center), "normal": arr(p.normal), "label": int(p.label),
+                "planes": [{**p.identity_dict(), "name": p.name, "default_name": p.default_name,
+                            "center": arr(p.center), "normal": arr(p.normal), "label": int(p.label),
                             "segmentation_label": int(getattr(p, "segmentation_label", 0) or 0),
                             "path_index": int(p.path_index), "distance": float(p.distance), "group_name": str(p.group_name),
                             "roi_polygon_uv_mm": copy.deepcopy(getattr(p, "roi_polygon_uv_mm", []) or []),
@@ -1869,7 +1982,8 @@ class Workspace:
             "schema_version": 2,
             "analysis_revision": int(self.analysis_revision),
             "paths": {"segmask_path": self.paths.segmask_path, "flow_path": self.paths.flow_path,
-                      "workspace_path": self.paths.workspace_path, "output_dir": self.paths.output_dir},
+                      "workspace_path": self.paths.workspace_path, "output_dir": self.paths.output_dir,
+                      "output_case_id": self.paths.output_case_id, "output_case_name": self.paths.output_case_name},
             "pipeline": {"completed": dict(self.pipeline.completed), "skipped": dict(self.pipeline.skipped)},
             "loader_params": self.loader_params.to_dict(),
             "phase_unwrap_params": self.phase_unwrap_params.to_dict(),
@@ -1924,7 +2038,8 @@ class Workspace:
             "path_info": copy.deepcopy(self.path_info),
             "graph_hierarchy": copy.deepcopy(self.graph_hierarchy),
             "forks": copy.deepcopy(self.forks),
-            "planes": [{**p.identity_dict(), "center": arr(p.center), "normal": arr(p.normal), "label": int(p.label),
+            "planes": [{**p.identity_dict(), "name": p.name, "default_name": p.default_name,
+                        "center": arr(p.center), "normal": arr(p.normal), "label": int(p.label),
                         "segmentation_label": int(getattr(p, "segmentation_label", 0) or 0),
                         "path_index": int(p.path_index), "distance": float(p.distance),
                         "group_name": str(p.group_name),
@@ -1981,7 +2096,8 @@ class Workspace:
         self._segmentation_display_cache = None
         self._loaded_input_source = None
         self._loaded_input_kwargs = {}
-        self.paths = PathsState(**{k: d.get("paths", {}).get(k, "") for k in ["segmask_path", "flow_path", "workspace_path", "output_dir"]})
+        self._loaded_joint_inputs = None
+        self.paths = PathsState(**{k: d.get("paths", {}).get(k, "") for k in ["segmask_path", "flow_path", "workspace_path", "output_dir", "output_case_id", "output_case_name"]})
         self.pipeline = PipelineFlags(completed=dict(d.get("pipeline", {}).get("completed", {})),
                                       skipped=dict(d.get("pipeline", {}).get("skipped", {})))
         self.loader_params = LoaderParams.from_dict(d.get("loader_params", {}))
@@ -2041,6 +2157,7 @@ class Workspace:
             for p in state.get("planes", []):
                 planes.append(PlaneData(
                     plane_id=p.get("plane_id", ""),
+                    name=str(p.get("name") or ""), default_name=str(p.get("default_name") or ""),
                     geometry_revision=int(p.get("geometry_revision", 0)),
                     roi_revision=int(p.get("roi_revision", 0)),
                     center=np.asarray(p.get("center", [0.0, 0.0, 0.0]), dtype=float),
@@ -2057,6 +2174,7 @@ class Workspace:
                 ))
             self.multilabel_groups[str(group_name)] = {
                 "labels": [int(x) for x in state.get("labels", [])],
+                "contact_merge": copy.deepcopy(state.get("contact_merge", {})),
                 "browser_color": str(state.get("browser_color", "") or ""),
                 "scene_color": str(state.get("scene_color", "") or ""),
                 "segmask_binary": None if state.get("segmask_binary") is None else np.asarray(state.get("segmask_binary"), dtype=bool),
@@ -2116,6 +2234,7 @@ class Workspace:
         for p in d.get("planes", []):
             self.planes.append(PlaneData(
                 plane_id=p.get("plane_id", ""),
+                name=str(p.get("name") or ""), default_name=str(p.get("default_name") or ""),
                 geometry_revision=int(p.get("geometry_revision", 0)),
                 roi_revision=int(p.get("roi_revision", 0)),
                 center=np.asarray(p["center"], dtype=float), normal=np.asarray(p["normal"], dtype=float),

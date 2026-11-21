@@ -10,6 +10,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from .algorithms.data import inspect_h5_input_case
+from .algorithms.inputs import resolve_input_case
+from .case_output import case_directory_name, case_output_directory, case_output_id, with_case_venc_mode
 from .case_types import InputCase
 from .config import (
     DEFAULT_PRESSURE_GRADIENT_BAR_CFG,
@@ -114,9 +117,7 @@ class AutoFlowConfig:
     use_center_plane: Optional[bool] = None
 
     remove_small_cc: bool = True
-    special_handling: str = "three_pass_merge"
     special_merge_radius_mm: float = 1.5
-    separate_special_label_contacts: bool = True
     special_contact_labels: Sequence[str] = field(default_factory=lambda: list(DEFAULT_SPECIAL_CONTACT_LABELS))
     min_cc_volume: float = 50.0
     cc_filter_mode: str = "hybrid"
@@ -137,7 +138,7 @@ class AutoFlowConfig:
     pathline_min_seeds: int = 50
     pathline_seed_mode: str = "fixed"
     pathline_max_seeds: int = 250
-    pathline_terminal_speed: float = 0.01
+    pathline_terminal_speed: float = 0.0
     pathline_rng_seed: int = 0
     pathline_tube_radius: float = 0.25
     terminal_speed: float = 0.01
@@ -145,7 +146,7 @@ class AutoFlowConfig:
     tube_radius: float = 0.05
     pathline_color: Optional[str] = None
     plane_pathline_color: Optional[str] = None
-    pathline_color_mode: str = "per_plane"
+    pathline_color_mode: str = "random_per_plane"
     pathline_temporal_cache_mb: float = 512.0
     pressure_method: str = "ppe"
 
@@ -207,6 +208,9 @@ class AutoFlowConfig:
     phase_unwrap_backend_params: Dict[str, Any] = field(default_factory=dict)
     manual_planes: Sequence[Sequence[float]] = field(default_factory=tuple)
     manual_plane_coordinates: str = "local"
+
+    dual_venc_mode: Optional[str] = None
+    plane_metric_worker_limit: int = 0
 
     @classmethod
     def from_config_dir(cls, config_dir: Optional[str] = None, **overrides):
@@ -319,9 +323,7 @@ def build_workspace(config: Optional[AutoFlowConfig] = None) -> Workspace:
         elif str(getattr(cfg, "plane_mode", "") or "").strip() == "":
             ws.plane_gen_params.plane_mode = "distance"
     ws.skeleton_params.remove_small_cc = bool(cfg.remove_small_cc)
-    ws.skeleton_params.special_handling = str(getattr(cfg, "special_handling", "three_pass_merge") or "three_pass_merge")
     ws.skeleton_params.special_merge_radius_mm = max(0.0, float(getattr(cfg, "special_merge_radius_mm", 1.5)))
-    ws.skeleton_params.separate_special_label_contacts = bool(getattr(cfg, "separate_special_label_contacts", True))
     ws.skeleton_params.special_contact_labels = [str(value).strip() for value in (getattr(cfg, "special_contact_labels", None) or DEFAULT_SPECIAL_CONTACT_LABELS) if str(value).strip()]
     ws.skeleton_params.min_cc_volume_mm3 = float(cfg.min_cc_volume)
     ws.skeleton_params.cc_filter_mode = str(cfg.cc_filter_mode or "hybrid")
@@ -347,8 +349,8 @@ def build_workspace(config: Optional[AutoFlowConfig] = None) -> Workspace:
     ws.streamline_params.rng_seed = int(cfg.rng_seed)
     ws.streamline_params.tube_radius = float(cfg.tube_radius)
     ws.streamline_params.pathline_color = str(cfg.pathline_color or cfg.plane_pathline_color or "deepskyblue")
-    color_mode = str(cfg.pathline_color_mode or "per_plane").strip().lower()
-    ws.streamline_params.pathline_color_mode = color_mode if color_mode in {"uniform", "per_plane", "per_group", "velocity", "age"} else "per_plane"
+    color_mode = str(cfg.pathline_color_mode or "random_per_plane").strip().lower()
+    ws.streamline_params.pathline_color_mode = color_mode if color_mode in {"uniform", "per_plane", "random_per_plane", "per_group", "velocity", "age"} else "random_per_plane"
     ws.streamline_params.pathline_temporal_cache_mb = max(0.0, float(cfg.pathline_temporal_cache_mb))
     pressure_method = str(getattr(cfg, "pressure_method", "ppe") or "ppe").strip().lower()
     if pressure_method in {"ls", "least_squares", "least-squares", "least squares", "poisson", "ppe", "poisson_pressure_equation"}:
@@ -359,7 +361,17 @@ def build_workspace(config: Optional[AutoFlowConfig] = None) -> Workspace:
         pressure_method = "ppe"
     ws.derived_params.pressure_method = pressure_method
     ws.derived_params.use_multithread = bool(cfg.use_multithread)
+    ws.derived_params.plane_metric_worker_limit = max(0, int(cfg.plane_metric_worker_limit or 0))
     return ws
+
+
+def _select_case_venc(case, mode):
+    metadata = getattr(case, "metadata", None) or {}
+    if ("is_dual_venc" not in metadata and not metadata.get("dual_venc")
+            and os.path.isfile(case.input_path)):
+        case = copy.copy(case)
+        case.metadata = {**case.metadata, **inspect_h5_input_case(case)}
+    return with_case_venc_mode(case, mode)
 
 
 def run_case(
@@ -370,16 +382,11 @@ def run_case(
 ) -> Dict[str, Any]:
     cfg = config or AutoFlowConfig.from_config_dir()
     base_ws = workspace if workspace is not None else build_workspace(cfg)
-    source = input_path
-    if isinstance(input_path, InputCase):
-        source = input_path
-    case_dir = output_dir
-    if not case_dir:
-        if isinstance(source, InputCase):
-            case_name = source.output_name or os.path.splitext(os.path.basename(source.input_path))[0]
-        else:
-            case_name = os.path.splitext(os.path.basename(str(source)))[0]
-        case_dir = os.path.join(cfg.output_dir, case_name)
+    source = resolve_input_case(input_path, cfg.dicom_backend,
+                                cfg.dicom_h5_dir or os.path.join(cfg.output_dir, "_dicom_h5"))
+    source = _select_case_venc(source, cfg.dual_venc_mode)
+    case_dir = output_dir or case_output_directory(cfg.output_dir, case_directory_name(source),
+                                                   case_output_id(source, "cli"), reserve=True)
     return process_single(
         source,
         case_dir,
@@ -390,6 +397,7 @@ def run_case(
         skip_pressure_gradient=cfg.skip_pressure_gradient,
         skip_plane_metrics=cfg.skip_plane_metrics,
         use_multithread=cfg.use_multithread,
+        plane_metric_worker_limit=cfg.plane_metric_worker_limit if config is not None else None,
         reuse_planes_path=cfg.reuse_planes,
         plane_import_mode=cfg.plane_import_mode,
         manual_planes=cfg.manual_planes,
@@ -485,24 +493,25 @@ def run_batch(config: AutoFlowConfig) -> Tuple[List[Dict[str, Any]], str]:
     last_case_out = ""
 
     for case in input_cases:
-        case_name = case.output_name or os.path.splitext(os.path.basename(case.input_path))[0]
-        case_out = os.path.join(config.output_dir, case_name)
-        reuse_spec = "" if len(config.manual_planes) else config.reuse_planes
-        reuse_file = resolve_reuse_plane_file(reuse_spec, case_name)
-        export_file = ""
-        if config.export_planes:
-            if len(input_cases) == 1 and str(config.export_planes).lower().endswith(".json"):
-                export_file = str(config.export_planes)
-            else:
-                export_file = os.path.join(str(config.export_planes), case_name, "plane_positions.json")
-
-        if reuse_spec and not os.path.isfile(reuse_file):
-            error = f"reuse plane file not found: {config.reuse_planes}"
-            record_batch_result(results, {"file": case.input_path, "case": case.display_name, "status": "error", "error": error}, config.output_dir, len(input_cases))
-            print(f"\n[ERROR] {error}")
-            continue
-
         try:
+            case = _select_case_venc(case, config.dual_venc_mode)
+            case_name = case_directory_name(case)
+            identity = case_output_id(case, "cli")
+            case_out = case_output_directory(config.output_dir, case_name, identity)
+            reuse_spec = "" if len(config.manual_planes) else config.reuse_planes
+            reuse_file = resolve_reuse_plane_file(reuse_spec, os.path.basename(case_out))
+            if reuse_spec and not os.path.isfile(reuse_file):
+                legacy_name = case.output_name or os.path.splitext(os.path.basename(case.input_path))[0]
+                reuse_file = resolve_reuse_plane_file(reuse_spec, legacy_name)
+                if not os.path.isfile(reuse_file):
+                    raise FileNotFoundError(f"reuse plane file not found: {config.reuse_planes}")
+            case_out = case_output_directory(config.output_dir, case_name, identity, reserve=True)
+            export_file = ""
+            if config.export_planes:
+                if len(input_cases) == 1 and str(config.export_planes).lower().endswith(".json"):
+                    export_file = str(config.export_planes)
+                else:
+                    export_file = os.path.join(str(config.export_planes), os.path.basename(case_out), "plane_positions.json")
             case_cfg = AutoFlowConfig(
                 inputs=[case.input_path],
                 config_dir=config.config_dir,
@@ -513,6 +522,7 @@ def run_batch(config: AutoFlowConfig) -> Tuple[List[Dict[str, Any]], str]:
                 skip_pressure_gradient=config.skip_pressure_gradient,
                 skip_plane_metrics=config.skip_plane_metrics,
                 use_multithread=config.use_multithread,
+                plane_metric_worker_limit=config.plane_metric_worker_limit,
                 reuse_planes=reuse_file,
                 plane_import_mode=config.plane_import_mode,
                 manual_planes=config.manual_planes,
@@ -567,9 +577,7 @@ def run_batch(config: AutoFlowConfig) -> Tuple[List[Dict[str, Any]], str]:
                 fov_boundary_max_fraction=config.fov_boundary_max_fraction,
                 use_center_plane=config.use_center_plane,
                 remove_small_cc=config.remove_small_cc,
-                special_handling=config.special_handling,
                 special_merge_radius_mm=config.special_merge_radius_mm,
-                separate_special_label_contacts=config.separate_special_label_contacts,
                 special_contact_labels=config.special_contact_labels,
                 min_cc_volume=config.min_cc_volume,
                 cc_filter_mode=config.cc_filter_mode,

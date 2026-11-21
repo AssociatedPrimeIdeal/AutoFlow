@@ -122,7 +122,9 @@ def export_current_view(window, filename, *, fps, cycles=1, resolution=None, rot
                     raise RuntimeError('The current 3D view did not return an RGB frame')
                 # Pad only the outermost pixels for codecs requiring even sizes.
                 pixels = np.ascontiguousarray(pixels[..., :3])
-                pixels = np.pad(pixels, ((0, pixels.shape[0] % 2), (0, pixels.shape[1] % 2), (0, 0)), mode='edge')
+                if pixels.shape[0] % 2 or pixels.shape[1] % 2:
+                    pixels = np.pad(pixels, ((0, pixels.shape[0] % 2), (0, pixels.shape[1] % 2), (0, 0)),
+                                    mode='edge')
                 encoded_size = [int(pixels.shape[1]), int(pixels.shape[0])]
                 writer.append_data(pixels)
                 phases.append(phase)

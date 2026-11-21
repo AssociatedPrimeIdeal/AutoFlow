@@ -10,6 +10,8 @@ from .task_control import TaskCancelled
 from .batch_status import case_status, checkpoint_batch, record_batch_result
 from .core.models import StepId, Workspace
 from .core.pipeline import PipelineEngine
+from .core.preprocessing import supports_joint_model
+from .algorithms.data import inspect_h5_input_case
 from .algorithms import collect_input_cases, resolve_input_case
 from .algorithms.flow_seeding import streamline_inputs_available
 from .algorithms.segmentation import (
@@ -381,6 +383,7 @@ def process_single(
     render_background_color=None,
     manual_planes=(),
     manual_plane_coordinates="local",
+    plane_metric_worker_limit=None,
 ):
     if len(manual_planes) and segmentation_only:
         raise ValueError("Explicit plane placement requires running beyond segmentation.")
@@ -429,6 +432,8 @@ def process_single(
     ws.paths.flow_path = case.input_path
     ws.paths.output_dir = out_dir
     ws.derived_params.use_multithread = use_multithread
+    if plane_metric_worker_limit is not None:
+        ws.derived_params.plane_metric_worker_limit = max(0, int(plane_metric_worker_limit))
     ws.phase_unwrap_params.enabled = bool(phase_unwrap_enabled)
     ws.phase_unwrap_params.method = str(phase_unwrap_method or "none")
     ws.phase_unwrap_params.mask_source = str(phase_unwrap_mask or "auto")
@@ -461,21 +466,34 @@ def process_single(
 
     print("[1/7] Loading data...")
     t_stage = _time.perf_counter()
-    fused_correction = bool(correction_all or ws.loader_params.background_phase_correction.enabled)
-    engine.load_data(ws, logger, input_source=case, apply_background_correction=fused_correction)
+    correction_cfg = ws.loader_params.background_phase_correction
+    ws.segmentation.auto_device = autoseg_device
+    complex_input = case.metadata.get("has_complex_encodings")
+    if complex_input is None and os.path.isfile(case.input_path):
+        complex_input = inspect_h5_input_case(case)["has_complex_encodings"]
+    fused_correction = not complex_input and (correction_all or correction_cfg.enabled)
+    engine.load_data(ws, logger, input_source=case, apply_background_correction=fused_correction,
+                     reuse_existing_corr=bool(complex_input and not correction_cfg.force_recompute),
+                     prepare_joint_inputs=bool(complex_input))
     elapsed = _time.perf_counter() - t_stage
     load_timing_key = "load_and_background_correction" if fused_correction else "load"
     _record_timing(stage_times, load_timing_key, elapsed)
     print(f"  -> {load_timing_key}={elapsed:.2f}s")
 
-    def run_correction_step(step, timing_key):
+    def run_correction_step(step, timing_key, progress=None):
         print(f"[Correction] {step.label}...")
         started = _time.perf_counter()
-        result = engine.run_step(ws, step, logger)
+        result = engine.run_step(ws, step, logger, progress_callback=progress)
         _record_timing(stage_times, timing_key, _time.perf_counter() - started)
-        print(f"  -> {result.message}")
+        print(f"  -> {result.message} | {stage_times[timing_key]:.2f}s")
         if not result.success:
             raise RuntimeError(result.message)
+
+    auto_seg_cache_bypassed = bool(getattr(ws.segmentation, "force_recompute_auto_cache", False) and ws.segmask_raw is None)
+    segmentation_output = ""
+    if supports_joint_model(ws):
+        run_correction_step(StepId.SEGMENT_AND_BGC, "segment_and_bgc", _make_cli_autoseg_progress_handler())
+        segmentation_output = str(ws.get_active_segmentation_provenance().get("output_file", ""))
 
     unwrap_enabled = str(ws.phase_unwrap_params.method).lower() not in {"", "none", "disabled"}
     unwrap_needs_seg = unwrap_enabled and resolve_mask_source(ws.phase_unwrap_params.method, ws.phase_unwrap_params.mask_source) == "segmask" and ws.segmask_raw is None
@@ -490,9 +508,7 @@ def process_single(
         run_correction_step(StepId.REMOVE_NOISE, "noise_removal")
     if (correction_all or generate_pcmra) and not unwrap_needs_seg:
         run_correction_step(StepId.GENERATE_PCMRA, "pcmra")
-    auto_seg_cache_bypassed = bool(getattr(ws.segmentation, "force_recompute_auto_cache", False) and ws.segmask_raw is None)
-    segmentation_output = ""
-    if ws.segmask_raw is None and autoseg:
+    if ws.segmask_raw is None and autoseg and not supports_joint_model(ws):
         print("[1.5/7] Auto segmentation...")
         t_stage = _time.perf_counter()
         segmentation_output = _run_cli_auto_segmentation(
@@ -596,6 +612,7 @@ def process_single(
             "phase_unwrap_file": phase_unwrap_file,
             "segmentation_source": str(ws.segmentation.active_source or ""),
             "segmentation_output": str(segmentation_output or ""),
+            "background_correction_output": ws.input_state.metadata.get("bgc_output_file", ""),
             "segmentation_nifti": str(
                 provenance.get("segmentation_nifti") or provenance.get("prediction_file") or ""
             ),
@@ -839,6 +856,7 @@ def process_single(
             elevation_deg=dynamic_rotation_elevation_deg,
             time_repeat=dynamic_time_repeat,
             window_size=window_size,
+            capture_review=True,
         ),
         available=streamline_inputs_available(ws),
     )
@@ -1018,6 +1036,8 @@ def process_single(
         "capabilities": ws.input_state.capabilities.to_dict(),
         "dual_venc": dict(ws.input_state.metadata.get("dual_venc", {})),
         "phase_unwrap": phase_unwrap_summary,
+        "segmentation_output": segmentation_output,
+        "background_correction_output": ws.input_state.metadata.get("bgc_output_file", ""),
         "noise_removal": dict(ws.noise_removal_result),
         "noise_removal_file": noise_removal_file,
         "measurement_noise": dict(ws.measurement_noise_result),
@@ -1127,7 +1147,9 @@ def _write_case_summary(summary, summary_path, started, compute_time_sec):
                "analysis_report": summary.get("analysis_report_status", "missing")}
     if summary.get("segmentation_only"):
         required.append("segmentation")
-        outputs["segmentation"] = "complete" if summary.get("segmentation_output") or summary.get("segmentation_nifti") else "missing"
+        existing = summary.get("segmentation_source") == "original" and summary.get("capabilities", {}).get("has_segmentation")
+        available = summary.get("segmentation_output") or summary.get("segmentation_nifti") or existing
+        outputs["segmentation"] = "complete" if available else "missing"
     else:
         plane_metrics_skipped = bool(summary.get("skip_plane_metrics", False))
         if plane_metrics_skipped:
@@ -1218,15 +1240,15 @@ def build_base_workspace():
     seed_mode = str(globals().get("PATHLINE_SEED_MODE", "fixed") or "fixed").strip().lower()
     ws.streamline_params.pathline_seed_mode = "ratio" if seed_mode == "ratio" else "fixed"
     ws.streamline_params.pathline_max_seeds = max(1, int(globals().get("PATHLINE_MAX_SEEDS", 250)))
-    ws.streamline_params.pathline_terminal_speed = globals().get("PATHLINE_TERMINAL_SPEED", 0.01)
+    ws.streamline_params.pathline_terminal_speed = globals().get("PATHLINE_TERMINAL_SPEED", 0.0)
     ws.streamline_params.pathline_rng_seed = globals().get("PATHLINE_RNG_SEED", 0)
     ws.streamline_params.pathline_tube_radius = globals().get("PATHLINE_TUBE_RADIUS", 0.25)
     ws.streamline_params.terminal_speed = globals().get("TERMINAL_SPEED", 0.01)
     ws.streamline_params.rng_seed = globals().get("RNG_SEED", 0)
     ws.streamline_params.tube_radius = globals().get("TUBE_RADIUS", 0.05)
     ws.streamline_params.pathline_color = globals().get("PATHLINE_COLOR", globals().get("PLANE_PATHLINE_COLOR", "deepskyblue"))
-    color_mode = str(globals().get("PATHLINE_COLOR_MODE", "per_plane") or "per_plane").strip().lower()
-    ws.streamline_params.pathline_color_mode = color_mode if color_mode in {"uniform", "per_plane", "per_group"} else "per_plane"
+    color_mode = str(globals().get("PATHLINE_COLOR_MODE", "random_per_plane") or "random_per_plane").strip().lower()
+    ws.streamline_params.pathline_color_mode = color_mode if color_mode in {"uniform", "per_plane", "random_per_plane", "per_group", "velocity", "age"} else "random_per_plane"
     ws.streamline_params.pathline_temporal_cache_mb = max(0.0, float(globals().get("PATHLINE_TEMPORAL_CACHE_MB", 512.0)))
     return ws
 

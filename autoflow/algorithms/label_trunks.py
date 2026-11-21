@@ -138,6 +138,8 @@ class LabelTrunks:
             distances = [length-spec['offset_mm']]
         else:
             distances = [spec.get('offset_mm', 5.)]
+        if spec['position'] != 'fractions' and spec.get('offset_mm', 5.) > length:
+            distances = [length / 2]
         if any(d < 0 or d > length for d in distances):
             return None
         locations = np.array([[np.interp(d, arc, points[:, a]) for a in range(3)] for d in distances])

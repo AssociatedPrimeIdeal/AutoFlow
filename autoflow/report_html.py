@@ -13,8 +13,6 @@ import json
 import math
 from collections import OrderedDict
 
-from .report_html_assets import REPORT_CSS, REPORT_JS
-from .report_plane_assets import PLANE_CSS, PLANE_JS
 
 
 _DEFAULT_SECTIONS = {"metrics", "curves", "images", "qc", "methods", "videos"}
@@ -202,7 +200,7 @@ def _normalise_plane(raw, index, phase_count, definitions):
     if not full_cycle:
         for key in ("netflow_forward_mL_beat", "netflow_reverse_mL_beat", "net_netflow_signed_mL_beat"):
             review_metric.pop(key, None)
-    return {"reviewMetric": review_metric, "reviewSlices": _list(raw.get("review_slices")) if current else [], "id": plane_id, "index": plane_index, "pathId": path_index, "labelId": label, "labelName": label_name, "labelDefinition": definitions.get(label), "group": _text(raw.get("group") or raw.get("group_name")), "center": _point(raw.get("center_mm") or raw.get("center")), "normal": _point(raw.get("normal")), "validity": validity, "stateLabel": _state_label("pass" if validity == "current" else "unavailable", validity), "geometryRevision": raw.get("geometry_revision"), "roiRevision": raw.get("roi_revision"), "phaseCount": count, "series": series, "sampleValid": sample_valid, "invalidReasons": _list(metric.get("sample_invalid_reason_t")), "summary": summary, "qConvention": "Signed flow" if q_key == "flowrate_signed_mL_s" else "Plane-normal flow", "extras": extras, "noiseApplied": applied, "noiseSupport": noise, "excludedFraction": excluded_fraction, "noisePhaseCount": len(supported), "fieldValidity": _dict(metric.get("field_validity")), "staleReason": _text(raw.get("stale_reason") or metric.get("stale_reason")), "issueIds": []}
+    return {"reviewMetric": review_metric, "reviewSlices": _list(raw.get("review_slices")) if current else [], "id": plane_id, "index": plane_index, "pathId": path_index, "labelId": label, "name": _text(raw.get("name")), "labelName": label_name, "labelDefinition": definitions.get(label), "group": _text(raw.get("group") or raw.get("group_name")), "center": _point(raw.get("center_mm") or raw.get("center")), "normal": _point(raw.get("normal")), "validity": validity, "stateLabel": _state_label("pass" if validity == "current" else "unavailable", validity), "geometryRevision": raw.get("geometry_revision"), "roiRevision": raw.get("roi_revision"), "phaseCount": count, "series": series, "sampleValid": sample_valid, "invalidReasons": _list(metric.get("sample_invalid_reason_t")), "summary": summary, "qConvention": "Signed flow" if q_key == "flowrate_signed_mL_s" else "Plane-normal flow", "extras": extras, "noiseApplied": applied, "noiseSupport": noise, "excludedFraction": excluded_fraction, "noisePhaseCount": len(supported), "fieldValidity": _dict(metric.get("field_validity")), "staleReason": _text(raw.get("stale_reason") or metric.get("stale_reason")), "issueIds": []}
 
 
 def _normalise_check(raw, parents, signature, planes, definitions):
@@ -472,7 +470,7 @@ def _measurement_markup(model):
     for plane in model["planes"]:
         summary = plane["summary"]
         row_state = "pass" if plane["validity"] == "current" else "unavailable"
-        rows.append('<tr data-measurement-plane="'+_esc(plane["id"])+'"><td><button class="link" type="button" data-select-plane="'+_esc(plane["id"])+'">'+_esc(plane["labelName"])+"</button><small>"+_esc(f"Path {plane['pathId']}" if plane["pathId"] >= 0 else "No path association")+"</small></td><td>"+_esc(plane["index"])+"</td><td>"+_badge(row_state, plane["stateLabel"])+"<small>"+str(sum(plane["sampleValid"]))+" / "+str(plane["phaseCount"])+" samples</small></td>"+"".join('<td class="num">'+_fmt(value)+"</td>" for value in (summary["meanArea"], summary["cycleVolume"], summary["peakNormalVelocity"], summary["meanNormalVelocity"], summary["refluxFraction"]*100 if summary["refluxFraction"] is not None else None))+"</tr>")
+        rows.append('<tr data-measurement-plane="'+_esc(plane["id"])+'"><td><button class="link" type="button" data-select-plane="'+_esc(plane["id"])+'">'+_esc(plane["name"] or plane["labelName"])+"</button><small>"+_esc(f"Path {plane['pathId']}" if plane["pathId"] >= 0 else "No path association")+"</small></td><td>"+_esc(plane["index"])+"</td><td>"+_badge(row_state, plane["stateLabel"])+"<small>"+str(sum(plane["sampleValid"]))+" / "+str(plane["phaseCount"])+" samples</small></td>"+"".join('<td class="num">'+_fmt(value)+"</td>" for value in (summary["meanArea"], summary["cycleVolume"], summary["peakNormalVelocity"], summary["meanNormalVelocity"], summary["refluxFraction"]*100 if summary["refluxFraction"] is not None else None))+"</tr>")
     table = '<div class="table-wrap"><table class="metrics-table"><thead><tr><th>Vessel / path</th><th>Plane</th><th>Result</th><th>Mean area<br>mm²</th><th>Net flow volume<br>mL/cycle</th><th>Peak |normal v|<br>cm/s</th><th>Mean normal v<br>cm/s</th><th>Reflux<br>%</th></tr></thead><tbody>'+"".join(rows)+"</tbody></table></div>" if rows else '<p class="empty">No plane measurements were supplied.</p>'
     return '<section class="panel" id="measurements"><div class="panel-heading"><div><h2>Core plane measurements</h2><p>Signed cycle volume is preferred. Legacy unsigned values are identified in the selected-plane details. Incomplete cycles have no complete-cycle summary.</p></div></div>'+table+"</section>"
 
@@ -500,74 +498,61 @@ def _video_markup(model):
     return ''.join(result)+'</div></section>'
 
 
+def _source_evidence(snapshot, model, sections):
+    body = ['<details class="card source-evidence" id="source-evidence"><summary>Source evidence</summary>',
+            f'<div class="pad"><p>{_esc(model["interpretation"])}</p>', _required_markup(model)]
+    if "metrics" in sections:
+        body.append(_measurement_markup(model))
+        if model["pwv"]:
+            body.append('<section class="panel"><div class="panel-heading"><h2>PWV analysis groups</h2></div>'
+                        '<div class="table-wrap"><table><thead><tr><th>Group</th><th>Result</th><th>PWV (m/s)</th>'
+                        '<th>R²</th><th>Acquired interval (ms)</th><th>Effective span (mm)</th><th>Message</th>'
+                        '</tr></thead><tbody>')
+            for result in model["pwv"]:
+                current = result.get("status") == "ok" and result.get("validity") != "stale"
+                fields = (result.get("name"), "Current" if current else result.get("validity") or "Not assessable",
+                          _fmt(result.get("pwv_m_s")) if current else "—",
+                          _fmt(result.get("fit_r2")) if current else "—",
+                          _fmt(result.get("original_sample_interval_ms")),
+                          _fmt(result.get("effective_span_mm")), result.get("message"))
+                body.append("<tr>" + "".join(f"<td>{_esc(field)}</td>" for field in fields) + "</tr>")
+            body.append("</tbody></table></div></section>")
+    if "qc" in sections:
+        body.append('<details class="panel"><summary>All source checks</summary><div class="table-wrap">'
+                    '<table><thead><tr><th>Check</th><th>Status</th><th>Message</th><th>Scope</th>'
+                    '</tr></thead><tbody>')
+        for check in model["checks"]:
+            body.append(f'<tr><td>{_esc(check["title"])}<small>{_esc(check["id"])}</small></td>'
+                        f'<td>{_badge(check["status"], check["statusLabel"])}</td>'
+                        f'<td>{_esc(check["summary"])}</td><td>{_esc(check["scope"])}</td></tr>')
+        body.append("</tbody></table></div></details>")
+    if "videos" in sections:
+        body.append(_video_markup(model))
+    if "images" in sections:
+        for image in model["images"]:
+            caption = _esc(image["caption"])
+            body.append(f'<figure><img loading="lazy" src="data:image/png;base64,{image["data"]}" '
+                        f'alt="{caption}"><figcaption>{caption}</figcaption></figure>')
+    if "methods" in sections:
+        methods = {key: snapshot.get(key) for key in ("parameters", "parameters_sha256", "source_metadata",
+                   "segmentation_source", "segmentation_provenance", "spacing_mm", "origin_mm", "rr_ms",
+                   "artifact_signatures")}
+        methods.update(label_definitions=model["labelDefinitions"], spatial_notes=model["spatial"]["notes"])
+        body.append(f'<details class="panel"><summary>Methods and provenance</summary>'
+                    f'<p class="mono">Snapshot {_esc(model["snapshotId"])}</p>'
+                    f'<pre>{_esc(json.dumps(methods, ensure_ascii=False, indent=2))}</pre></details>')
+    machine = {key: value for key, value in snapshot.items() if key != "review_assets"}
+    body.append('<details class="panel"><summary>Machine-readable snapshot (base64 JSON)</summary>'
+                '<pre id="snapshot">' + _encoded(machine) + "</pre></details></div></details>")
+    return "".join(body)
+
+
 def render_report_html(snapshot, *, sections=None, video_urls=None):
-    """Render v1 snapshots without Node, a server, external assets or analysis."""
+    """Render the shared three-tab review using an immutable run snapshot."""
+    from .report_review_html import render_review_document
+
     snapshot = _safe(_dict(snapshot))
     sections = _DEFAULT_SECTIONS.copy() if sections is None else set(sections) & _DEFAULT_SECTIONS
     model = _build_model(snapshot, sections)
     model["videos"] = _safe(list(video_urls if video_urls is not None else snapshot.get("videos", [])))
-    model["processingSteps"] = _list(snapshot.get("processing_steps")) if "qc" in sections else []
-    model["graphOutputs"] = _dict(snapshot.get("graph_review_outputs")) if "qc" in sections and "images" in sections else {}
-    counts = model["counts"]
-    headline = "Action required" if counts["errors"] else "Review required" if counts["warnings"] else "Results incomplete" if counts["unavailable"] or counts["stalePlanes"] or counts["missingPlanes"] or not model["checks"] else "No required findings"
-    state = "error" if counts["errors"] else "warning" if counts["warnings"] else "unavailable" if headline == "Results incomplete" else "pass"
-    body = ['<header class="topbar"><strong>AutoFlow <em>Quality review</em></strong><nav role="tablist" aria-label="Review panel"><button id="report-pre-tab" role="tab" aria-controls="processing-panel" aria-selected="true">Preprocessing</button><button id="report-plane-tab" role="tab" aria-controls="measurement-panel" aria-selected="false" tabindex="-1">Plane metrics</button></nav><button type="button" id="print-report">Print / Save PDF</button></header><main>',
-            f'<div class="title-row"><div><h1>{_esc(model["title"])}</h1><p class="source-line">{_esc(model["source"])}</p></div><div class="run-meta">Revision {_esc(model["revision"])} · {model["phaseCount"]} phases<br>{counts["currentPlanes"]} / {counts["planes"]} measurements current</div></div>']
-    if counts["stalePlanes"] or counts["missingPlanes"]:
-        body.append(f'<p class="notice">{counts["stalePlanes"]} stale and {counts["missingPlanes"]} missing or unverified plane results.</p>')
-    body.append('<section class="hero-grid" id="review"><aside class="panel path-panel" id="processing-panel" role="tabpanel" aria-labelledby="report-pre-tab"><div class="panel-heading"><h2>Processing steps</h2></div><div id="qc-stages"></div><div class="panel-body" id="qc-segments"></div><div id="final-paths" class="path-list" hidden></div><details><summary>Review flags</summary><div id="qc-flags" class="triage-list"></div></details></aside>')
-    body.append('<div class="panel scene-panel"><div class="panel-heading"><div><h2 id="layer-name">Segmentation mask</h2></div></div><p id="flag-note" class="panel-body small" hidden></p>')
-    if "images" in sections:
-        body.append('<div class="scene-toolbar no-print"><div class="marker-filters" id="marker-filters">')
-        for marker_state, label in (("warning", "Warning"), ("error", "Error"), ("pass", "Pass"), ("unavailable", "Unavailable")):
-            body.append(f'<label><input type="checkbox" data-marker-filter="{marker_state}" {"checked" if marker_state in ("warning", "error") else ""}><span class="dot {marker_state}"></span>{label} <span class="filter-count">{counts["markers"][marker_state]}</span></label>')
-        body.append('</div><div class="scene-buttons"><button type="button" id="reset-view">Reset view</button><button type="button" id="zoom-out" aria-label="Zoom out">−</button><button type="button" id="zoom-in" aria-label="Zoom in">+</button></div></div><div class="canvas-wrap"><canvas id="spatial-canvas" tabindex="0" aria-label="Interactive source geometry. Drag to rotate, scroll to zoom. Use arrow keys to rotate. Select a marker or use the marker list."></canvas><div id="scene-empty" class="scene-empty" hidden>Spatial context unavailable. No coordinates or surface were supplied; this report does not invent geometry.</div><div id="scene-tooltip" class="scene-tooltip" hidden></div><span class="scene-instruction no-print">Left drag rotates · Middle drag pans · Scroll zooms</span></div><img id="print-scene" class="print-only" alt="Current source geometry view"><div class="scene-footer"><span id="scene-description"></span><label class="no-print"><input type="checkbox" id="show-segmentation" checked> Segmentation context</label><label class="no-print"><input type="checkbox" id="smooth-surface" checked> Smooth surface</label><label class="no-print"><input type="checkbox" id="show-skeleton" checked> Output geometry</label></div>')
-    else:
-        body.append('<p class="empty">Spatial context and images were excluded by the report options. Required findings remain available below.</p>')
-    body.append('</div><aside id="measurement-panel" class="panel plane-panel" role="tabpanel" aria-labelledby="report-plane-tab" hidden><div class="panel-heading"><h2>Measurement planes</h2></div><div class="panel-body"><select id="plane-select" aria-label="Measurement plane"></select><p id="selected-plane-state" class="small muted"></p>')
-    if "metrics" in sections:
-        body.append('<div id="plane-detail"></div>')
-    body.append('</div><div class="phase-controls" '+('hidden' if "metrics" in sections else '')+'><button type="button" id="phase-back">‹</button><label for="phase-slider">Phase</label><input id="phase-slider" type="range" min="0" max="'+str(max(0, model["phaseCount"]-1))+'"><button type="button" id="phase-forward">›</button><output id="phase-label"></output></div></aside></section>')
-    body.append('<details class="panel" id="full-report" data-print-open><summary>Full report and source evidence</summary>')
-    body.append(f'<section class="headline {state}"><div><strong>{headline}</strong><p>{counts["errors"]} error groups · {counts["warnings"]} warning groups · {counts["unavailable"]} unavailable groups</p></div></section><p class="interpretation">{_esc(model["interpretation"])}</p>')
-    body.append('<section class="panel" id="inspector"><div class="panel-heading"><h2>Selected check</h2><span id="selection-badge"></span></div><div class="panel-body" id="marker-inspector"></div></section><details class="panel"><summary>Vessels and checks</summary><div id="vessel-triage" class="triage-list"></div></details>')
-    body.append('<section class="panel global-panel"><div class="panel-heading"><div><h2>Global and unlocated findings</h2><p>These checks do not provide a usable point location. They are never attached to an arbitrary vessel.</p></div></div><div class="global-list">')
-    unlocated = [g for g in model["groups"] if g["global"] or not g["located"]]
-    for group in unlocated:
-        body.append(f'<button class="global-card {group["status"]}" type="button" data-select-issue="{_esc(group["id"])}">{_badge(group["status"])}<strong>{_esc(group["title"])}</strong><span>{_esc(group["summary"])}</span><small>{"Global analysis / configuration" if group["global"] else "No surviving spatial anchor"}</small></button>')
-    if not unlocated:
-        body.append('<p class="empty">No required global or unlocated findings were supplied.</p>')
-    body.append('</div></section>')
-    if "images" in sections:
-        body.append('<details class="panel" id="marker-directory"><summary>Accessible marker list · '+str(len(model["spatial"]["markers"]))+' source locations</summary><div class="panel-body" id="marker-list"></div></details>')
-    if "curves" in sections:
-        body.append('<section class="panel" id="curves"><div class="panel-heading"><div><h2>Recorded curves and acquired phases</h2><p>Every supplied sample is retained. Missing samples make gaps; a measured zero remains zero. Selecting a phase changes the readout, not the analysis.</p></div><label class="field no-print">Measurement<select id="curve-metric"><option value="q">Flow (mL/s)</option><option value="area">Area (mm²)</option><option value="meanVelocity">Mean normal velocity (cm/s)</option><option value="peakVelocity">Peak |normal velocity| (cm/s)</option></select></label></div><div class="panel-body"><div id="main-curve" class="curve-host"></div><p id="curve-note" class="small muted"></p></div></section><section class="panel print-only" id="all-print-curves"><h2>All recorded flow curves</h2><div class="print-curves" id="print-curves"></div></section>')
-    if "videos" in sections:
-        body.append(_video_markup(model))
-    body.append(_required_markup(model))
-    if "metrics" in sections:
-        body.append(_measurement_markup(model))
-        if model["pwv"]:
-            body.append('<section class="panel"><div class="panel-heading"><h2>PWV analysis groups</h2></div><div class="table-wrap"><table><thead><tr><th>Requested group</th><th>Result</th><th>PWV (m/s)</th><th>R²</th><th>Acquired interval (ms)</th><th>Effective span (mm)</th><th>Message</th></tr></thead><tbody>')
-            for result in model["pwv"]:
-                current = result.get("status") == "ok" and result.get("validity") != "stale"
-                body.append("<tr>"+"".join("<td>"+_esc(value)+"</td>" for value in (result.get("name"), "Current" if current else "Previous result / needs recalculation" if result.get("validity") == "stale" else "Not assessable", _fmt(result.get("pwv_m_s")) if current else "—", _fmt(result.get("fit_r2")) if current else "—", _fmt(result.get("original_sample_interval_ms")), _fmt(result.get("effective_span_mm")), result.get("message")))+"</tr>")
-            body.append('</tbody></table></div><p class="panel-note">A requested analysis group is not a detected anatomy label. Interpolation does not increase acquired temporal resolution.</p></section>')
-        body.append('<details class="panel" id="advanced-measurements"><summary>Advanced measurements</summary><div class="panel-body"><p class="muted">Source keys retain their recorded units and validity. Missing and stale fields are not replaced by zero.</p><div id="advanced-values"></div></div></details>')
-    if "qc" in sections:
-        body.append('<details class="panel" id="all-checks" data-print-open><summary>All source checks, including explicit passes</summary><div class="table-wrap"><table><thead><tr><th>Rule / source ID</th><th>Automatic status</th><th>Message</th><th>Scope</th></tr></thead><tbody>')
-        for check in model["checks"]:
-            body.append('<tr><td>'+_esc(check["title"])+'<small class="mono">'+_esc(check["id"])+"</small></td><td>"+_badge(check["status"], check["statusLabel"])+"</td><td>"+_esc(check["summary"])+"</td><td>"+_esc(check["scope"])+"</td></tr>")
-        body.append('</tbody></table></div></details>')
-    if "images" in sections and model["images"]:
-        body.append('<section class="panel"><div class="panel-heading"><h2>Additional source image evidence</h2></div><div class="panel-body image-grid">')
-        for image in model["images"]:
-            caption = image["caption"]+(f" · source phase {image['phase']}" if image["phase"] is not None else "")+(" · plane "+_text(image["planeId"]) if image["planeId"] is not None else "")
-            body.append(f'<figure><img loading="lazy" src="data:image/png;base64,{image["data"]}" alt="{_esc(caption)}"><figcaption>{_esc(caption)}</figcaption></figure>')
-        body.append('</div></section>')
-    if "methods" in sections:
-        methods = {key: snapshot.get(key) for key in ("parameters", "parameters_sha256", "source_metadata", "segmentation_source", "segmentation_provenance", "spacing_mm", "origin_mm", "rr_ms", "artifact_signatures")}
-        body.append('<section class="panel" id="methods"><div class="panel-heading"><h2>Methods and provenance</h2></div><div class="panel-body"><ul class="method-notes"><li>This report reads an immutable snapshot. It performs no inference, image sampling, correction or measurement recalculation.</li><li>Plane and acquired-phase indices retain source zero-based numbering. Flow sign and measurement units follow the exported fields.</li><li>Cycle volume uses signed net flow when supplied. Peak velocity is the maximum absolute normal component over the recorded ROI and cycle.</li><li>The geometry view uses actual local millimeter coordinates; world coordinates equal local coordinates plus the recorded origin. Surface or boundary simplification, if supplied, affects display only.</li><li>A static segmentation context is not a phase-resolved image. Acquired-phase selection changes measurements and phase-specific check emphasis only.</li><li>Label names and aliases come from the supplied label definitions. Their name_source is retained; configured aliases are not independent anatomical validation.</li><li>Human review is read-only and does not alter automatic checks. An earlier review does not approve a changed dependency signature.</li></ul><p class="mono">Snapshot: '+_esc(model["snapshotId"])+'<br>Dependency: '+_esc(model["signature"])+'</p><details><summary>Parameters, input provenance and label definitions</summary><pre>'+_esc(json.dumps({**methods, "label_definitions": model["labelDefinitions"], "spatial_notes": model["spatial"]["notes"]}, ensure_ascii=False, indent=2))+"</pre></details></div></section>")
-    body.append("</details>")
-    body.append('<details class="panel machine-snapshot"><summary>Machine-readable snapshot (base64 JSON)</summary><pre id="snapshot">'+_encoded(snapshot)+'</pre></details><footer>AutoFlow · self-contained English measurement and QC report · filters change the view only.</footer><noscript><p class="notice">JavaScript is disabled. Source measurements and required findings remain readable; interactive geometry and phase selection require JavaScript.</p></noscript></main>')
-    return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+_esc(model["title"])+" · AutoFlow report</title><style>"+REPORT_CSS+PLANE_CSS+'</style></head><body>'+"".join(body)+'<script id="report-data" type="application/octet-stream">'+_encoded(model)+'</script><script>'+PLANE_JS+'</script><script>'+REPORT_JS+"</script></body></html>"
+    return render_review_document(snapshot, model, sections, _source_evidence(snapshot, model, sections))

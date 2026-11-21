@@ -54,7 +54,12 @@ class PlaneSelectionMixin(PressureComparisonMixin):
             item = self._find_browser_item_by_uid(uid)
         previous = tree.blockSignals(True)
         try:
-            if not additive:
+            if additive:
+                for selected in tree.selectedItems():
+                    obj = self.workspace.scene_objects.get(selected.data(0, QtCore.Qt.UserRole))
+                    if obj is None or obj.kind != ObjectKind.PLANE:
+                        selected.setSelected(False)
+            else:
                 tree.clearSelection()
             if item is not None:
                 item.setSelected(not item.isSelected() if additive else True)
@@ -68,6 +73,11 @@ class PlaneSelectionMixin(PressureComparisonMixin):
             tree.blockSignals(previous)
         self._on_browser_select()
 
+    def _open_3d_plane_context_menu(self, uid, position):
+        if self._edit_mode is not None or self._plane_edit_enabled:
+            return
+        self._show_plane_context_menu(uid, position)
+
     def _show_plane_context_menu(self, uid, position):
         obj = self.workspace.scene_objects.get(uid)
         if obj is None or obj.kind != ObjectKind.PLANE:
@@ -78,21 +88,25 @@ class PlaneSelectionMixin(PressureComparisonMixin):
             previous.deleteLater()
         menu = QtWidgets.QMenu(self)
         self._plane_context_menu = menu
+        from .viewer import _parse_indexed_data_key
+        index = _parse_indexed_data_key(obj.data_key, 'plane')
         locked = self._plane_edit_enabled or self._edit_mode is not None or self._pipeline_thread is not None
         edit = menu.addAction('Edit Plane', lambda: self._edit_context_plane(uid))
         edit.setEnabled(not locked)
         pressure = menu.addAction('Calculate Pressure Difference', self._calculate_plane_pressure_difference)
-        pressure.setEnabled(len(self._pressure_pair_indices()) == 2 and not locked)
+        pair = self._pressure_pair_indices()
+        pressure.setEnabled(len(pair) == 2 and index in pair and not locked)
         pressure.setToolTip('Select exactly two planes. Direction: first selected minus last selected.')
         menu.addSeparator()
-        from .viewer import _parse_indexed_data_key
-        index = _parse_indexed_data_key(obj.data_key, 'plane')
+        rename = menu.addAction('Rename Plane…', lambda: self._rename_plane(index))
+        rename.setObjectName('renamePlane')
+        rename.setEnabled(not locked and index is not None)
         reverse = menu.addAction("Reverse Positive Flow Direction", lambda: self._reverse_plane_forward(index))
         reverse.setEnabled(not locked and index is not None)
         menu.addAction('Generate Pathlines for This Plane',
                        lambda: self._trigger_pathlines(plane_indices=[index], selected_plane_idx=index))
         selected = self._selected_plane_indices()
-        if len(selected) > 1:
+        if len(selected) > 1 and index in selected:
             menu.addAction(f'Generate Pathlines for Selected Planes ({len(selected)})',
                            lambda: self._trigger_pathlines(plane_indices=selected, selected_plane_idx=index))
         menu.addSeparator()
@@ -100,9 +114,38 @@ class PlaneSelectionMixin(PressureComparisonMixin):
         menu.addAction('Toggle Visibility', lambda: self._toggle_context_plane_visibility(uid))
         menu.addAction('Set Opacity…', lambda: self._set_context_plane_opacity(uid))
         menu.addAction('Reset Opacity (100%)', lambda: self._set_browser_opacity_for_items([item], 1.0))
-        menu.addAction('Delete', self._on_delete_object)
+        menu.addAction('Delete', lambda: self._on_delete_object(context_uid=uid))
         menu.popup(position)
         return menu
+
+    def _rename_plane(self, index):
+        if index is None or not 0 <= index < len(self.workspace.planes):
+            return
+        if self._edit_mode is not None or self._pipeline_running_guard("renaming a plane"):
+            return
+        from ..plane_io import assign_plane_names
+
+        ws = self.workspace
+        assign_plane_names(ws)
+        plane = ws.planes[index]
+        name, accepted = QtWidgets.QInputDialog.getText(
+            self, "Rename Plane", "Name (leave blank to restore default)", text=plane.display_name)
+        if not accepted or self.workspace is not ws:
+            return
+        name = name.strip()
+        override = name if name != plane.default_name else ""
+        index = next((i for i, item in enumerate(ws.planes) if item is plane), None)
+        if index is None or override == plane.name:
+            return
+        plane.name = override
+        self._update_plane_browser_name(index)
+        self._refresh_selection_info()
+        self._refresh_analysis_panel()
+        self.ortho_viewer._update_plane_metric_label()
+        try:
+            self._persist_plane_outputs(include_pixelwise=False)
+        except OSError as exc:
+            self._show_blocking_error(f"Could not save the plane name: {exc}", title="Rename Plane")
 
     def _reverse_plane_forward(self, index):
         if self._pipeline_running_guard("reversing plane flow direction"):

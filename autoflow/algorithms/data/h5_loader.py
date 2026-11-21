@@ -2,6 +2,8 @@
 
 import h5py
 import numpy as np
+from ...label_volume import checked_labels
+from ...grid import GridSpec
 from .h5_chunks import read_compressed_dataset
 from ...case_types import LoaderCapabilities
 from ..phase_correction import apply_background_phase_correction_to_complex, apply_background_phase_correction_to_mag_flow, background_phase_report_for_metadata
@@ -35,6 +37,7 @@ from .orientation import (
     _axis_pair,
     _reorient_component_abs,
     _reorient_component_signed,
+    _reorient_spatial_only,
     _reorient_real_valued_fields,
     reorient,
 )
@@ -52,6 +55,8 @@ def load_h5_data(
     reuse_existing_corr=False,
     preserve_source_sigma=False,
     parameter_overrides=None,
+    include_joint_magnitude=False,
+    correction_exclusion=None,
 ):
     parameter_overrides = normalize_input_parameters(parameter_overrides)
     target_spatial_order = ("LR", "AP", "FH")
@@ -68,6 +73,11 @@ def load_h5_data(
         group, group_name = _resolve_h5_data_group(handle, source_group=source_group)
         allow_untagged_root = bool(group is handle or len(candidate_names) <= 1)
         scopes = [group] if group is handle else [group, handle]
+        corrected = _read_h5_value_from_scopes(scopes, "PhaseCorrected", "BackgroundPhaseCorrected", default=False)
+        corrected_text = _coerce_h5_text_array(corrected, default=("false",))
+        phase_is_corrected = len(corrected_text) == 1 and corrected_text[0].lower() in {"true", "yes", "1"}
+        if phase_is_corrected:
+            cfg.enabled = cfg.write_cache = reuse_existing_corr = False
         VENC = _coerce_venc_array(group)
         if VENC.shape == (3,) and group is not handle:
             root_venc = _coerce_venc_array(handle)
@@ -79,8 +89,15 @@ def load_h5_data(
             name="Resolution",
             repeat_scalar=True,
         )
+        stored_origin = _read_h5_value_from_scopes(scopes, "Origin")
+        origin_convention = _coerce_h5_text_array(
+            _read_h5_value_from_scopes(scopes, "OriginConvention"),
+            default=("canonical_voxel_center",),
+        )[0].lower()
+        if origin_convention not in ("canonical_voxel_center", "stored_voxel_center"):
+            raise ValueError(f"Unsupported H5 OriginConvention {origin_convention!r}")
         origin = _coerce_h5_triplet(
-            _read_h5_value_from_scopes(scopes, "Origin", default=np.array([0.0, 0.0, 0.0], dtype=float)),
+            stored_origin,
             default=np.array([0.0, 0.0, 0.0], dtype=float),
             name="Origin",
             repeat_scalar=False,
@@ -108,14 +125,21 @@ def load_h5_data(
             # Do not overwrite caches tied to unchanged H5 acquisition metadata.
             cfg.write_cache = False
 
+        image = _find_h5_dataset(group, "img_complex", "flow", "img")
+        if image is not None and image.ndim >= 3 and min(image.shape[:3]) > 0:
+            source_grid = GridSpec.axis_aligned(image.shape[:3], resolution, origin, axes=spatial_order)
+            if stored_origin is not None and origin_convention == "stored_voxel_center":
+                origin = source_grid.canonical_origin()
+
         seg_ds = _find_h5_dataset_from_scopes(scopes, "segmask", "segmentation", "seg")
+        source_has_segmentation = seg_ds is not None
         if seg_ds is not None and bool(ignore_embedded_segmentation):
             seg_ds = None
         elif seg_ds is not None and bool(force_recompute_seg):
             seg_source = str(seg_ds.attrs.get("autoflow_source", "") or "").strip().lower()
             if seg_source == "auto_segmentation":
                 seg_ds = None
-        segmask = None if seg_ds is None else np.asarray(seg_ds[:], dtype=np.int16)
+        segmask = None if seg_ds is None else checked_labels(seg_ds[...])
 
         img_complex_ds = _find_h5_dataset(group, "img_complex")
         img_ds = _find_h5_dataset(group, "img")
@@ -124,6 +148,10 @@ def load_h5_data(
 
         meta = {
             "source_group": group_name,
+            "source_has_segmentation": source_has_segmentation,
+            "phase_is_corrected": phase_is_corrected,
+            "origin_convention_raw": origin_convention,
+            "origin_mm_raw": None if stored_origin is None else np.asarray(stored_origin, dtype=float).reshape(-1).tolist(),
             "spatial_order_raw": [str(x) for x in spatial_order[:3]],
             "venc_order_raw": [str(x) for x in venc_order[:3]],
             "force_recompute_seg": bool(force_recompute_seg),
@@ -134,12 +162,19 @@ def load_h5_data(
         if seg_ds is not None and seg_ds.name + "_geometry1mm" in handle:
             meta["geometry_cache_dataset"] = seg_ds.name + "_geometry1mm"
 
+        if correction_exclusion is not None:
+            correction_exclusion = np.asarray(correction_exclusion, dtype=bool)
+
         if img_complex_ds is not None:
+            source_exclusion = (None if correction_exclusion is None else
+                _reorient_spatial_only(correction_exclusion, target_spatial_order, spatial_order))
             img_complex = read_compressed_dataset(img_complex_ds)
             if img_complex.ndim != 5 or int(img_complex.shape[-1]) not in (4, 7):
                 raise ValueError(
                     f"legacy complex H5 expects XYZT4 or XYZT7 complex data (channels last), got {img_complex.shape}"
                 )
+            if include_joint_magnitude == "auto" and phase_is_corrected:
+                include_joint_magnitude = segmask is None
             if img_complex.ndim == 5 and img_complex.shape[-1] == 7:
                 loaded = _load_legacy_dual_venc_h5(
                     img_complex,
@@ -158,10 +193,19 @@ def load_h5_data(
                     allow_untagged_root=allow_untagged_root,
                     dual_venc_mode=dual_venc_mode,
                     reuse_existing_corr=reuse_existing_corr,
+                    include_joint_magnitude=include_joint_magnitude,
+                    excluded_voxels=source_exclusion,
                 )
                 loaded.source_group = group_name
                 loaded.metadata = dict(loaded.metadata or {})
                 loaded.metadata["input_parameter_overrides"] = parameter_overrides
+                loaded.metadata["source_has_segmentation"] = source_has_segmentation
+                loaded.metadata["phase_is_corrected"] = phase_is_corrected
+                if phase_is_corrected:
+                    for report in loaded.metadata["background_phase_correction"].values():
+                        report.update(applied=True, corr_source="already_corrected", skipped_reason="")
+                loaded.metadata["origin_convention_raw"] = origin_convention
+                loaded.metadata["origin_mm_raw"] = meta["origin_mm_raw"]
                 loaded.metadata.setdefault("h5_layout", "complex_img")
                 return loaded
             cfg, cached_corr, cache_report = _prepare_background_phase_corr_cache(
@@ -170,14 +214,24 @@ def load_h5_data(
                 reuse_existing_corr=reuse_existing_corr,
                 progress_callback=_progress_prefix(progress_callback, "h5_"),
             )
+            joint_magnitude = None
+            if include_joint_magnitude is True or (include_joint_magnitude == "auto" and
+                    (segmask is None or not (phase_is_corrected or cached_corr is not None))):
+                magnitude = np.abs(img_complex[..., 0])
+                for channel in range(1, 4):
+                    magnitude += np.abs(img_complex[..., channel])
+                joint_magnitude = _reorient_spatial_only(magnitude * .25, spatial_order, target_spatial_order)
             img_complex_corr, _stationary_mask_raw, corr_report = apply_background_phase_correction_to_complex(
                 img_complex,
                 config=cfg,
                 progress_callback=_progress_prefix(progress_callback, "h5_"),
                 source_mode="legacy_complex_h5",
                 cached_corr=cached_corr,
+                **({} if source_exclusion is None else {"excluded_voxels": source_exclusion}),
             )
             corr_report["cache_name"] = "corr"
+            if phase_is_corrected:
+                corr_report.update(applied=True, corr_source="already_corrected", skipped_reason="")
             _merge_background_phase_cache_report(corr_report, cache_report, reuse_existing_corr)
             if bool(cfg.write_cache) and bool(corr_report.get("applied", False)) and not bool(corr_report.get("cache_hit", False)):
                 corr_report["cache_written"] = bool(_write_background_phase_corr_cache(
@@ -196,7 +250,7 @@ def load_h5_data(
             sigma_raw = _sigma_from_complex(
                 img_complex if preserve_source_sigma else img_complex_use, VENC
             )
-            segmask_for_reorient = segmask if segmask is not None else np.zeros(mag.shape, dtype=np.int16)
+            segmask_for_reorient = segmask if segmask is not None else np.zeros((1, 1, 1), dtype=np.int16)
             # Reorient once in phase units.  The velocity conversion performed
             # by ``reorient(return_velocity=True)`` is a final scale; keeping
             # the phase result from this same call avoids a second full-volume
@@ -229,7 +283,7 @@ def load_h5_data(
                 "spatial_order_raw": [str(x) for x in spatial_order[:3]],
                 "venc_order_raw": [str(x) for x in venc_order[:3]],
             })
-            return normalize_loaded_case(
+            loaded = normalize_loaded_case(
                 flow=flow,
                 mag=mag_out,
                 segmentation=seg_r if segmask is not None else None,
@@ -261,6 +315,9 @@ def load_h5_data(
                     supports_plane_metrics=True,
                 ),
             )
+            if joint_magnitude is not None:
+                loaded.joint_magnitude["selected"] = joint_magnitude
+            return loaded
 
         flow_ds = _find_h5_dataset(group, "flow")
         mag_ds = _find_h5_dataset(group, "mag")
@@ -269,15 +326,15 @@ def load_h5_data(
         if normalized_layout or img_ds is not None:
             sigma_ds = _find_h5_dataset_from_scopes(scopes, "sigma")
             tke_ds = _find_h5_dataset_from_scopes(scopes, "tke_array", "tke")
-            sigma = None if sigma_ds is None else np.asarray(sigma_ds[:], dtype=np.float32)
-            tke_array = None if tke_ds is None else np.asarray(tke_ds[:], dtype=np.float32)
+            sigma = None if sigma_ds is None else read_compressed_dataset(sigma_ds, dtype=np.float32)
+            tke_array = None if tke_ds is None else read_compressed_dataset(tke_ds, dtype=np.float32)
             flow_is_phase_radians = False
             if normalized_layout:
-                flow_raw = np.asarray(flow_ds[:], dtype=np.float32)
-                mag_raw = np.asarray(mag_ds[:], dtype=np.float32)
+                flow_raw = read_compressed_dataset(flow_ds, dtype=np.float32)
+                mag_raw = read_compressed_dataset(mag_ds, dtype=np.float32)
                 layout_name = "normalized_h5"
             else:
-                img = np.asarray(img_ds[:])
+                img = read_compressed_dataset(img_ds)
                 if np.issubdtype(img.dtype, np.complexfloating):
                     raise ValueError(f"unsupported complex img layout: {path}")
                 img = _normalize_real_img_layout(img)
@@ -286,12 +343,6 @@ def load_h5_data(
                 flow_is_phase_radians = _flow_looks_like_phase_radians(flow_raw, VENC)
                 layout_name = "combined_img_real"
             source_shape = flow_raw.shape
-            # Preserve the raw phase before reorientation/rescaling.  The helper
-            # below may convert radians to velocity and permute axes, so using
-            # its output to reconstruct ``phase_wrapped`` would double-transform
-            # normalized real inputs.
-            phase_source_raw = np.array(flow_raw, copy=True) if flow_is_phase_radians else None
-            mag_source_raw = np.array(mag_raw, copy=True) if flow_is_phase_radians else None
             flow_raw, mag_raw, segmask_r, venc_new, res_new, sigma_r, tke_array_r = _reorient_real_valued_fields(
                 mag=mag_raw,
                 flow=flow_raw,
@@ -304,24 +355,14 @@ def load_h5_data(
                 venc_order=venc_order,
                 target_spatial_order=target_spatial_order,
                 target_venc_order=target_venc_order,
-                return_velocity=flow_is_phase_radians,
+                return_velocity=False,
             )
             phase_wrapped_r = None
             if flow_is_phase_radians:
-                seg_for_phase = segmask if segmask is not None else np.zeros(np.asarray(mag_raw).shape, dtype=np.int16)
-                phase_wrapped_r, _mp, _sp, _vp, _rp = reorient(
-                    np.asarray(mag_source_raw),
-                    np.asarray(phase_source_raw),
-                    seg_for_phase,
-                    venc=VENC,
-                    resolution=resolution,
-                    spatial_order=spatial_order,
-                    venc_order=venc_order,
-                    target_spatial_order=target_spatial_order,
-                    target_venc_order=target_venc_order,
-                    return_velocity=False,
-                    normalize_mag=False,
-                )
+                phase_wrapped_r = flow_raw
+                flow_raw = np.empty_like(phase_wrapped_r)
+                np.divide(phase_wrapped_r, np.pi, out=flow_raw)
+                flow_raw *= np.asarray(venc_new, dtype=np.float32)
             source_pairs = [_axis_pair(axis) for axis in source_spatial_order]
             cache_shape = tuple(source_shape[source_pairs.index(_axis_pair(axis))]
                                 for axis in target_spatial_order) + tuple(source_shape[3:])
@@ -348,10 +389,13 @@ def load_h5_data(
                 config=cfg,
                 progress_callback=_progress_prefix(progress_callback, "h5_"),
                 cached_corr=cached_corr,
+                **({} if correction_exclusion is None else {"excluded_voxels": correction_exclusion}),
             )
             corr_report["cache_name"] = "corr"
+            if phase_is_corrected:
+                corr_report.update(applied=True, corr_source="already_corrected", skipped_reason="")
             _merge_background_phase_cache_report(corr_report, cache_report, reuse_existing_corr)
-            if phase_wrapped_r is not None and corr_report.get("applied"):
+            if phase_wrapped_r is not None and corr_report.get("applied") and not phase_is_corrected:
                 phase = np.pi * flow_corr / np.asarray(venc_new).reshape((1, 1, 1, 1, 3))
                 phase_wrapped_r = np.angle(np.exp(1j * phase)).astype(np.float32)
             if bool(cfg.write_cache) and bool(corr_report.get("applied", False)) and not bool(corr_report.get("cache_hit", False)):

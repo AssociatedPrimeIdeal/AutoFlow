@@ -1,4 +1,4 @@
-"""Open only graph cycles with a filled-disk certificate inside the lumen."""
+"""Open cycles by the lumen coverage of their physical triangle fan."""
 
 import networkx as nx
 import numpy as np
@@ -6,16 +6,15 @@ from scipy.ndimage import distance_transform_edt
 
 from ..core.models import GraphData
 from ..task_control import check_cancelled
+from .fan_area import fan_area
 from .graph import graph_to_networkx
 
 
 def open_redundant_cycles(graph, support_mask, spacing=(1, 1, 1), *, origin=(0, 0, 0)):
     """Remove one existing edge of each certified redundant basis cycle.
 
-    A fan spanning the cycle must fit entirely inside the voxel-solid lumen.
-    EDT balls certify triangle containment; an unresolved triangle keeps the
-    cycle. This sufficient condition deliberately leaves uncertain cycles.
-    It is not a classifier of anatomical versus segmentation-induced rings.
+    At least 90% of the fan area must lie inside the working mask.
+    EDT clearance selects the cut edge after the area check.
     Points, endpoints, physical components and all other edges are preserved.
     Remaining cycles receive ordinary downstream branch processing.
     """
@@ -33,7 +32,7 @@ def open_redundant_cycles(graph, support_mask, spacing=(1, 1, 1), *, origin=(0, 
     net.add_edges_from(sorted((tuple(sorted(e, key=key)) for e in source.edges()),
                              key=lambda e: (key(e[0]), key(e[1]))))
     rank = lambda g: g.number_of_edges()-g.number_of_nodes()+nx.number_connected_components(g)
-    report = dict(schema='autoflow.lumen_cycle_opening.v1', status='unchanged',
+    report = dict(schema='autoflow.lumen_cycle_opening.v2', min_area_fraction=.9, status='unchanged',
         cycle_rank_before=rank(net), cycle_rank_after=rank(net), removed_edge_count=0,
         decisions=[], component_connectivity_preserved=True, points_unchanged=True)
     if report['cycle_rank_before'] == 0:
@@ -65,30 +64,6 @@ def open_redundant_cycles(graph, support_mask, spacing=(1, 1, 1), *, origin=(0, 
         return float(radii[tuple(index)]-half_diagonal-
                      np.linalg.norm(point-(local_origin+index*step)))
 
-    def certificate(curve):
-        center = curve.mean(axis=0)
-        if clearance(center) <= 0:
-            return False
-        pending = [(np.array([center,a,b]), 0) for a,b in zip(curve,np.roll(curve,-1,axis=0))]
-        checked = 0
-        while pending:
-            check_cancelled()
-            triangle, depth = pending.pop()
-            midpoint = triangle.mean(axis=0)
-            radius = clearance(midpoint)
-            if radius >= np.linalg.norm(triangle-midpoint,axis=1).max()+1e-9:
-                continue
-            checked += 1
-            if radius <= 0 or depth >= 18 or checked >= 10000:
-                return False
-            pairs = [(0,1),(1,2),(2,0)]
-            a,b = max(pairs,key=lambda pair: np.linalg.norm(triangle[pair[0]]-triangle[pair[1]]))
-            c = 3-a-b
-            middle = .5*(triangle[a]+triangle[b])
-            pending.extend([(np.array([triangle[a],middle,triangle[c]]),depth+1),
-                            (np.array([middle,triangle[b],triangle[c]]),depth+1)])
-        return True
-
     def canonical(cycle):
         first = min(range(len(cycle)),key=lambda i:key(cycle[i]))
         cycle = cycle[first:]+cycle[:first]
@@ -103,15 +78,17 @@ def open_redundant_cycles(graph, support_mask, spacing=(1, 1, 1), *, origin=(0, 
         if not all(net.has_edge(a,b) for a,b in edges):
             continue
         curve = points[cycle]
-        record = dict(points_mm=curve.tolist(), decision='retained', reason='filled_disk_not_certified')
+        record = dict(points_mm=curve.tolist(), decision='retained', reason='area_fraction_below_threshold')
         report['decisions'].append(record)
-        if not certificate(curve):
+        check_cancelled()
+        record.update(fan_area(curve, mask, step, origin))
+        if record['inside_area_fraction'] + 1e-12 < report['min_area_fraction']:
             continue
         # Prefer the least central existing edge; geometry breaks exact ties.
         a,b = min(edges,key=lambda e:(clearance(.5*(points[e[0]]+points[e[1]])),
                                      tuple(sorted((key(e[0]),key(e[1]))))))
         net.remove_edge(a,b)
-        record.update(decision='opened', reason='filled_disk_inside_lumen',
+        record.update(decision='opened', reason='area_fraction_at_or_above_threshold',
                       removed_edge_points_mm=points[[a,b]].tolist())
         report['removed_edge_count'] += 1
     report['cycle_rank_after'] = rank(net)

@@ -1,13 +1,34 @@
 """Contextual workspace panels and selected-layer appearance controls."""
 
+from pathlib import Path
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.models import ObjectKind
 from .parameter_help import bind_help
-from .browser import BrowserInlineMixin
+from .browser import BrowserStateMixin
 
 
-class WorkspaceLayoutMixin(BrowserInlineMixin):
+class ElidingLabel(QtWidgets.QLabel):
+    def __init__(self):
+        super().__init__()
+        self._full_text = ""
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+
+    def setText(self, text):
+        self._full_text = text
+        self._update_text()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_text()
+
+    def _update_text(self):
+        text = self.fontMetrics().elidedText(self._full_text, QtCore.Qt.ElideRight, self.contentsRect().width())
+        super().setText(text)
+
+
+class WorkspaceLayoutMixin(BrowserStateMixin):
     def _build_layer_appearance(self, layout):
         self.appearance_scroll = QtWidgets.QScrollArea()
         self.appearance_scroll.setObjectName('selectedLayerAppearance')
@@ -45,35 +66,19 @@ class WorkspaceLayoutMixin(BrowserInlineMixin):
         layout.addWidget(self.appearance_scroll)
 
     def _finish_compact_workspace(self, log_widget):
-        self._build_inline_inspector()
+        self._build_selection_details()
         self.log_dock = QtWidgets.QDockWidget('Log', self)
         self.log_dock.setObjectName('LogDock')
         self.log_dock.setWidget(log_widget)
         self.addDockWidget(QtCore.Qt.BottomDockWidgetArea, self.log_dock)
         self.log_dock.hide()
         self.pwv_dock.hide()
-        self.qc_page = QtWidgets.QStackedWidget()
-        self.qc_page.setObjectName('qcPage')
-        self.qc_empty = QtWidgets.QWidget()
-        empty_layout = QtWidgets.QVBoxLayout(self.qc_empty)
-        empty_layout.addStretch(1)
-        self.qc_empty_label = QtWidgets.QLabel('Load a case to view its QC report.')
-        self.qc_empty_label.setAlignment(QtCore.Qt.AlignCenter)
-        self.qc_empty_label.setStyleSheet('font-size: 16px;')
-        empty_layout.addWidget(self.qc_empty_label)
-        self.btn_generate_quality = QtWidgets.QPushButton('Generate QC')
-        self.btn_generate_quality.setObjectName('generateCaseQC')
-        self.btn_generate_quality.setEnabled(False)
-        self.btn_generate_quality.clicked.connect(self._generate_case_qc)
-        empty_layout.addWidget(self.btn_generate_quality, alignment=QtCore.Qt.AlignCenter)
-        empty_layout.addStretch(1)
-        self.qc_page.addWidget(self.qc_empty)
-        self.workspace_pages.addWidget(self.qc_page)
         self._document_dock_state = None
         self.workspace_pages.currentChanged.connect(self._sync_workspace_docks)
         view_menu = self.view_menu
         view_menu.addSeparator()
         view_menu.addAction(self.pwv_dock.toggleViewAction())
+        view_menu.addAction(self.segmentation_dock.toggleViewAction())
         view_menu.addAction(self.log_dock.toggleViewAction())
         self.log_toggle = QtWidgets.QToolButton()
         self.log_toggle.setDefaultAction(self.log_dock.toggleViewAction())
@@ -81,22 +86,109 @@ class WorkspaceLayoutMixin(BrowserInlineMixin):
         self._measurement_plane = None
         self._sync_context_panels()
 
+    def _build_selection_details(self):
+        scroll = QtWidgets.QScrollArea(self.details_panel)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.details_layout.addWidget(scroll)
+        self.selection_details = QtWidgets.QFrame(scroll)
+        self.selection_details.setObjectName("selectionDetails")
+        details = QtWidgets.QVBoxLayout(self.selection_details)
+        details.setContentsMargins(10, 6, 10, 6)
+        details.setSpacing(6)
+        details.addWidget(self.selection_tabs)
+        self.details_placeholder = QtWidgets.QLabel("Select a path, plane, or layer.")
+        self.details_placeholder.setWordWrap(True)
+        details.addWidget(self.details_placeholder)
+        self._build_pwv_dock()
+        details.addWidget(self.pwv_dock)
+        self.appearance_toggle = QtWidgets.QToolButton()
+        self.appearance_toggle.setObjectName("browserAppearanceToggle")
+        self.appearance_toggle.setText("Appearance")
+        self.appearance_toggle.setCheckable(True)
+        self.appearance_toggle.setArrowType(QtCore.Qt.RightArrow)
+        self.appearance_toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self.appearance_toggle.toggled.connect(self._toggle_selection_appearance)
+        details.addWidget(self.appearance_toggle)
+        details.addWidget(self.appearance_scroll)
+        details.addStretch()
+        self.appearance_panel.setTitle("")
+        self.appearance_panel.setFlat(True)
+        scroll.setWidget(self.selection_details)
+        self._selection_details_timer = QtCore.QTimer(self)
+        self._selection_details_timer.setSingleShot(True)
+        self._selection_details_timer.timeout.connect(self._refresh_detail_controls)
+        self._selection_details_key = None
+
+    def _toggle_selection_appearance(self, checked):
+        direction = QtCore.Qt.DownArrow if checked else QtCore.Qt.RightArrow
+        self.appearance_toggle.setArrowType(direction)
+        self.appearance_scroll.setVisible(checked and bool(self._browser_selected_objects()))
+
+    def _queue_detail_refresh(self):
+        timer = getattr(self, "_selection_details_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start(0)
+
+    def _refresh_detail_controls(self):
+        controls = self.plane_controls_scroll.widget()
+        show = (self._plane_edit_enabled or not self.btn_undo_plane.isHidden()
+                or not self.btn_redo_plane.isHidden() or self._plane_jobs.is_running)
+        self.plane_controls_scroll.setVisible(show)
+        self.plane_controls_scroll.setFixedHeight(min(320, controls.sizeHint().height() + 4))
+        has_rows = not self.text_plane_info.title.isHidden() and bool(self.text_plane_info._row_labels)
+        has_curve = not self.pwv_dock.isHidden() and self._analysis_mode() == "plane_curve"
+        self.btn_plane_details.setVisible(has_rows and has_curve)
+        expanded = self.btn_plane_details.isChecked()
+        self.btn_plane_details.setArrowType(QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow)
+        self.text_plane_info.rows.setVisible(has_rows and (not has_curve or expanded))
+
+    def _set_image_preset(self, index):
+        self._image_preset_override = int(index)
+        self._sync_image_preset()
+
+    def _sync_image_preset(self):
+        if self._image_preset_workspace is not self.workspace:
+            self._image_preset_workspace = self.workspace
+            self._image_preset_override = None
+        selected = 0 <= self._selected_plane_index < len(self.workspace.planes)
+        index = self._image_preset_override
+        if self._edit_mode is not None:
+            index = 0
+        elif self._plane_edit_enabled:
+            index = 1
+        elif index is None:
+            index = int(selected)
+        with QtCore.QSignalBlocker(self.view_preset):
+            self.view_preset.setCurrentIndex(index)
+        self.view_preset.setEnabled(self._edit_mode is None and not self._plane_edit_enabled)
+        primary = self.ortho_viewer if index else self.locator_panel
+        splitter = self.image_splitter
+        if splitter.widget(0) is not primary:
+            current_sizes = splitter.sizes()
+            if all(current_sizes):
+                self._image_preset_sizes[1-index] = current_sizes
+            splitter.insertWidget(0, primary)
+            splitter.setSizes(self._image_preset_sizes[index])
+            splitter.setStretchFactor(0, 3)
+            splitter.setStretchFactor(1, 1 if index else 2)
+        self.ortho_viewer.set_plane_review(bool(index))
+
     def _select_workflow_page(self, key):
         for index in range(self.workflow_tabs.count()):
             if self._workflow_stage_key(index) == key:
                 blocker = QtCore.QSignalBlocker(self.workflow_tabs)
                 self.workflow_tabs.setCurrentIndex(index)
                 del blocker
-                self._on_workflow_stage_changed(index, open_report=False)
+                self._on_workflow_stage_changed(index)
                 return
 
-    def _reopen_workflow_page(self, index):
-        if index == self.workflow_tabs.currentIndex() and self._workflow_stage_key(index) == 'review':
-            if self.workspace_pages.currentWidget() is self.workspace_page:
-                self._on_workflow_stage_changed(index)
-
     def _inspect_qc_in_3d(self):
-        self.workspace_pages.setCurrentWidget(self.workspace_page)
+        if self.workspace_pages.currentWidget() is not self.workspace_page:
+            self._select_workflow_page("input")
+        self._refresh_quality_panel()
+        self.mid_splitter.widget(1).show()
         self.review_panel.show()
         self.mid_splitter.setSizes([330, 360])
         self.scene.request_render()
@@ -111,7 +203,7 @@ class WorkspaceLayoutMixin(BrowserInlineMixin):
         elif self._document_dock_state is not None:
             stage = self._workflow_stage_key()
             for key, dock in docks.items():
-                allowed = stage == 'segmentation' if key == 'segmentation' else stage in {'hemodynamics', 'review'}
+                allowed = stage == "correction" if key == "segmentation" else True
                 dock.setVisible(self._document_dock_state.get(key, False) and allowed)
             self._document_dock_state = None
 
@@ -131,12 +223,28 @@ class WorkspaceLayoutMixin(BrowserInlineMixin):
         title = QtWidgets.QLabel('Export')
         title.setStyleSheet('font-size: 24px; font-weight: 600;')
         layout.addWidget(title)
+        review = QtWidgets.QHBoxLayout()
+        self.btn_review_findings = QtWidgets.QPushButton("QC Marks and Notes")
+        self.btn_review_findings.clicked.connect(self._inspect_qc_in_3d)
+        review.addWidget(self.btn_review_findings)
+        report = QtWidgets.QPushButton("View QC Report")
+        report.clicked.connect(self._on_open_case_qc)
+        review.addWidget(report)
+        review.addStretch()
+        layout.addLayout(review)
         self.export_output_label = QtWidgets.QLabel()
         self.export_output_label.setWordWrap(True)
         self.export_output_label.setTextFormat(QtCore.Qt.PlainText)
         self.export_output_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-        self.export_output_label.setStyleSheet('font-size: 14px;')
-        layout.addWidget(self.export_output_label)
+        folder = QtWidgets.QHBoxLayout()
+        folder.addWidget(self.export_output_label, 1)
+        default_folder = QtWidgets.QPushButton('Default folder…')
+        default_folder.clicked.connect(self._on_choose_results_folder)
+        folder.addWidget(default_folder)
+        self.btn_open_results_folder = QtWidgets.QPushButton('Open folder')
+        self.btn_open_results_folder.clicked.connect(self._on_open_results_folder)
+        folder.addWidget(self.btn_open_results_folder)
+        layout.addLayout(folder)
         self._export_case_buttons = []
 
         def group(title, buttons):
@@ -152,7 +260,9 @@ class WorkspaceLayoutMixin(BrowserInlineMixin):
             layout.addWidget(box)
 
         group('Reports', [self.btn_export_analysis_report, self.btn_export_quality])
-        group('Plane coordinates', [self.btn_export_planes])
+        self.btn_export_plane_measurements = QtWidgets.QPushButton('Plane Measurements…')
+        self.btn_export_plane_measurements.clicked.connect(self._on_export_plane_measurements)
+        group('Planes', [self.btn_export_planes, self.btn_export_plane_measurements])
         videos = []
         for label, callback, name in [
                 ('Export videos…', self._on_export_videos, 'exportVideos'),
@@ -170,28 +280,103 @@ class WorkspaceLayoutMixin(BrowserInlineMixin):
         page.setWidget(body)
         self.workspace_pages.addWidget(page)
 
+    def _results_root(self):
+        settings = QtCore.QSettings("AutoFlow", "AutoFlow")
+        selected = settings.value("paths/results_root", "", type=str)
+        if selected:
+            return Path(selected).expanduser()
+        documents = QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.DocumentsLocation)
+        return Path(documents or Path.home() / "Documents") / "AutoFlow" / "Results"
+
+    def _case_results_path(self, workspace=None):
+        workspace = self.workspace if workspace is None else workspace
+        if workspace.data_loaded and workspace.paths.output_dir:
+            try:
+                return Path(self.pipeline._output_dir(workspace, reserve=False))
+            except OSError:
+                return Path(workspace.paths.output_dir)
+        return self._results_root()
+
+    def _on_open_results_folder(self):
+        target = self._case_results_path().resolve()
+        if target.is_dir():
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(target)))
+
+    def _select_case_export_path(self, title, filename, file_filter):
+        from ..case_output import timestamped_export_path
+
+        directory = self._case_results_path()
+        default = timestamped_export_path(directory, filename)
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, title, default, file_filter)
+        if not path:
+            return ""
+        path = Path(path)
+        suffix = Path(filename).suffix
+        if path.suffix.lower() != suffix:
+            path = path.with_name(path.name + suffix)
+        if path.parent.resolve() == directory.resolve():
+            try:
+                parent = Path(self.pipeline._output_dir(self.workspace))
+            except OSError as exc:
+                self._show_blocking_error(f"Unable to write to the results folder: {exc}", title=title)
+                return ""
+            path = parent / path.name
+            self._refresh_export_page()
+        return str(path)
+
+    def _on_choose_results_folder(self):
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Choose Default Results Folder",
+                                                            str(self._results_root()))
+        if folder:
+            QtCore.QSettings("AutoFlow", "AutoFlow").setValue("paths/results_root", folder)
+            self._refresh_export_page()
+            self.statusBar().showMessage("Results folder set for newly opened cases.", 6000)
+
     def _on_open_export_page(self):
         self._select_workflow_page('export')
 
     def _refresh_export_page(self):
-        self.export_output_label.setText(
-            str(self.pipeline._output_dir(self.workspace)) if self.workspace.data_loaded
-            else 'Load a case to export results.')
+        self.btn_review_findings.setEnabled(bool(self.workspace.data_loaded))
+        from ..core.plane_state import current_plane_metrics
+
+        path = self._case_results_path()
+        self.export_output_label.setText(str(path))
+        self.btn_open_results_folder.setEnabled(path.is_dir())
         for button in self._export_case_buttons:
             button.setEnabled(bool(self.workspace.data_loaded))
+        self.btn_export_planes.setEnabled(self.workspace.data_loaded and bool(self.workspace.planes))
+        self.btn_export_plane_measurements.setEnabled(bool(current_plane_metrics(self.workspace)))
 
     def _build_browser_tools(self, layout):
         row = QtWidgets.QHBoxLayout()
         title = QtWidgets.QLabel('Browser')
         title.setObjectName('browserTitle')
         row.addWidget(title, 1)
-        self.btn_browser_add_plane = QtWidgets.QPushButton('+ Add plane')
+        self.btn_browser_add_plane = QtWidgets.QToolButton()
+        self.btn_browser_add_plane.setText('+ Add plane')
+        self.btn_browser_add_plane.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        self.btn_browser_add_plane.clicked.connect(lambda: self._add_plane_from_browser(2))
         menu = QtWidgets.QMenu(self.btn_browser_add_plane)
-        for label, index in [('At cursor', 0), ('On selected path', 1)]:
+        for label, index in [('After previous plane', 2), ('At cursor', 0), ('On selected path', 1)]:
             action = menu.addAction(label)
             action.triggered.connect(lambda checked=False, source=index: self._add_plane_from_browser(source))
         coordinates = menu.addAction('At coordinates…')
         coordinates.triggered.connect(self._add_plane_at_coordinates)
+        offset_widget = QtWidgets.QWidget(menu)
+        offset_layout = QtWidgets.QHBoxLayout(offset_widget)
+        offset_layout.addWidget(QtWidgets.QLabel('Normal offset'))
+        self.spin_next_plane_offset = QtWidgets.QDoubleSpinBox()
+        self.spin_next_plane_offset.setRange(.1, 1000.)
+        self.spin_next_plane_offset.setDecimals(1)
+        self.spin_next_plane_offset.setSuffix(' mm')
+        self.spin_next_plane_offset.setValue(self._next_plane_offset())
+        self.spin_next_plane_offset.valueChanged.connect(lambda value:
+            self.workspace.render_settings.setdefault('plane_editing', {}).update(normal_offset_mm=float(value)))
+        offset_layout.addWidget(self.spin_next_plane_offset)
+        offset_action = QtWidgets.QWidgetAction(menu)
+        offset_action.setDefaultWidget(offset_widget)
+        menu.addSeparator()
+        menu.addAction(offset_action)
         button = self.btn_browser_add_plane
         button.setMenu(menu)
         button.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
@@ -218,7 +403,6 @@ class WorkspaceLayoutMixin(BrowserInlineMixin):
                 self.combo_analysis_mode.setCurrentIndex(index)
         if self.workspace_pages.currentWidget() is self.workspace_page:
             self.pwv_dock.show()
-            self.pwv_dock.raise_()
         elif self._document_dock_state is not None:
             self._document_dock_state['measurements'] = True
         self._refresh_analysis_panel()
@@ -228,18 +412,25 @@ class WorkspaceLayoutMixin(BrowserInlineMixin):
         self._sync_context_panels()
 
     def _sync_context_panels(self):
-        if not hasattr(self, '_inline_inspector'):
+        if not hasattr(self, 'selection_details'):
             return
+        self._sync_image_preset()
         self.btn_browser_add_plane.setEnabled(bool(self.workspace.data_loaded) and not self._plane_edit_enabled and self._edit_mode is None)
         items = self.tree_objects.selectedItems()
         self.btn_delete_obj.setEnabled(bool(items) and not self._plane_edit_enabled and self._edit_mode is None)
         current = self.tree_objects.currentItem()
         item = current if current in items else (items[0] if items else None)
         if item is None:
-            self._detach_inline_inspector()
-            self._inline_selection_key = None
+            self._selection_details_key = None
+            self._measurement_plane = None
             self.selection_tabs.hide()
+            self.appearance_toggle.hide()
+            self.appearance_scroll.hide()
+            self.details_placeholder.show()
+            if self._analysis_mode() == "plane_curve":
+                self.pwv_dock.hide()
             return
+        self.details_placeholder.hide()
         plane = int(self._selected_plane_index)
         node = item.data(0, int(QtCore.Qt.UserRole)+1)
         single = len(items) == 1
@@ -271,21 +462,23 @@ class WorkspaceLayoutMixin(BrowserInlineMixin):
                 subtitle = '3D layer'
             information.set_summary(title, subtitle, [], '', plain_text=title)
         information.header_layout.addWidget(self.btn_measurements)
-        self.btn_measurements.setVisible(has_plane or has_path)
         self.selection_tabs.show()
         key = tuple(self._browser_view_key(selected) for selected in items)
-        changed = key != getattr(self, '_inline_selection_key', None)
+        changed = key != self._selection_details_key
         if changed:
-            self._inline_selection_key = key
+            self._selection_details_key = key
             self.appearance_toggle.setChecked(not (has_plane or has_path))
+        self.appearance_toggle.setVisible(bool(self._browser_selected_objects()))
         self._refresh_layer_appearance(self._browser_selected_objects())
-        self._attach_inline_inspector(item, expand=changed or item.isExpanded())
-        self.btn_browser_add_plane.setEnabled(bool(self.workspace.data_loaded) and not self._plane_edit_enabled and self._edit_mode is None)
+        self._toggle_selection_appearance(self.appearance_toggle.isChecked())
         identity = (id(self.workspace.planes[plane]), plane) if has_plane else None
         if identity is not None and identity != getattr(self, '_measurement_plane', None):
             self._show_measurements('plane_curve')
+        elif identity is None and self._measurement_plane is not None and self._analysis_mode() == "plane_curve":
+            self.pwv_dock.hide()
+        self.btn_measurements.setVisible((has_plane or has_path) and self.pwv_dock.isHidden())
         self._measurement_plane = identity
-        self._queue_inline_inspector_size()
+        self._queue_detail_refresh()
 
     def _refresh_layer_appearance(self, objects):
         if not hasattr(self, 'appearance_scroll'):
@@ -323,7 +516,7 @@ class WorkspaceLayoutMixin(BrowserInlineMixin):
     def _size_layer_appearance(self):
         self.appearance_layout.activate()
         self.appearance_scroll.setFixedHeight(min(420, max(70, self.appearance_panel.sizeHint().height() + 4)))
-        self._queue_inline_inspector_size()
+        self._queue_detail_refresh()
 
     def _set_layer_cmap(self, value):
         if not self.scene:

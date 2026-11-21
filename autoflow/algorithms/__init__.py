@@ -47,8 +47,6 @@ from .preprocess import (
     _component_bbox,
     _preprocess_single_component,
     preprocess_mask_for_skeleton,
-    separate_longitudinal_label_contacts,
-    separate_special_label_contacts,
     largest_connected_component,
 )
 
@@ -190,8 +188,6 @@ __all__ = [
     "filter_4d_labeled_components",
     "remove_small_cc_from_binary_mask",
     "preprocess_mask_for_skeleton",
-    "separate_longitudinal_label_contacts",
-    "separate_special_label_contacts",
     "largest_connected_component",
     "generate_skeleton_from_mask3d",
     "generate_three_pass_special_skeleton",

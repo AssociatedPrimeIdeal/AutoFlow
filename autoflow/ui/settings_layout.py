@@ -5,7 +5,7 @@ from ..core.models import StepId
 
 def compact_action_sections(action, sections):
     basic_fields = {
-        StepId.GENERATE_SKELETON: {'special_handling', 'remove_small_cc'},
+        StepId.GENERATE_SKELETON: {'remove_small_cc'},
         StepId.GENERATE_GRAPH: {'cycle_flow_threshold', 'cycle_preserve_connectivity'},
         StepId.GENERATE_PLANES: {'positions_file', 'import_mode', 'plane_mode', 'label_rules_file', 'label_rules', 'plane_count',
                                'anchor', 'direction', 'spacing_mode', 'spacing_ratio',

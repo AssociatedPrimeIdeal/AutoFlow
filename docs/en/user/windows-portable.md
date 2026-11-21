@@ -8,7 +8,7 @@ Automatic GitHub Windows builds and Releases are disabled. Pushes and pull reque
 
 1. Open [GitHub Releases](https://github.com/AssociatedPrimeIdeal/AutoFlow/releases) and download the latest portable ZIP or every archive part with the joiner and manifest. See [Windows build instructions](../developer/windows-packaging.md) for local builds.
 2. Extract the complete ZIP to a writable, short **ASCII/English path**, for example `D:\AutoFlow`. Keep every extracted file and folder together. GUST's CUDA compiler cannot resolve its bundled headers through a Chinese/non-ASCII installation path.
-3. Double-click `AutoFlow.exe`. The portable package does not include documentation.
+3. Double-click `AutoFlow.exe`. The launcher and the AutoFlow window use the penguin icon shown in the project README. The portable package does not include documentation.
 
 Python, Conda, Git, and a system-wide CUDA Toolkit are not required on the destination PC. The application includes its own Python, CUDA runtime libraries, CuPy compilation components, Qt/VTK libraries, and FFmpeg encoder. Use Windows 10/11 x64. GPU features require an NVIDIA GPU and a driver compatible with CUDA 13. GUST requires CUDA; other algorithms retain their existing CPU support. Large 4D cases may exceed a laptop GPU's memory even when the runtime is installed correctly.
 

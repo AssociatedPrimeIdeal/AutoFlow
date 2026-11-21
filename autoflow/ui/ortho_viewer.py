@@ -28,19 +28,21 @@ from .viewer_display import OrthoDisplayMixin
 
 
 class ReorderableSliceContainer(QtWidgets.QWidget):
-    """Vertical host that lets users reorder slice viewers by dragging them."""
+    """Host orthogonal slices in an overview stack or plane review grid."""
 
     orderChanged = QtCore.Signal(list)
 
     def __init__(self, views, order=None, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
-        self._layout = QtWidgets.QVBoxLayout(self)
+        self._layout = QtWidgets.QGridLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(4)
         self._views = dict(views)
         self._order = []
         self._pinned_first = None
+        self._plane_review = False
+        self._maximized = None
         self._drag_name = None
         self._drag_start = None
         for name, view in self._views.items():
@@ -53,24 +55,57 @@ class ReorderableSliceContainer(QtWidgets.QWidget):
         return list(self._order)
 
     def set_order(self, order, *, emit=True):
-        normalized = [str(name) for name in list(order or []) if str(name) in self._views]
+        normalized = list(dict.fromkeys(str(name) for name in order or [] if str(name) in self._views))
         normalized.extend(name for name in self._views if name not in normalized)
         if self._pinned_first in normalized:
             normalized.remove(self._pinned_first)
             normalized.insert(0, self._pinned_first)
-        while self._layout.count():
-            item = self._layout.takeAt(0)
-            if item.widget() is not None:
-                item.widget().setParent(self)
         self._order = normalized
-        for name in normalized:
-            self._layout.addWidget(self._views[name], 1)
+        self._layout_views()
         if emit:
             self.orderChanged.emit(self.order())
 
     def set_pinned_first(self, name=None):
         self._pinned_first = str(name) if name in self._views else None
         self.set_order(self._order, emit=False)
+
+    def set_plane_review(self, enabled):
+        if self._plane_review != enabled:
+            self._plane_review = enabled
+            self._layout_views()
+
+    @property
+    def plane_review(self):
+        return self._plane_review
+
+    def set_maximized(self, name):
+        self._maximized = name
+        self._layout_views()
+
+    def _layout_views(self):
+        while self._layout.count():
+            self._layout.takeAt(0)
+        for row in range(3):
+            self._layout.setRowStretch(row, 0)
+        self._layout.setColumnStretch(0, 1)
+        self._layout.setColumnStretch(1, int(self._plane_review and self._maximized is None))
+        for index, name in enumerate(self._order):
+            view = self._views[name]
+            view.setVisible(self._maximized in {None, name})
+            if self._maximized == name:
+                self._layout.addWidget(view, 0, 0)
+                self._layout.setRowStretch(0, 1)
+            elif self._maximized is not None:
+                continue
+            elif not self._plane_review:
+                self._layout.addWidget(view, index, 0)
+                self._layout.setRowStretch(index, 1)
+            elif index == 0:
+                self._layout.addWidget(view, 0, 0, 1, 2)
+                self._layout.setRowStretch(0, 2)
+            else:
+                self._layout.addWidget(view, 1, index - 1)
+                self._layout.setRowStretch(1, 1)
 
     def eventFilter(self, watched, event):
         if event.type() == QtCore.QEvent.Type.MouseButtonPress and event.button() == QtCore.Qt.MouseButton.LeftButton:
@@ -107,10 +142,11 @@ class ReorderableSliceContainer(QtWidgets.QWidget):
         if name not in self._order:
             event.ignore()
             return
-        y = int(event.position().toPoint().y())
+        point = event.position().toPoint()
         target = len(self._order)
         for index, item_name in enumerate(self._order):
-            if y < self._views[item_name].geometry().center().y():
+            rect = self._views[item_name].geometry()
+            if (rect.contains(point) if self._plane_review else point.y() < rect.center().y()):
                 target = index
                 break
         updated = list(self._order)
@@ -139,6 +175,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self.workspace = workspace
         self._selected_plane_idx = None
         self._plane_rotation_enabled = False
+        self.show_plane_metric_summary = True
         self._plane_browse_offsets = dict.fromkeys(("axial", "coronal", "sagittal"), 0.0)
         self._plane_rotation_reference = None
         self._plane_reference_bases = None
@@ -150,7 +187,6 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self._cache = {}
         from .gpu_sampling import CudaSliceSampler
         self._gpu_slice_sampler = CudaSliceSampler()
-        self._axis_sample_cache = ByteLRUCache(64 * 1024 ** 2)
         self._overlay_rgba_cache = ByteLRUCache(64 * 1024 ** 2)
         self._playback_active = False
         self._pending_cursor = None
@@ -290,12 +326,12 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self.btn_edit_contour.setCheckable(True)
         self.btn_edit_contour.setEnabled(False)
         self.btn_edit_contour.toggled.connect(self._toggle_plane_roi_editor)
-        self.check_roi_all_frames = QtWidgets.QCheckBox("Apply to all frames")
+        self.check_roi_all_frames = QtWidgets.QCheckBox("All phases")
         self.check_roi_all_frames.setChecked(True)
         self.check_roi_all_frames.setToolTip(
             "Off: edit the current phase; later missing phases may reuse this contour. "
             "On: copy the same plane-local contour to every phase of this plane. "
-            "Existing contours in those phases are replaced when you Apply ROI."
+            "Done fixes the selected scope."
         )
         self.check_roi_all_frames.toggled.connect(self._on_roi_scope_changed)
         self.btn_undo_plane_roi = QtWidgets.QToolButton()
@@ -305,8 +341,8 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self.btn_redo_plane_roi.setText("Redo")
         self.btn_redo_plane_roi.clicked.connect(self._redo_plane_roi)
         self.btn_reset_plane_roi = QtWidgets.QToolButton()
-        self.btn_reset_plane_roi.setText("Reset frame")
-        self.btn_reset_plane_roi.setToolTip("Remove contour edits from the current frame only")
+        self.btn_reset_plane_roi.setText("Reset contour")
+        self.btn_reset_plane_roi.setToolTip("Remove contour edits in the selected scope")
         self.btn_reset_plane_roi.clicked.connect(self._reset_plane_roi)
         self.btn_apply_plane_roi = semantic_button(QtWidgets.QToolButton(), "apply")
         self.btn_apply_plane_roi.setText("Apply ROI")
@@ -393,12 +429,11 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
 
         self.label_value = QtWidgets.QLabel("Voxel: -   Value: -")
         self.label_plane_metric = QtWidgets.QLabel("Plane metrics: -")
+        self.label_plane_metric.setTextFormat(QtCore.Qt.PlainText)
         self.label_value.setWordWrap(True)
         self.label_plane_metric.setWordWrap(True)
         layout.addWidget(self.label_value)
         layout.addWidget(self.label_plane_metric)
-        view_row = QtWidgets.QHBoxLayout()
-        view_row.setSpacing(4)
         self.slice_views = {name: SliceView(name, self) for name in PLANE_SPECS}
         for view in self.slice_views.values():
             view.set_default_view_fraction(self._slice_default_view_fraction)
@@ -406,24 +441,28 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         order = [name for name in stored_order.split(",") if name]
         self.view_grid = ReorderableSliceContainer(self.slice_views, order=order or list(self.slice_views))
         self.view_grid.orderChanged.connect(self._on_slice_order_changed)
-        view_row.addWidget(self.view_grid, 1)
+        layout.addWidget(self.view_grid, 1)
 
         self.colorbar_widget = pg.GraphicsLayoutWidget()
-        self.colorbar_widget.setBackground("#050809")
-        self.colorbar_widget.setMinimumWidth(62)
-        self.colorbar_widget.setMaximumWidth(82)
+        self.colorbar_widget.setBackground(self.palette().color(QtGui.QPalette.Window))
+        self.colorbar_widget.setMinimumWidth(210)
+        self.colorbar_widget.setMaximumWidth(510)
+        self.colorbar_widget.ci.layout.setContentsMargins(10, 1, 10, 1)
+        self.colorbar_widget.setToolTip("Right-click for slice color limits and colormap")
+        self.colorbar_widget.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.colorbar_widget.customContextMenuRequested.connect(self._show_slice_colorbar_menu)
         self.colorbar_item = pg.ColorBarItem(
             values=(0.0, 1.0),
             width=18,
             colorMap=make_colormap("gray"),
             interactive=True,
             colorMapMenu=False,
+            orientation="horizontal",
             pen=pg.mkPen(None),
         )
         self.colorbar_widget.addItem(self.colorbar_item)
         self.colorbar_item.sigLevelsChanged.connect(self._on_colorbar_levels_changed)
-        view_row.addWidget(self.colorbar_widget)
-        layout.addLayout(view_row, 1)
+        layout.addWidget(self.colorbar_widget, 0, QtCore.Qt.AlignHCenter)
         self._velocity_colorbar_layout = QtWidgets.QGridLayout()
         layout.addLayout(self._velocity_colorbar_layout)
 
@@ -530,6 +569,14 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         if not has_plane:
             self.view_grid.set_order(self.display_state()["view"]["order"].split(","), emit=False)
 
+    def set_plane_review(self, enabled):
+        if self.view_grid.plane_review == enabled:
+            return
+        self.view_grid.set_plane_review(enabled)
+        if enabled and self._maximized_view is not None:
+            self._toggle_maximized_view(self._maximized_view)
+        self.refresh(update_plane=False)
+
     def set_segmentation_edit_handler(self, handler):
         # Segmentation editing is handled by the external Labeler exchange.
         # Keep this method as a compatibility no-op for older callers.
@@ -560,11 +607,6 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             voxel = np.rint(point / (self._get_resolution() + 1e-12)).astype(int)
             return tuple(int(np.clip(voxel[axis], 0, shape[axis] - 1)) for axis in range(3))
         cx, cy, cz = self.slider_x.value(), self.slider_y.value(), self.slider_z.value()
-        if getattr(self, '_axis_uses_geometry_grid', False):
-            spec = PLANE_SPECS[plane]
-            res = self._get_resolution()
-            h = int(np.clip(np.rint(float(h)/res[spec.horizontal_axis]), 0, shape[spec.horizontal_axis]-1))
-            v = int(np.clip(np.rint(float(v)/res[spec.vertical_axis]), 0, shape[spec.vertical_axis]-1))
         if plane == "axial":
             return int(h), int(v), cz
         if plane == "coronal":
@@ -783,6 +825,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             int(getattr(plane, "segmentation_label", 0) or 0),
             repr(getattr(plane, "roi_polygon_uv_mm", []) or []),
             repr(getattr(plane, "roi_edit_operations", {}) or {}),
+            tuple(tuple(axis) for axis in self._plane_axes(plane.normal)),
         )
         return self._cached(
             "plane_contours",
@@ -802,13 +845,12 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         # polygon.
         def replacement(frame):
             operations = (getattr(plane, "roi_edit_operations", {}) or {}).get(str(int(frame)), []) or []
-            for operation in reversed(operations):
-                if str(operation.get("mode", "")) != "replace":
-                    continue
-                candidate = np.asarray(operation.get("polygon", []), dtype=float)
+            # Draw the resolved region if a replacement was followed by edits
+            # such as removing an island of another label inside the lumen.
+            if operations and operations[-1].get("mode") == "replace":
+                candidate = np.asarray(operations[-1].get("polygon", []), dtype=float)
                 if candidate.ndim == 2 and candidate.shape[1] == 2 and len(candidate) >= 3:
                     return candidate
-                break
             return None
 
         manual_polygon = replacement(frame_index)
@@ -817,9 +859,11 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             if source is not None and int(source) != int(frame_index):
                 manual_polygon = replacement(source)
         if manual_polygon is not None:
+            manual_polygon = self._contour_basis_points(manual_polygon, plane, to_display=True)
             contours = [(np.vstack((manual_polygon, manual_polygon[0])), "#00f5d4", 1.6, False)]
             legacy = np.asarray(getattr(plane, "roi_polygon_uv_mm", []) or [], dtype=float)
             if legacy.ndim == 2 and legacy.shape[1] == 2 and len(legacy) >= 3:
+                legacy = self._contour_basis_points(legacy, plane, to_display=True)
                 contours.append((np.vstack((legacy, legacy[0])), "#ffd43b", 1.2, True))
             return contours
 
@@ -987,7 +1031,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         def content_token(value):
             if value is None:
                 return None
-            if self._plane_gesture_active or self._playback_active:
+            if self._plane_gesture_active or self._playback_active or self._unified_plane_session() is not None:
                 # Input arrays are read-only during a geometry gesture. Do not
                 # copy/hash an entire 3D label volume for every pointer event.
                 return (self._array_cache_token(value), int(self.workspace.segmentation.revision))
@@ -1003,13 +1047,13 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             overlays = []
             for (image, title, axis_u, axis_v), sample_center in zip(images, view_centers):
                 basis_key = (tuple(axis_u), tuple(axis_v), tuple(sample_center), key[4:8],
-                             tuple(self.workspace.segmentation_spacing), label_token, noise_token)
+                             tuple(self.workspace.resolution), label_token, noise_token)
                 def sample_overlay():
                     overlay = noise_overlay = None
                     if labels is not None:
                         sampled, _ = self._resample_basis(
                             labels, sample_center, axis_u, axis_v, fov_mm, spacing_mm,
-                            order=0, cell_centered=False, source_spacing=self.workspace.segmentation_spacing)
+                            order=0, cell_centered=False, source_spacing=self.workspace.resolution)
                         overlay = np.rint(sampled).astype(np.int16)
                     if noise_region is not None:
                         sampled_noise, _ = self._resample_basis(
@@ -1100,7 +1144,10 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
 
     def _stop_plane_roi_editor(self):
         if self._roi_transaction is not None:
-            self._cancel_plane_roi()
+            if self._unified_plane_session() is not None:
+                self._roi_transaction = None
+            else:
+                self._cancel_plane_roi()
         self.roi_edit_tools.hide()
         self._contour_stroke = []
         self._contour_preview = None
@@ -1115,6 +1162,10 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             self.btn_edit_contour.blockSignals(False)
 
     def _toggle_plane_roi_editor(self, checked):
+        parent = self.window()
+        if hasattr(parent, '_toggle_plane_contour_tool'):
+            parent._toggle_plane_contour_tool(checked)
+            return
         if not checked:
             self._stop_plane_roi_editor()
             return
@@ -1152,6 +1203,32 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self._edit_boundary = self._current_edit_boundary()
         self._edit_boundary_ready = True
         self._prewarm_contour_support_mesh(plane_idx, self._edit_boundary)
+
+    def _unified_plane_session(self):
+        parent = self.window()
+        session = getattr(parent, '_plane_edit_session', None)
+        return parent if session is not None and session['index'] == self._selected_plane_idx else None
+
+    def _record_roi_draft(self, index, before):
+        parent = self._unified_plane_session()
+        if parent is not None:
+            parent._record_plane_roi_draft()
+        else:
+            self._plane_roi_undo.append((int(index), before))
+            self._plane_roi_redo.clear()
+
+    def _contour_basis_points(self, points, plane, *, to_display):
+        points = np.asarray(points, dtype=float).reshape(-1, 2)
+        display = self._plane_axes(plane.normal)
+        canonical = self._canonical_plane_axes(plane.normal)
+        source, target = (canonical, display) if to_display else (display, canonical)
+        source = tuple(axis / np.linalg.norm(axis) for axis in source)
+        target = tuple(axis / np.linalg.norm(axis) for axis in target)
+        if all(np.allclose(a, b, rtol=0, atol=1e-12) for a, b in zip(source, target)):
+            return points.copy()
+        matrix = np.array([[np.dot(source[0], target[0]), np.dot(source[0], target[1])],
+                           [np.dot(source[1], target[0]), np.dot(source[1], target[1])]])
+        return points @ matrix
 
     def _prewarm_contour_support_mesh(self, plane_idx, boundary):
         """Warm the bounded geometry cache without computing a metric."""
@@ -1244,7 +1321,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             if str(operation.get("mode", "")) == "replace":
                 polygon = np.asarray(operation.get("polygon", []), dtype=float)
                 if polygon.ndim == 2 and polygon.shape[1] == 2 and len(polygon) >= 3:
-                    return polygon
+                    return self._contour_basis_points(polygon, plane, to_display=True)
         contours = self._selected_plane_contours(
             plane,
             frame,
@@ -1294,6 +1371,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             display_contours.append((boundary, "#00f5d4", 1.6, False))
         legacy_polygon = np.asarray(getattr(plane, "roi_polygon_uv_mm", []) or [], dtype=float)
         if legacy_polygon.ndim == 2 and legacy_polygon.shape[1] == 2 and len(legacy_polygon) >= 3:
+            legacy_polygon = self._contour_basis_points(legacy_polygon, plane, to_display=True)
             display_contours.append((np.vstack((legacy_polygon, legacy_polygon[0])), "#ffd43b", 1.2, True))
         self._contour_display_override = (
             int(plane_idx),
@@ -1302,17 +1380,17 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             np.asarray(contour, dtype=float).copy(),
         )
         before = self._snapshot_plane_roi(plane)
+        self._record_roi_draft(plane_idx, before)
+        canonical_contour = self._contour_basis_points(contour, plane, to_display=False)
         operations = {
             str(key): [dict(item) for item in value]
             for key, value in dict(getattr(plane, "roi_edit_operations", {}) or {}).items()
         }
         if self._roi_transaction is not None:
-            operations = self._scoped_contour_operations(contour)
+            operations = self._scoped_contour_operations(canonical_contour)
         else:
-            operations[frame_key] = [{"mode": "replace", "polygon": np.asarray(contour, dtype=float).tolist()}]
+            operations[frame_key] = [{"mode": "replace", "polygon": canonical_contour.tolist()}]
         plane.roi_edit_operations = operations
-        self._plane_roi_undo.append((int(plane_idx), before))
-        self._plane_roi_redo.clear()
         self._cache.pop("plane_region", None)
         self._cache.pop("plane_content", None)
         self._cache.pop("plane_contours", None)
@@ -1340,23 +1418,32 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         if replacement is None:
             return
         before = self._snapshot_plane_roi(plane)
-        plane.roi_edit_operations = self._scoped_contour_operations(replacement["polygon"])
+        operations = self._scoped_contour_operations(replacement["polygon"])
+        if operations == plane.roi_edit_operations:
+            return
+        self._record_roi_draft(self._selected_plane_idx, before)
+        plane.roi_edit_operations = operations
         if before != self._snapshot_plane_roi(plane):
-            self._plane_roi_undo.append((int(self._selected_plane_idx), before))
-            self._plane_roi_redo.clear()
             for group in ("plane_region", "plane_content", "plane_contours", "plane_roi_history"):
                 self._cache.pop(group, None)
             self._notify_plane_roi_change(int(self._selected_plane_idx))
 
     def _notify_plane_roi_change(self, index):
+        parent = self._unified_plane_session()
+        if parent is not None:
+            parent._plane_roi_preview_changed(index)
+            return
         if self._roi_transaction is not None:
             self.refresh_plane_contours()
-            scope = f"all {self.workspace.time_count()} frames" if self.check_roi_all_frames.isChecked() else "current frame edit"
-            self.label_plane_metric.setText(f"Current plane / {scope} ROI preview · Apply or Cancel")
+            self.label_plane_metric.setText("Current plane · ROI preview")
         else:
             self.planeRoiChanged.emit(index)
 
     def _apply_plane_roi(self):
+        parent = self._unified_plane_session()
+        if parent is not None:
+            parent._finalize_plane_drag(parent._plane_edit_session['index'])
+            return
         transaction = self._roi_transaction
         if transaction is None:
             return
@@ -1375,6 +1462,10 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self.refresh_plane_contours()
 
     def _cancel_plane_roi(self):
+        parent = self._unified_plane_session()
+        if parent is not None:
+            parent._cancel_plane_edit()
+            return
         transaction = self._roi_transaction
         if transaction is None:
             return
@@ -1437,6 +1528,10 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self._notify_plane_roi_change(int(plane_idx))
 
     def _undo_plane_roi(self):
+        parent = self._unified_plane_session()
+        if parent is not None:
+            parent._undo_plane_change()
+            return
         self._sync_plane_roi_history()
         if not self._plane_roi_undo:
             return
@@ -1446,6 +1541,10 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self._restore_plane_roi(plane_idx, snapshot)
 
     def _redo_plane_roi(self):
+        parent = self._unified_plane_session()
+        if parent is not None:
+            parent._redo_plane_change()
+            return
         self._sync_plane_roi_history()
         if not self._plane_roi_redo:
             return
@@ -1464,12 +1563,16 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         plane = self.workspace.planes[int(plane_idx)]
         frame_key = str(int(self.workspace.current_t))
         operations = dict(getattr(plane, "roi_edit_operations", {}) or {})
-        if not operations.get(frame_key):
+        all_frames = self.check_roi_all_frames.isChecked()
+        if (all_frames and not operations) or (not all_frames and not operations.get(frame_key)):
             return
         before = self._snapshot_plane_roi(plane)
-        operations.pop(frame_key, None)
+        self._record_roi_draft(plane_idx, before)
+        if all_frames:
+            operations.clear()
+        else:
+            operations.pop(frame_key, None)
         plane.roi_edit_operations = operations
-        self._plane_roi_undo.append((int(plane_idx), before)); self._plane_roi_redo.clear()
         self._cache.pop("plane_region", None)
         self._cache.pop("plane_content", None)
         self._cache.pop("plane_contours", None)
@@ -1643,11 +1746,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
                     )[0] for component in range(3)]
                     samples = np.stack(components, axis=-1)
                 else:
-                    if getattr(self, '_axis_uses_geometry_grid', False):
-                        samples = np.stack([self._axis_geometry_sample(flow[..., component], name, fixed,
-                            view._shape, source_spacing=res, order=1) for component in range(3)], axis=-1)
-                    else:
-                        samples = np.take(flow, fixed, axis=spec.fixed_axis)
+                    samples = np.take(flow, fixed, axis=spec.fixed_axis)
                 vectors = np.stack((samples @ horizontal, samples @ vertical), axis=-1)
                 curves = trace_planar_streamlines(
                     vectors, view._spacing, mask=None if labels is None else labels > 0,
@@ -1791,13 +1890,11 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
     def _toggle_maximized_view(self, plane):
         if self._maximized_view == plane:
             self._maximized_view = None
-            for view in self.slice_views.values():
-                view.show()
+            self.view_grid.set_maximized(None)
             self.colorbar_widget.setVisible(self._current_volume is not None)
             return
         self._maximized_view = plane
-        for name, view in self.slice_views.items():
-            view.setVisible(name == plane)
+        self.view_grid.set_maximized(plane)
         self.colorbar_widget.hide()
 
     def set_selected_plane(self, idx, *, geometry_preview=False):
@@ -1813,6 +1910,11 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self._selected_plane_idx = idx
         self._ensure_plane_edit_reference()
         has_plane = idx is not None and 0 <= int(idx) < len(self.workspace.planes)
+        if has_plane and self._unified_plane_session() is None:
+            from ..algorithms.geometry_grid import measurement_segmentation
+            blocker = QtCore.QSignalBlocker(self.check_roi_all_frames)
+            self.check_roi_all_frames.setChecked(measurement_segmentation(self.workspace).binary is None)
+            del blocker
         self._sync_plane_view_order()
         self.btn_edit_contour.setEnabled(has_plane)
         self.contour_controls.setVisible(has_plane)
@@ -1822,6 +1924,17 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             view.plane_line.hide()
         self._move_to_plane_center(idx, refresh=False)
         self.refresh(update_plane=not geometry_preview)
+
+    def focus_new_plane(self):
+        """Zoom a new cut once; subsequent previews retain the user's range."""
+        index = self._selected_plane_idx
+        if index is None or not 0 <= int(index) < len(self.workspace.planes):
+            return
+        self._move_to_plane_center(index, refresh=False)
+        fov = self._plane_orthogonal_geometry(self.workspace.planes[int(index)], int(self.workspace.current_t))[1]
+        fraction = min(self._slice_default_view_fraction, 80.0 / max(float(fov), 1.0))
+        for view in self.slice_views.values():
+            view.reset_view(zoom=fraction)
 
     def _move_to_plane_center(self, idx, *, refresh=True):
         ws = self.workspace
@@ -1855,8 +1968,8 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         return self._content_source.scalar_volume(t, self.combo_content.currentData())
 
     def _display_labels_source(self):
-        """Display the shared 1-mm labels, including edited previews."""
-        return self.workspace.segmentation_display_4d()
+        """Display segmentation on the same grid as the acquired image."""
+        return self.workspace.segmentation_surface_grid()[0]
 
     def _display_labels_for_frame(self, frame_index):
         display = self._display_labels_source()
@@ -1866,43 +1979,6 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             index = min(max(0, int(frame_index)), display.shape[3] - 1)
             return display[..., index]
         return display
-
-    def _axis_geometry_sample(self, volume, name, fixed, shape, *, source_spacing, order):
-        key = None
-        if self._playback_active:
-            key = (id(self.workspace), self._array_cache_token(volume),
-                   name, int(fixed), tuple(shape), tuple(self._get_resolution()),
-                   tuple(np.asarray(source_spacing, float)), int(order), int(self.workspace.segmentation.revision))
-            cached = self._axis_sample_cache.get(key)
-            if cached is not None:
-                return cached
-        spec = PLANE_SPECS[name]
-        a, b, c = spec.horizontal_axis, spec.vertical_axis, spec.fixed_axis
-        u, v = np.meshgrid(np.arange(shape[0], dtype=float), np.arange(shape[1], dtype=float), indexing='ij')
-        points = np.empty((3,)+tuple(shape), float)
-        points[a], points[b] = u, v
-        points[c] = float(fixed)*self._get_resolution()[c]
-        coordinates = points/np.asarray(source_spacing, float).reshape(3, 1, 1)
-        values = np.asarray(volume, dtype=np.float32) if order else volume
-        sampled = map_coordinates(values, coordinates, order=order, mode='constant', cval=0., prefilter=False)
-        if key is not None:
-            self._axis_sample_cache[key] = sampled
-        return sampled
-
-    def _geometry_axis_slices(self, volume, labels, noise, cursor, plane_centers):
-        slices = {}
-        res = self._get_resolution()
-        for name, spec in PLANE_SPECS.items():
-            a, b, c = spec.horizontal_axis, spec.vertical_axis, spec.fixed_axis
-            shape = (labels.shape[a], labels.shape[b])
-            fixed = cursor[c]
-            image = self._axis_geometry_sample(volume, name, fixed, shape, source_spacing=res, order=1)
-            segmentation = self._axis_geometry_sample(labels, name, fixed, shape, source_spacing=self.workspace.segmentation_spacing, order=0)
-            noise_slice = None if noise is None else self._axis_geometry_sample(noise, name, fixed, shape, source_spacing=res, order=0)
-            fine_cursor = (float(cursor[a])*res[a], float(cursor[b])*res[b])
-            title = {'axial': 'Axial', 'coronal': 'Coronal', 'sagittal': 'Sagittal'}[name]
-            slices[name] = (image, segmentation, noise_slice, fine_cursor, fixed, (1., 1.), title, None, plane_centers[name])
-        return slices
 
     def _get_mask_3d(self):
         ws = self.workspace
@@ -1968,17 +2044,26 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             self.label_plane_metric.setText("Plane metrics: -")
             return
         plane = ws.planes[self._selected_plane_idx]
+        name = plane.display_name or f"Plane {self._selected_plane_idx}"
         metrics = plane.metrics or {}
+        parent = self.window()
+        if hasattr(parent, '_plane_display_metric'):
+            metrics = parent._plane_display_metric(self._selected_plane_idx) or {}
+        preview = bool(metrics.get('_preview'))
         from ..core.plane_state import metric_validity
-        validity = metric_validity(plane, metrics)
+        validity = 'current' if preview else metric_validity(plane, metrics)
         if validity != "current":
-            message = "Needs recalculation / preview" if validity == "stale" else "Not calculated"
-            self.label_plane_metric.setText(f"Plane {self._selected_plane_idx}: {message} · —")
+            if self._unified_plane_session() is not None:
+                pending = parent._plane_jobs.is_running or parent._plane_flow_timer.isActive()
+                message = 'Updating flow preview' if pending else 'Draw a contour for flow preview'
+            else:
+                message = "Needs recalculation" if validity == "stale" else "Not calculated"
+            self.label_plane_metric.setText(f"{name}: {message} · —")
             return
         t = int(ws.current_t)
         valid = metrics.get("sample_valid_t", [])
         if t < len(valid) and not valid[t]:
-            self.label_plane_metric.setText(f"Plane {self._selected_plane_idx} · t={t}: Not assessable · Empty or non-finite ROI")
+            self.label_plane_metric.setText(f"{name} · t={t}: Not assessable · Empty or non-finite ROI")
             return
         fr = metrics.get("flowrate_mL_s", [])
         ar = metrics.get("area_mm2", [])
@@ -1988,7 +2073,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         cur_mv = float(mv[t]) if t < len(mv) else metrics.get("meanv_cm_s", 0.0)
         path_direction = metrics.get("path_direction", "")
         path_ic = metrics.get("path_ic", None)
-        txt = f"Plane {self._selected_plane_idx}"
+        txt = name + (" · Flow preview" if preview else "")
         if path_direction:
             txt += f" [{path_direction}]"
         txt += f"   t={t} Flow Rate={cur_fr:.4g} mL/s Area={cur_ar:.4g} mm² Mean Velocity={cur_mv:.4g} cm/s Peak Velocity={metrics.get('peakv_cm_s', 0.0):.4g} cm/s"
@@ -2023,14 +2108,15 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         center -= float(delta_y) * width * 0.004
         self._manual_levels = (center - width / 2.0, center + width / 2.0)
         self._remember_manual_image_levels()
-        self._set_colorbar(make_colormap(self._current_cmap), self._manual_levels, self._current_title)
+        self._set_colorbar(make_colormap(self._slice_colormap(self.view_grid.order()[0])),
+                           self._manual_levels, self._current_title)
         for view in self.slice_views.values():
             view.image_item.setLevels(self._manual_levels)
         self._update_value_label(self._current_volume, self._current_title)
 
     def _set_colorbar(self, colormap, levels, title):
         state = (
-            str(getattr(self, "_current_cmap", "gray")),
+            id(colormap),
             tuple(float(value) for value in levels),
             str(title or ""),
         )
@@ -2069,7 +2155,6 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         if update_plane:
             # Full refreshes follow edits, cursor/content changes and pause.
             # Drop sampled pixels and windows keyed by their memory addresses.
-            self._axis_sample_cache.clear()
             self._overlay_rgba_cache.clear()
             self._gpu_slice_sampler.clear()
             for group in ("image_levels", "image_fallback", "noise_region", "plane_slices", "plane_basis_images", "plane_overlays", "plane_basis_overlays", "plane_analysis_segmentation"):
@@ -2119,7 +2204,6 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
                 clim = self._cached_image_levels(vol, clim)
             if self.display_state()["image"]["range_mode"] != "slice":
                 clim = self._image_display_range(vol, vol, clim, None)
-            self._set_colorbar(cmap, clim, title)
             selected_plane = None
             if self._selected_plane_idx is not None and 0 <= int(self._selected_plane_idx) < len(ws.planes):
                 selected_plane = ws.planes[int(self._selected_plane_idx)]
@@ -2167,16 +2251,14 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
                         "coronal": (plane_center[0], plane_center[2]),
                         "sagittal": (plane_center[1], plane_center[2]),
                     }
-                self._axis_uses_geometry_grid = (ws.segmentation_labels_1mm is not None
-                    or getattr(ws, '_segmentation_preview_grid_cache', None) is not None)
-                if self._axis_uses_geometry_grid and labels_3d is not None:
-                    slices = self._geometry_axis_slices(vol, labels_3d, noise_region_3d, (cx, cy, cz), plane_centers)
-                else:
-                    slices = {
-                        "axial": (vol[:, :, cz], None if labels_3d is None else labels_3d[:, :, cz], None if noise_region_3d is None else noise_region_3d[:, :, cz], (cx, cy), cz, (res[0], res[1]), "Axial", None, plane_centers["axial"]),
-                        "coronal": (vol[:, cy, :], None if labels_3d is None else labels_3d[:, cy, :], None if noise_region_3d is None else noise_region_3d[:, cy, :], (cx, cz), cy, (res[0], res[2]), "Coronal", None, plane_centers["coronal"]),
-                        "sagittal": (vol[cx, :, :], None if labels_3d is None else labels_3d[cx, :, :], None if noise_region_3d is None else noise_region_3d[cx, :, :], (cy, cz), cx, (res[1], res[2]), "Sagittal", None, plane_centers["sagittal"]),
-                    }
+                slices = {
+                    "axial": (vol[:, :, cz], None if labels_3d is None else labels_3d[:, :, cz], None if noise_region_3d is None else noise_region_3d[:, :, cz], (cx, cy), cz, (res[0], res[1]), "Axial", None, plane_centers["axial"]),
+                    "coronal": (vol[:, cy, :], None if labels_3d is None else labels_3d[:, cy, :], None if noise_region_3d is None else noise_region_3d[:, cy, :], (cx, cz), cy, (res[0], res[2]), "Coronal", None, plane_centers["coronal"]),
+                    "sagittal": (vol[cx, :, :], None if labels_3d is None else labels_3d[cx, :, :], None if noise_region_3d is None else noise_region_3d[cx, :, :], (cy, cz), cx, (res[1], res[2]), "Sagittal", None, plane_centers["sagittal"]),
+                }
+            first_view = self.view_grid.order()[0]
+            shared_levels = (self._image_display_range(slices[first_view][0], vol, clim, None)
+                             if self.view_grid.plane_review else None)
             for plane, (image, labels, noise_region, cursor, fixed, view_spacing, view_title, extent, view_center) in slices.items():
                 spec = PLANE_SPECS[plane]
                 # Time and fixed-index changes replace pixels; only presentation
@@ -2189,7 +2271,9 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
                     None if selected_plane is None else tuple(np.asarray(selected_plane.normal)),
                 )
                 previous_key = self._slice_keys.get(plane)
-                view_levels = self._image_display_range(image, vol, clim, plane)
+                view_levels = shared_levels if shared_levels is not None else self._image_display_range(image, vol, clim, plane)
+                if plane == first_view:
+                    self._set_colorbar(make_colormap(self._slice_colormap(plane)), view_levels, title)
                 noise_overlay = self._noise_region_overlay(noise_region, plane)
                 if previous_key == slice_key:
                     self.slice_views[plane].update_image(
@@ -2304,6 +2388,10 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             n = np.asarray(normal)/max(np.linalg.norm(normal), 1e-12)
             if np.dot(np.cross(u, v), n) > 1-1e-8:
                 return u.copy(), v.copy()
+        return self._canonical_plane_axes(normal)
+
+    @staticmethod
+    def _canonical_plane_axes(normal):
         normal = np.asarray(normal, dtype=float)
         normal = normal / (np.linalg.norm(normal) + 1e-12)
         reference = np.eye(3, dtype=float)[int(np.argmin(np.abs(normal)))]
@@ -2417,7 +2505,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
     def _segmentation_plane_region(self, plane, t):
         ws = self.workspace
         labels = self._display_labels_for_frame(t)
-        spacing = ws.segmentation_spacing
+        spacing = ws.resolution
         if labels is None:
             labels = ws.segmask_binary
             spacing = ws.resolution
@@ -2431,7 +2519,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         value = int(getattr(plane, 'segmentation_label', 0) or 0)
         mask = labels == value if value > 0 else labels > 0
         return _build_plane_slice_region(mask, plane, spacing, ws.origin,
-                                         select_connected=True, frame_index=int(t), voxel_centered=ws.segmentation_labels_1mm is not None)
+                                         select_connected=True, frame_index=int(t), voxel_centered=True)
 
     def _plane_region_coordinates(self, region, plane):
         if region is None or getattr(region, "n_points", 0) == 0:
@@ -2596,7 +2684,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         if mask is None or not np.any(mask):
             return None
         sampled, axis_mm, _u, _v = self._resample_oblique(
-            mask, center_mm, normal, fov_mm, sample_spacing_mm, source_spacing=self.workspace.segmentation_spacing
+            mask, center_mm, normal, fov_mm, sample_spacing_mm, source_spacing=self.workspace.resolution
         )
         grid_spacing_mm = float(abs(axis_mm[-1] - axis_mm[0]) / max(len(axis_mm) - 1, 1))
         smooth_sigma = max(1.0, 0.45 / max(grid_spacing_mm, 1e-6))
@@ -2619,7 +2707,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             sample_spacing_mm,
             interpolation_order=0,
             cell_centered=False,
-            source_spacing=self.workspace.segmentation_spacing,
+            source_spacing=self.workspace.resolution,
         )
         return np.asarray(np.rint(sampled), dtype=np.int16), axis_mm
 
@@ -3004,7 +3092,6 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self._sync_plane_view_order(force=True)
         self._cache.clear()
         self._gpu_slice_sampler.clear()
-        self._axis_sample_cache.clear()
         self._overlay_rgba_cache.clear()
         self._plane_region_surface_cache.clear()
         self._manual_levels = None

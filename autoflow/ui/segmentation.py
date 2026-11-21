@@ -80,11 +80,6 @@ class SegmentationDock(QtWidgets.QWidget):
 
         actions_group = QtWidgets.QGroupBox("Edit")
         actions_layout = QtWidgets.QVBoxLayout(actions_group)
-        self.btn_run_auto = QtWidgets.QPushButton("Run Automatic Segmentation")
-        self.btn_run_auto.setIcon(
-            self.style().standardIcon(QtWidgets.QStyle.StandardPixmap.SP_MediaPlay)
-        )
-        self.btn_run_auto.setProperty("role", "primary")
         self.btn_external_editor = QtWidgets.QPushButton("Open in SpatioTemporal Labeler")
         self.btn_external_editor.setIcon(
             self.style().standardIcon(QtWidgets.QStyle.StandardPixmap.SP_FileDialogDetailedView)
@@ -93,7 +88,6 @@ class SegmentationDock(QtWidgets.QWidget):
         self.btn_external_editor.setToolTip(
             "Open PC-MRA and the active segmentation. Right-click to choose additional cached images."
         )
-        actions_layout.addWidget(self.btn_run_auto)
         actions_layout.addWidget(self.btn_external_editor)
         layout.addWidget(actions_group)
 

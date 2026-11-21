@@ -9,6 +9,7 @@ import zipfile
 
 import numpy as np
 from scipy.ndimage import affine_transform
+from ..label_volume import label_time_view, static_label_frame
 
 SCHEMA = 'autoflow.geometry_grid.v1'
 QUANTITATIVE_POLICY = 'native_measurement_1mm_topology_v3'
@@ -141,9 +142,13 @@ def migrate_measurement_results(ws):
 
 
 def segmentation_digest(labels):
-    array = np.ascontiguousarray(labels, dtype=np.int16)
+    array = np.asarray(labels, dtype=np.int16)
     digest = hashlib.sha256(str(array.shape).encode('ascii'))
-    digest.update(memoryview(array).cast('B'))
+    if array.flags.c_contiguous:
+        digest.update(memoryview(array).cast('B'))
+    else:
+        for block in np.nditer(array, order='C', flags=['buffered', 'external_loop', 'zerosize_ok']):
+            digest.update(block.tobytes())
     return digest.hexdigest()
 
 
@@ -304,7 +309,7 @@ def prepare_segmentation_geometry(ws, *, display=False):
                     temporal = temporal_candidate
                 elif native.ndim == 3:
                     temporal = candidate
-                elif np.all(native == native[..., :1]):
+                elif static_label_frame(native) is not None or np.all(native == native[..., :1]):
                     temporal = np.broadcast_to(candidate[..., None], candidate.shape+(native.shape[3],))
                 labels, receipt = candidate, dict(info, cache_hit=True)
                 break
@@ -346,7 +351,7 @@ def segmentation_geometry_data(ws, *, display=False):
 
 
 def prepare_skeleton_geometry(ws):
-    """Skeleton and segmentation display share the same physical 1-mm grid."""
+    """Return the 1-mm physical grid used for skeleton extraction."""
     labels, spacing, receipt = prepare_segmentation_geometry(ws)
     ws.skeleton_params.geometry_spacing_mm = 1.
     processed = getattr(ws, 'segmentation_analysis_labels_3d', None)
@@ -362,13 +367,19 @@ def labels_on_flow_grid(labels, ws):
     Native input segmentations use their own cells directly for measurement.
     """
     source = np.asarray(labels)
+    static = static_label_frame(source)
+    static_phases = source.shape[3] if source.ndim == 4 and static is not None else None
+    if static_phases is not None:
+        source = static
     field = ws.flow_raw if ws.flow_raw is not None else ws.segmask_raw
     shape = tuple(np.asarray(field).shape[:3])
     if source.shape[:3] == shape and np.allclose(ws.resolution, 1.):
-        return source.copy()
+        result = source.copy()
+        return label_time_view(result, static_phases, copy=False) if static_phases is not None else result
     matrix = np.diag(np.asarray(ws.resolution, float))
     if source.ndim == 3:
-        return affine_transform(source, matrix, output_shape=shape, order=0, mode='constant', cval=0, prefilter=False)
+        result = affine_transform(source, matrix, output_shape=shape, order=0, mode='constant', cval=0, prefilter=False)
+        return label_time_view(result, static_phases, copy=False) if static_phases is not None else result
     output = np.empty(shape+(source.shape[3],), source.dtype)
     for frame in range(source.shape[3]):
         output[..., frame] = affine_transform(source[..., frame], matrix, output_shape=shape,
@@ -383,7 +394,7 @@ def bind_segmentation_geometry(ws, source, labels, provenance, directory):
     native = labels_on_flow_grid(fine, ws)
     path = Path(directory) / ('segmentation_geometry_' + uuid.uuid4().hex + '.npz')
     save_geometry_cache(path, majority_vote_labels_3d(fine), native, ws.resolution,
-                        ws.origin, source, temporal_labels=fine if fine.ndim == 4 else None)
+                        ws.origin, source, temporal_labels=fine if static_label_frame(fine) is None else None)
     info = dict(provenance, geometry_cache_path=str(path), geometry_source='imported_or_edited_1mm')
     ws.set_segmentation_source(source, native, provenance=info)
     return native

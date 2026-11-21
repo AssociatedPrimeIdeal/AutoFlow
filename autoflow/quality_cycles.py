@@ -6,7 +6,7 @@ import numpy as np
 
 
 RETENTION_REASONS = {
-    'preserve_component': 'Removal would split or erase a physical component.',
+    'preserve_component': 'Removal would split a surviving component or remove a protected attachment.',
     'preserve_component_or_endpoint': 'Removal would disconnect a physical component or lose an original endpoint.',
     'preserve_positive_label_coverage': 'Removal would erase all retained graph support for a positive label.',
     'flow_C_at_or_above_threshold': 'C is at or above the threshold; only strictly lower C is eligible.',
@@ -38,7 +38,7 @@ def _cleanup_evidence(workspace):
             records = [dict(row, decision='retained') for row in report.get('rejected_paths', [])]
         records += list(report.get('protected_edges', []))
         for index, record in enumerate(records):
-            if record.get('decision') == 'removed':
+            if record.get('decision') in {'removed', 'superseded'}:
                 continue
             curve = np.asarray(record.get('points_mm', []), dtype=float).reshape(-1, 3)
             identifier = str(record.get('audit_id') or hashlib.sha256(
@@ -140,7 +140,7 @@ def build_cycle_check(workspace, make_check):
             path_indices=path_ids, label_ids=label_ids,
             label_names=[names.get(value, f'Label {value}') for value in label_ids], group_names=groups,
             cycle_C_context_only=context_C, cleanup_units=units, retention_reasons=reasons,
-            cleanup_decision_scope='Per original single-label chain; whole-cycle C is context only, not a removal criterion.',
+            cleanup_decision_scope='Per chain in the evaluated graph. A retained edge uses the latest active chain decision.',
             label_scope='single_label' if len(label_ids) == 1 and np.all(sampled[nodes] > 0)
                 else 'cross_label' if len(label_ids) > 1 else 'unknown'))
     cycles.sort(key=lambda row: row['cycle_id'])

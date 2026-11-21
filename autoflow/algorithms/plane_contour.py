@@ -7,14 +7,16 @@ from skimage.segmentation import morphological_chan_vese
 from ..task_control import check_cancelled
 
 
-def automatic_lumen_contours(plane, mask, spacing, *, mag=None, flow=None, reference=None, labels=None):
-    """Return phase-specific replacement polygons near the plane centre.
+def automatic_lumen_contours(plane, mask, spacing, *, mag=None, flow=None, reference=None, labels=None,
+                             label_by_phase=None):
+    """Return phase-specific contours for the component at the plane centre.
 
-    Prefer the active segmentation. Without it, threshold only the sampled
-    magnitude/velocity product. Never jump to a vessel beyond 3 mm of the seed
-    or accept a lumen truncated by the local sampling window.
+    A labelled cut uses the label at the exact centre and keeps its local
+    connected component. When supplied, label_by_phase receives the owners of
+    successful labelled cuts. The image-only fallback can search within 3 mm.
     """
     spacing = np.asarray(spacing, float)
+    center = np.asarray(plane.center, float)
     normal = np.asarray(plane.normal, float) / np.linalg.norm(plane.normal)
     u = np.cross(np.eye(3)[np.argmin(np.abs(normal))], normal)
     u /= np.linalg.norm(u)
@@ -22,44 +24,52 @@ def automatic_lumen_contours(plane, mask, spacing, *, mag=None, flow=None, refer
     source = mask if mask is not None else flow
     if source is None:
         return {}, 'No segmentation or velocity image is available.'
-    nt = source.shape[3] if source.ndim >= 4 else 1
+    use_labels = mask is not None and labels is not None
+    if use_labels and labels.shape[:3] != mask.shape[:3]:
+        raise ValueError("Contour labels and support mask must share the same spatial grid.")
+    nt = flow.shape[3] if flow is not None else max(_frame_count(source), _frame_count(labels))
     step = max(.35, min(float(np.min(spacing)) / 2, 1.))
     operations, missing = {}, []
     for t in range(nt):
         check_cancelled()
-        polygon = None
+        frame = _frame_at(mask, t)
+        label_frame = _frame_at(labels, t) if use_labels else None
+        phase_operations = []
         for radius in (16., 32., 64.):
-            axis = np.linspace(-radius, radius, int(np.ceil(2*radius/step)) + 1)
+            half_samples = int(np.ceil(radius / step))
+            axis = np.linspace(-radius, radius, 2 * half_samples + 1)
             xx, yy = np.meshgrid(axis, axis, indexing='ij')
-            points = (np.asarray(plane.center)[:, None] + u[:, None]*xx.ravel()
+            points = (center[:, None] + u[:, None]*xx.ravel()
                       + v[:, None]*yy.ravel()) / spacing[:, None]
+            seed = (half_samples, half_samples)
+
             def sample(array, order=1):
-                return map_coordinates(np.asarray(array, np.float32), points,
-                                       order=order, mode='constant', cval=0).reshape(xx.shape)
-            refinement_allowed = None
-            if mask is not None:
-                frame = mask[..., min(t, mask.shape[3]-1)] if mask.ndim == 4 else mask
-                target = int(getattr(plane, 'segmentation_label', 0) or 0)
-                if labels is not None and target > 0:
-                    label_frame = labels[..., min(t, labels.shape[3]-1)] if labels.ndim == 4 else labels
-                    frame = np.asarray(frame, bool) & (label_frame == target)
-                    cut_labels = sample(label_frame, order=0)
-                    refinement_allowed = (cut_labels == 0) | (cut_labels == target)
-                sampled = sample(frame)
-                binary = sampled >= .5
+                return map_coordinates(array, points, output=np.float32 if order else None,
+                                       order=order, mode='constant' if order else 'grid-constant',
+                                       cval=0, prefilter=False).reshape(xx.shape)
+
+            if label_frame is not None:
+                cut_labels = sample(label_frame, order=0)
+                target = cut_labels[seed]
+                if target <= 0:
+                    break
+                binary = (cut_labels == target) & sample(frame, order=0).astype(bool, copy=False)
+            elif frame is not None:
+                binary = sample(frame) >= .5
             else:
                 velocity = flow[..., t, :]
                 speed = np.sqrt(sum(sample(velocity[..., c])**2 for c in range(3)))
-                amplitude = sample(mag[..., min(t, mag.shape[3]-1)] if mag.ndim == 4 else mag) if mag is not None else np.ones_like(speed)
+                amplitude = sample(_frame_at(mag, t)) if mag is not None else 1.
                 image = gaussian_filter(np.maximum(amplitude, 0)*speed, .7)
                 finite = image[np.isfinite(image)]
                 if not finite.size or np.max(finite) <= 0:
                     break
                 binary = image > max(threshold_otsu(finite), .15*float(np.max(finite)))
-            components, count = label(binary)
-            seed = np.array(binary.shape)//2
-            component = int(components[tuple(seed)])
+            components, _ = label(binary)
+            component = int(components[seed])
             if not component:
+                if frame is not None:
+                    break
                 candidates = np.argwhere(binary)
                 if not len(candidates):
                     break
@@ -68,7 +78,8 @@ def automatic_lumen_contours(plane, mask, spacing, *, mag=None, flow=None, refer
                 if np.sqrt(np.min(distances))*(axis[1]-axis[0]) > 3.:
                     break
                 component = int(components[tuple(nearest)])
-            lumen = binary_fill_holes(components == component)
+            component_mask = components == component
+            lumen = binary_fill_holes(component_mask)
             if mask is None:
                 selected = points[:, lumen.ravel()]
                 shape = np.asarray(flow.shape[:3])[:, None]
@@ -78,26 +89,34 @@ def automatic_lumen_contours(plane, mask, spacing, *, mag=None, flow=None, refer
                 continue
             if np.count_nonzero(lumen) < 4:
                 break
-            if mask is not None:
+            if frame is not None and label_frame is None:
                 if reference is not None:
-                    image = sample(reference[..., min(t, reference.shape[3]-1)] if reference.ndim == 4 else reference)
+                    image = sample(_frame_at(reference, t))
                 elif mag is not None and flow is not None:
-                    amplitude = sample(mag[..., min(t, mag.shape[3]-1)] if mag.ndim == 4 else mag)
+                    amplitude = sample(_frame_at(mag, t))
                     speed = np.sqrt(sum(sample(flow[..., t, c])**2 for c in range(3)))
                     image = amplitude*speed
                 else:
                     image = None
                 if image is not None:
-                    lumen = _refine_lumen_image(lumen, image, axis[1]-axis[0], np.min(spacing), allowed=refinement_allowed)
+                    lumen = _refine_lumen_image(lumen, image, axis[1]-axis[0], np.min(spacing))
             contours = find_contours(gaussian_filter(lumen.astype(float), .5), .5)
             if not contours:
                 break
-            contour = max(contours, key=len)
-            polygon = np.column_stack([np.interp(contour[:, c], np.arange(len(axis)), axis) for c in range(2)])
-            polygon = approximate_polygon(polygon, tolerance=.12)
+            polygon = _contour_polygon(max(contours, key=len), axis)
+            if len(polygon) >= 3:
+                phase_operations.append({'mode': 'replace', 'polygon': polygon.tolist()})
+                if label_frame is not None:
+                    if label_by_phase is not None:
+                        label_by_phase[t] = int(target)
+                    holes = lumen & ~component_mask
+                    for contour in find_contours(gaussian_filter(holes.astype(float), .5), .5):
+                        ring = _contour_polygon(contour, axis)
+                        if len(ring) >= 3:
+                            phase_operations.append({'mode': 'remove', 'polygon': ring.tolist()})
             break
-        if polygon is not None and len(polygon) >= 3:
-            operations[str(t)] = [{'mode': 'replace', 'polygon': polygon.tolist()}]
+        if phase_operations:
+            operations[str(t)] = phase_operations
         else:
             missing.append(t)
     message = ('Automatic contour unavailable in phases '+', '.join(map(str, missing))+
@@ -105,7 +124,23 @@ def automatic_lumen_contours(plane, mask, spacing, *, mag=None, flow=None, refer
     return operations, message
 
 
-def _refine_lumen_image(lumen, image, step, voxel_mm, *, allowed=None):
+def _frame_count(array):
+    return array.shape[3] if array is not None and array.ndim >= 4 else 1
+
+
+def _frame_at(array, t):
+    if array is None or array.ndim == 3:
+        return array
+    return array[..., min(t, array.shape[3]-1)]
+
+
+def _contour_polygon(contour, axis):
+    indices = np.arange(len(axis))
+    uv = np.column_stack([np.interp(coordinates, indices, axis) for coordinates in contour.T])
+    return approximate_polygon(uv, tolerance=.12)
+
+
+def _refine_lumen_image(lumen, image, step, voxel_mm):
     """Bounded image-driven correction of a segmentation seed, in local 2D."""
     occupied = np.argwhere(lumen)
     margin = max(2, int(np.ceil(voxel_mm/step)))
@@ -115,8 +150,6 @@ def _refine_lumen_image(lumen, image, step, voxel_mm, *, allowed=None):
     initial = lumen[slices]
     patch = np.nan_to_num(image[slices], nan=0., posinf=0., neginf=0.).astype(np.float32)
     domain = binary_dilation(initial, iterations=margin)
-    if allowed is not None:
-        domain &= np.asarray(allowed, bool)[slices]
     ring = domain & ~initial
     if not np.any(ring):
         return lumen

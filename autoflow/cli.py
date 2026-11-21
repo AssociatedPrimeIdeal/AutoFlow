@@ -13,6 +13,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory containing per-module JSON configs used to build CLI defaults. When omitted, AutoFlow uses repo-level configs/ if present.",
     )
     parser.add_argument("--output-dir", default=None, help="Root output directory. Overrides configs/batch.json.")
+    parser.add_argument("--dual-venc-mode", choices=("lv", "hv", "dv"), default=None,
+                        help="Select the LV, HV or DV acquisition for dual-VENC H5 cases (default: DV).")
     parser.add_argument(
         "--import-planes",
         "--reuse-planes",
@@ -44,7 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-pressure-gradient", action="store_true", help="Skip relative-pressure reconstruction, centerline pressure-drop outputs, and pressure-gradient-derived summaries.")
     parser.add_argument("--skip-plane-metrics", action="store_true", help="Skip plane metric export.")
     parser.add_argument("--single-thread", dest="use_multithread", action="store_false", help="Disable parallel plane metric calculation.")
-    parser.add_argument("--correction", action="store_true", help="Run background correction, phase unwrapping, DV reconstruction when applicable, Noise Removal, then PC-MRA before segmentation; defaults to lap4D with no mask.")
+    parser.add_argument("--plane-metric-worker-limit", type=int, default=None,
+                        help="Maximum automatic basic metric processes. Use 0 for the available CPU count.")
+    parser.add_argument("--correction", action="store_true", help="Prepare correction, unwrap, DV reconstruction when applicable, noise screening and PC-MRA. Complex H5 runs the joint model first. The unwrap default for this group is lap4D.")
     parser.add_argument("--generate-pcmra", action="store_true", default=None, help="Generate PC-MRA from current working velocity after requested correction steps.")
     parser.add_argument("--noise-removal", action=argparse.BooleanOptionalAction, default=None, help="Filter only PC-MRA display; enabled by default. Preserve magnitude, velocity and measurement ROI.")
     parser.add_argument("--noise-removal-method", choices=["magnitude_temporal", "magnitude_local_velocity"], default=None)
@@ -56,12 +60,12 @@ def build_parser() -> argparse.ArgumentParser:
                         default=None, help="Require sufficient VENC-normalized speed for additional local rejection; default on.")
     parser.add_argument("--noise-velocity-percentile", type=float, default=None, help="Temporal normalized-speed percentile; default 90.")
     parser.add_argument("--noise-velocity-threshold", type=float, default=None, help="Normalized-speed gate; default 0.1. Applies only to local rejection.")
-    parser.add_argument("--bgc", dest="background_phase_correction", action="store_true", help="Run background phase correction after loading, before segmentation.")
+    parser.add_argument("--bgc", dest="background_phase_correction", action="store_true", help="Enable traditional background correction for normalized inputs. Complex H5 automatically uses Segment & BGC.")
     parser.add_argument(
         "--bgc-method",
         choices=["msac", "wrls_arto"],
         default=None,
-        help="Background phase correction algorithm. WRLS + ARTO is the default.",
+        help="Traditional correction method for normalized inputs. Complex H5 uses the Dataset7020 joint checkpoint.",
     )
     parser.add_argument(
         "--bgc-fit-order",
@@ -144,27 +148,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.set_defaults(use_center_plane=None)
 
     parser.add_argument("--remove-small-cc", action="store_true", help="Remove small connected components before skeletonization.")
-    parser.add_argument(
-        "--special-handling",
-        choices=["three_pass_merge", "contact_surface"],
-        default=None,
-        help="Special-label skeleton handling: three-pass merge (default) or legacy contact-surface separation.",
-    )
-    parser.add_argument(
-        "--separate-special-label-contacts",
-        "--separate-label-contacts",
-        dest="separate_special_label_contacts",
-        action="store_true",
-        help="Separate contacts between configured special labels before skeletonization (default).",
-    )
-    parser.add_argument(
-        "--no-separate-special-label-contacts",
-        "--no-separate-label-contacts",
-        dest="separate_special_label_contacts",
-        action="store_false",
-        help="Disable special-label contact separation.",
-    )
-    parser.set_defaults(separate_special_label_contacts=None)
     parser.add_argument("--min-cc-volume", type=float, default=None, help="Minimum component volume in mm^3 when removal is enabled.")
     parser.add_argument("--cc-filter-mode", choices=["absolute", "relative", "hybrid", "largest"], default=None, help="Connected-component filtering mode used during skeleton preprocessing.")
     parser.add_argument("--cc-rel-min-ratio", type=float, default=None, help="Relative component threshold ratio against the largest connected component when using relative or hybrid filtering.")
@@ -184,7 +167,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Delete positive-label paths, including cross-label paths, with Flow C strictly below this value in [0, 1] (default: 0.25); zero disables deletions.")
     cycle_guard = parser.add_mutually_exclusive_group()
     cycle_guard.add_argument("--cycle-preserve-connectivity", dest="cycle_preserve_connectivity", action="store_true",
-                             help="Protect physical components and positive-label coverage during Flow filtering (default).")
+                             help="Keep each surviving component connected and retain positive-label coverage. Terminals and whole components may be removed (default).")
     cycle_guard.add_argument("--no-cycle-preserve-connectivity", dest="cycle_preserve_connectivity", action="store_false",
                              help="Allow Flow filtering to split or erase components and eliminate labels; unknown-label edges remain outside filtering.")
     parser.set_defaults(cycle_preserve_connectivity=None)
@@ -206,7 +189,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pressure reconstruction method: ppe (the merged LS/PPE solver), ste (Stokes estimator), or legacy least_squares alias.",
     )
 
-    parser.add_argument("--autoseg", action="store_true", help="If the loaded case has no segmentation, run auto segmentation before segmentation-dependent steps.")
+    parser.add_argument("--autoseg", action="store_true", help="Enable standalone automatic segmentation on normalized inputs. Complex H5 fills missing segmentation and BGC with the joint checkpoint by default.")
     parser.add_argument("--autoseg-backend", default=None, choices=['nnUNet4D'], help="4D temporal auto segmentation.")
     parser.add_argument("--autoseg-model", default=None, help="Auto segmentation model folder, or 'auto' for the backend-specific Dataset7010/Dataset7020 profile.")
     parser.add_argument("--autoseg-checkpoint", default=None, help="Checkpoint name, or 'auto' for Dataset7010 final / Dataset7020 best.")
@@ -288,16 +271,20 @@ def main() -> int:
         parser.error("--add-plane and --add-plane-with-normal cannot be combined with --import-planes.")
     if args.manual_planes and args.segmentation_only:
         parser.error("Explicit plane placement requires running beyond segmentation.")
+    if args.plane_metric_worker_limit is not None and args.plane_metric_worker_limit < 0:
+        parser.error("--plane-metric-worker-limit must be nonnegative.")
     config = AutoFlowConfig.from_config_dir(args.config_dir, inputs=args.inputs)
 
     overrides = {
         "output_dir": args.output_dir,
+        "dual_venc_mode": args.dual_venc_mode,
         "reuse_planes": args.reuse_planes,
         "plane_import_mode": args.plane_import_mode,
         "manual_planes": args.manual_planes,
         "manual_plane_coordinates": args.plane_coordinates,
         "export_planes": args.export_planes,
         "use_multithread": args.use_multithread,
+        "plane_metric_worker_limit": args.plane_metric_worker_limit,
         "background_phase_correction": args.background_phase_correction,
         "correction_all": True if args.correction else None,
         "generate_pcmra": args.generate_pcmra,
@@ -354,8 +341,6 @@ def main() -> int:
         "fov_boundary_filter": args.fov_boundary_filter,
         "fov_boundary_max_fraction": args.fov_boundary_max_fraction,
         "min_cc_volume": args.min_cc_volume,
-        "special_handling": args.special_handling,
-        "separate_special_label_contacts": args.separate_special_label_contacts,
         "cc_filter_mode": args.cc_filter_mode,
         "cc_rel_min_ratio": args.cc_rel_min_ratio,
         "min_edge_points": args.min_edge_points,

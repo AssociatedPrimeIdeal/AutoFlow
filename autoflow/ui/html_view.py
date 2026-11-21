@@ -117,41 +117,23 @@ def open_html_document(window, location, title, key):
     if panes is None:
         panes = window._html_document_panes = {}
     pane = panes.get(key)
-    if key in {'qc', 'batch_qc'}:
-        if pane is None:
-            pane = HtmlDocumentPane(window.qc_page)
-            panes[key] = pane
-            window.qc_page.addWidget(pane)
-            actions = [('Inspect in 3D', window._inspect_qc_in_3d),
-                       ('Refresh QC' if key == 'qc' else 'Current case',
-                        window._generate_case_qc if key == 'qc' else window._on_open_case_qc),
-                       ('Open batch…', window._on_open_batch_qc),
-                       ('Export', window._on_open_export_page)]
-            for label, callback in actions:
-                button = QtWidgets.QPushButton(label)
-                button.clicked.connect(callback)
-                pane.toolbar.addWidget(button)
-        pane.load(location)
-        window._select_workflow_page('review')
-        window.qc_page.setCurrentWidget(pane)
-    else:
-        dialogs = getattr(window, '_html_document_dialogs', None)
-        if dialogs is None:
-            dialogs = window._html_document_dialogs = {}
-        dialog = dialogs.get(key)
-        if dialog is None:
-            dialog = HtmlDocumentDialog(window, title)
-            dialogs[key] = dialog
-            pane = panes[key] = dialog.pane
+    dialogs = getattr(window, '_html_document_dialogs', None)
+    if dialogs is None:
+        dialogs = window._html_document_dialogs = {}
+    dialog = dialogs.get(key)
+    if dialog is None:
+        dialog = HtmlDocumentDialog(window, title)
+        dialogs[key] = dialog
+        pane = panes[key] = dialog.pane
 
-            def closed(_result):
-                if dialogs.get(key) is dialog:
-                    dialogs.pop(key, None)
-                    panes.pop(key, None)
+        def closed(_result):
+            if dialogs.get(key) is dialog:
+                dialogs.pop(key, None)
+                panes.pop(key, None)
 
-            dialog.finished.connect(closed)
-        pane.load(location)
-        dialog.show()
-        dialog.raise_()
-        dialog.activateWindow()
+        dialog.finished.connect(closed)
+    pane.load(location)
+    dialog.show()
+    dialog.raise_()
+    dialog.activateWindow()
     return pane

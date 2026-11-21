@@ -28,15 +28,15 @@ def _verify_gui_qc(window, *, timeout_s=30):
     path = Path(window.pipeline._output_dir(window.workspace)) / "analysis_report.html"
     if not path.is_file():
         raise ValueError("Phantom QC report was not generated")
-    window._on_open_case_qc()
-    pane = getattr(window, "_html_document_panes", {}).get("qc")
-    if pane is None or window.qc_page.currentWidget() is not pane:
-        raise ValueError("Generated phantom QC page did not open")
+    from autoflow.ui.html_view import open_html_document
+
+    pane = open_html_document(window, path, "QC Report", "qc")
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         answer = []
         pane.view.page().runJavaScript(
-            "Boolean(window.__autoflowReport && document.getElementById('report-pre-tab') && document.getElementById('report-plane-tab'))",
+            "document.body?.dataset.autoflowReportReady === 'true' && "
+            "['tab-overview','tab-processing','tab-review'].every(id => document.getElementById(id))",
             lambda value, result=answer: result.append(value))
         while not answer and time.monotonic() < deadline:
             QtTest.QTest.qWait(20)

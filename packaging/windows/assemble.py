@@ -177,7 +177,12 @@ def stage(repo, destination, models, version, resume=False):
     shutil.copytree(repo / "configs", destination / "configs", ignore=IGNORED)
     shutil.copytree(models, destination / "models", ignore=IGNORED)
     shutil.copy2(repo / "LICENSE", destination / "LICENSE")
-    shutil.copy2(repo / "README.md", destination / "README.md")
+    readme = (repo / "README.md").read_text(encoding="utf-8")
+    (destination / "README.md").write_text(
+        readme.replace('src="autoflow/ui/assets/autoflow-logo.png"',
+                       'src="app/autoflow/ui/assets/autoflow-logo.png"'),
+        encoding="utf-8",
+    )
     # Preserve complete application/build sources, including dirty submodule code.
     source = destination / "source"
     source.mkdir()

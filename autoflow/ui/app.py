@@ -1,11 +1,11 @@
 from .theme import semantic_button, semantic_question
 from .theme import SemanticButtonBox
 from .selection_info import SelectionInfoPanel, consistency_rows
-from .browser import BrowserTree, ContextStack, INLINE_ROLE
+from .browser import BrowserTree, ContextStack
 from .measurement_summary import MeasurementSummary
 from .pinned_metrics import pinned_metric_keys, pinned_metric_rows
 from .content_controls import ContentRenderControls
-from .workspace_layout import WorkspaceLayoutMixin
+from .workspace_layout import ElidingLabel, WorkspaceLayoutMixin
 from .plane_selection import PlaneSelectionMixin
 from ..config import BACKGROUND_COLOR
 import hashlib
@@ -56,13 +56,16 @@ from ..algorithms import (
     generate_pathlines_from_plane_at_t,
 )
 from ..algorithms.data import discover_h5_input_cases, inspect_h5_input_case
-from ..algorithms.dicom_conversion import convert_dicom_input
+from ..algorithms.data.discovery import summarize_h5_preview
+from ..grid import GridSpec, workspace_grid
+from ..algorithms.dicom_conversion import convert_dicom_input, preview_dicom_input, reuse_dicom_conversion
 from ..algorithms.segmentation import (
     resolve_nnunet_model_folder,
     resolve_nnunet_4d_model_folder,
 )
 from ..core.models import ObjectKind, PlaneData, StepId, Workspace
 from ..core.pipeline import PipelineEngine
+from ..core.preprocessing import missing_background_correction, supports_joint_model
 from ..task_control import CancellationToken, TaskCancelled, check_cancelled, task_scope
 from .progress import TaskProgressDialog
 from .plane_handles import PlaneDragHandles
@@ -77,7 +80,7 @@ from .analysis_plotting import (update_plane_curve, move_phase_cursor,
 from ..core.plane_state import (metric_validity, mutation_snapshot, remove_planes, selected_metric,
                                 invalidate_planes, refresh_plane_consistency)
 from ..config import apply_config_bundle_to_workspace, bundle_to_autoflow_kwargs, load_config_bundle
-from ..plane_io import save_plane_positions
+from ..plane_io import assign_plane_names, save_plane_positions
 from ..quality import build_quality_report, save_quality_report
 from ..algorithms import compute_plane_metrics, apply_internal_consistency_to_metrics, compute_plane_metrics_multithread, augment_plane_metrics_with_derived, save_plane_pixelwise_h5
 from ..algorithms.streamlines import _plane_seeds, create_pathline_temporal_source, pathline_sample_times
@@ -201,18 +204,15 @@ def _flowrate_display_curve(values, order=3):
 
 _WORKFLOW_STAGES = [
     ("Input & QC", "input"),
-    ("Correction", "correction"),
-    ("Segmentation", "segmentation"),
+    ("Preprocessing", "correction"),
     ("Centerline & Planes", "centerline"),
-    ("Hemodynamics", "hemodynamics"),
-    ("Review QC", "review"),
-    ("Export", "export"),
+    ("Planes & Measurements", "hemodynamics"),
+    ("Review & Export", "export"),
 ]
 
 _WORKFLOW_STEPS = {
     "input": set(),
-    "segmentation": set(),
-    "correction": {StepId.BACKGROUND_CORRECTION, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC, StepId.REMOVE_NOISE, StepId.GENERATE_PCMRA},
+    "correction": {StepId.SEGMENT_AND_BGC, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC, StepId.REMOVE_NOISE, StepId.GENERATE_PCMRA},
     "centerline": {
         StepId.GENERATE_SKELETON,
         StepId.EDIT_SKELETON,
@@ -227,7 +227,6 @@ _WORKFLOW_STEPS = {
         StepId.GENERATE_STREAMLINES,
         StepId.PLANE_STREAMLINES,
     },
-    "review": set(),
     "export": set(),
 }
 
@@ -241,8 +240,22 @@ _WORKFLOW_RUN_ALL_STEPS = {
         StepId.COMPUTE_PLANE_METRICS,
         StepId.COMPUTE_DERIVED_METRICS,
     ),
-    "correction": (StepId.BACKGROUND_CORRECTION, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC, StepId.REMOVE_NOISE, StepId.GENERATE_PCMRA),
+    "correction": (StepId.SEGMENT_AND_BGC, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC, StepId.REMOVE_NOISE, StepId.GENERATE_PCMRA),
 }
+
+_WORKFLOW_ACTIONS = {
+    "correction": "Prepare Case",
+    "centerline": "Build Centerlines && Planes",
+    "hemodynamics": "Calculate Metrics",
+}
+
+_WORKFLOW_STEP_ORDER = (
+    StepId.SEGMENT_AND_BGC, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC,
+    StepId.REMOVE_NOISE, StepId.GENERATE_PCMRA, StepId.GENERATE_SKELETON,
+    StepId.EDIT_SKELETON, StepId.GENERATE_GRAPH, StepId.EDIT_GRAPH, StepId.GENERATE_PLANES,
+    StepId.COMPUTE_PLANE_METRICS, StepId.COMPUTE_DERIVED_METRICS, StepId.GENERATE_STREAMLINES,
+    StepId.PLANE_STREAMLINES, StepId.COMPUTE_PWV,
+)
 
 
 def _workflow_run_all_steps(stage_key, workspace=None):
@@ -250,6 +263,73 @@ def _workflow_run_all_steps(stage_key, workspace=None):
     if workspace is None or not workspace.uses_dual_venc_reconstruction():
         steps = [step for step in steps if step != StepId.RECONSTRUCT_DUAL_VENC]
     return steps
+
+
+def _workflow_skip_reason(step, stage, ws, available):
+    if not available.has_input:
+        return "Load a case first"
+    if stage != "correction" and available.needs_dual_venc_reconstruction:
+        return "Run Prepare Case first"
+    if stage == "centerline" and not available.has_segmentation:
+        return "Import or generate a segmentation first"
+    if step == StepId.UNWRAP_PHASE:
+        config = ws.phase_unwrap_params
+        disabled = str(config.method or "").lower() in {"", "none", "disabled"}
+        disabled |= ws.uses_dual_venc_reconstruction() and str(config.dv_target).lower() == "none"
+        if disabled and not (ws.phase_unwrap_result or {}).get("active"):
+            return "Unwrapping is off"
+        if not available.has_wrapped_phase:
+            return "Wrapped phase is unavailable"
+    if step == StepId.COMPUTE_PLANE_METRICS and not ws.planes:
+        return "Build, add, or import measurement planes first"
+    if step == StepId.COMPUTE_DERIVED_METRICS:
+        selected = set(ws.derived_params.selected_families)
+        if not selected:
+            return "No advanced metric families selected"
+        if not available.has_segmentation:
+            return "Import or generate a segmentation first"
+        if selected == {"tke"} and not available.has_tke:
+            return "TKE is unavailable for this input"
+    return ""
+
+
+def _workflow_stage_plan(stage, ws, *, rerun=False):
+    available = ws.availability
+    applicable = _workflow_run_all_steps(stage, ws)
+    pending_upstream = False
+    errors = getattr(ws.pipeline, "errors", {})
+    plan = []
+    for step in _WORKFLOW_RUN_ALL_STEPS.get(stage, ()):
+        reason = _workflow_skip_reason(step, stage, ws, available)
+        if not reason and step not in applicable:
+            reason = "DV input only"
+        if reason:
+            plan.append((step, "Skip", reason))
+            continue
+        if step == StepId.SEGMENT_AND_BGC:
+            missing_correction = missing_background_correction(ws)
+            missing_segmentation = not available.has_segmentation
+            if missing_segmentation and supports_joint_model(ws):
+                reason = ("Generate segmentation and background correction" if missing_correction
+                          else "Generate segmentation; reuse background correction")
+                plan.append((step, "Run", reason))
+                pending_upstream = missing_correction
+            elif missing_correction:
+                reason = ("Apply background correction; import a segmentation" if missing_segmentation
+                          else "Apply background correction; reuse segmentation")
+                plan.append((step, "Run", reason))
+                pending_upstream = True
+            elif not missing_segmentation:
+                plan.append((step, "Reuse", "Segmentation and correction are available"))
+            else:
+                plan.append((step, "Skip", "Correction is available; import a segmentation"))
+            continue
+        if rerun or pending_upstream or not ws.pipeline.is_done(step) or step.value in errors:
+            plan.append((step, "Run", ""))
+            pending_upstream = stage in {"correction", "centerline"}
+        else:
+            plan.append((step, "Reuse", "Result is current"))
+    return plan
 
 
 @dataclass
@@ -457,11 +537,12 @@ class _PipelineTaskWorker(_TaskWorker):
     finished = QtCore.Signal(object)
     failed = QtCore.Signal(str)
 
-    def __init__(self, engine, workspace, steps, segmentation_cache=None):
+    def __init__(self, engine, workspace, steps, segmentation_cache=None, step_options=None):
         super().__init__()
         self._engine = engine
         self._workspace = workspace
         self._steps = list(steps)
+        self._step_options = dict(step_options or {})
         self._segmentation_cache = segmentation_cache
         self.completed_steps = []
 
@@ -492,6 +573,7 @@ class _PipelineTaskWorker(_TaskWorker):
                     self.progress.emit(data)
                 candidate = self._workspace.copy_for_task()
                 step_kwargs = {"force_recompute_corr": True} if step == StepId.BACKGROUND_CORRECTION else {}
+                step_kwargs.update(self._step_options.get(step, {}))
                 with task_scope(self.cancel_token, _step_progress):
                     result = self._engine.run_step(
                         candidate, step, lambda _message: None,
@@ -520,7 +602,7 @@ class _PipelineTaskWorker(_TaskWorker):
                 StepId.COMPUTE_PLANE_METRICS, StepId.COMPUTE_DERIVED_METRICS, StepId.COMPUTE_PWV,
             }
             if report_steps.intersection(self.completed_steps) and self._workspace._defer_preprocess_qc:
-                report_result = {"status": "deferred", "reason": "Generate QC from Review"}
+                report_result = {"status": "deferred", "reason": "View QC Report from Browser"}
             elif report_steps.intersection(self.completed_steps):
                 self.progress.emit({"stage": "report", "current": len(self._steps),
                                     "total": len(self._steps), "message": "Writing single-case analysis HTML..."})
@@ -577,11 +659,14 @@ class _PathlineTaskWorker(_TaskWorker):
             results, seed_results, roi_sources = {}, {}, {}
             total = len(self._plane_indices)
             mask_t = phase_mask(self._mask_4d, self._flow.shape[:3], self._time_index)
-            temporal_cache_mb = self._params["pathline_temporal_cache_mb"] if total > 1 else 0.0
+            continuous = self._params.get('pathline_release_mode', 'single') == 'continuous'
+            temporal_cache_mb = self._params["pathline_temporal_cache_mb"] if total > 1 or continuous else 0.0
             temporal_source = create_pathline_temporal_source(self._flow, self._mask_4d,
                 self._spacing, self._origin, self._time_index, self._rr, temporal_cache_mb=temporal_cache_mb)
             frame_steps = len(pathline_sample_times(temporal_source, self._flow,
                 self._params.get("pathline_integration_step_mm"), self._params["pathline_max_steps"]))
+            if continuous:
+                frame_steps *= self._flow.shape[3]
             for current, index in enumerate(self._plane_indices, start=1):
                 check_cancelled()
                 seeds, roi_source = plane_seed_points(self._flow, self._planes[index], self._spacing, self._origin,
@@ -605,7 +690,8 @@ class _PathlineTaskWorker(_TaskWorker):
                     rng_seed=self._params["pathline_rng_seed"], rr=self._rr, seeds=seeds,
                     max_seeds=None if self._params.get("pathline_seed_distribution") == "uniform" else self._params["pathline_max_seeds"],
                     progress_callback=progress, temporal_source=temporal_source,
-                    integration_step_mm=self._params.get("pathline_integration_step_mm"))
+                    integration_step_mm=self._params.get("pathline_integration_step_mm"),
+                    release_mode=self._params.get('pathline_release_mode', 'single'))
                 if mesh is not None:
                     mesh.field_data["ROISourcePhase"] = np.asarray([-1 if roi_source is None else roi_source], np.int64)
                 results[index] = {self._time_index: mesh}
@@ -625,6 +711,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
     def __init__(self, config_dir=None):
         super().__init__()
         self.setWindowTitle("AutoFlow")
+        icon_path = Path(__file__).with_name("assets") / "autoflow-logo.png"
+        self.setWindowIcon(QtGui.QIcon(str(icon_path)))
         self.setAcceptDrops(True)
         self.resize(1800, 980)
         self.setMinimumSize(1440, 800)
@@ -715,7 +803,6 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self._pipeline_worker = None
         self._pipeline_progress_dialog = None
         self._pipeline_task_label = ""
-        self._run_all_pathlines_after_pipeline = False
         self._pathline_thread = None
         self._pathline_worker = None
         self._pathline_progress_dialog = None
@@ -760,6 +847,14 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
 
         workflow_row = QtWidgets.QHBoxLayout()
         workflow_row.setSpacing(8)
+        self.btn_open_case = QtWidgets.QToolButton()
+        self.btn_open_case.setText("Open case")
+        self.btn_open_case.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        open_menu = QtWidgets.QMenu(self.btn_open_case)
+        for action in self._input_case_actions[:2]:
+            open_menu.addAction(action)
+        self.btn_open_case.setMenu(open_menu)
+        workflow_row.addWidget(self.btn_open_case)
         self.workflow_tabs = QtWidgets.QTabBar()
         self.workflow_tabs.setDocumentMode(True)
         self.workflow_tabs.setExpanding(True)
@@ -767,6 +862,9 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         for label, _stage_key in _WORKFLOW_STAGES:
             self.workflow_tabs.addTab(label.replace("&", "&&"))
         workflow_row.addWidget(self.workflow_tabs, 1)
+        self.btn_import_segmentation = QtWidgets.QPushButton("Import Segmentation…")
+        self.btn_import_segmentation.setEnabled(False)
+        self.btn_import_segmentation.clicked.connect(self._on_import_segmentation)
         self.workflow_status = QtWidgets.QLabel("Not ready")
         self.workflow_status.setAlignment(QtCore.Qt.AlignCenter)
         self.workflow_status.setMinimumWidth(105)
@@ -781,13 +879,32 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         workspace_layout = QtWidgets.QVBoxLayout(self.workspace_page)
         workspace_layout.setContentsMargins(0, 0, 0, 0)
         workspace_layout.setSpacing(8)
+        self.empty_workspace = QtWidgets.QWidget(self.workspace_page)
+        empty = QtWidgets.QVBoxLayout(self.empty_workspace)
+        empty.setAlignment(QtCore.Qt.AlignCenter)
+        empty.setSpacing(12)
+        title = QtWidgets.QLabel("Open a 4D Flow case")
+        title.setStyleSheet("font-size: 23px; font-weight: 600;")
+        title.setAlignment(QtCore.Qt.AlignCenter)
+        empty.addWidget(title)
+        buttons = QtWidgets.QHBoxLayout()
+        for label, callback in (("Open H5…", self._on_load_h5), ("Import DICOM…", self._on_load_dicom)):
+            button = QtWidgets.QPushButton(label)
+            button.clicked.connect(callback)
+            buttons.addWidget(button)
+        empty.addLayout(buttons)
+        hint = QtWidgets.QLabel("Drop an H5 file or DICOM folder here")
+        hint.setAlignment(QtCore.Qt.AlignCenter)
+        empty.addWidget(hint)
+        workspace_layout.addWidget(self.empty_workspace, 1)
         splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         self.workspace_splitter = splitter
         splitter.setChildrenCollapsible(False)
-        splitter.setHandleWidth(6)
+        splitter.setHandleWidth(8)
+        splitter.setObjectName("workspaceColumns")
         workspace_layout.addWidget(splitter, 1)
         left = QtWidgets.QWidget()
-        left.setMinimumWidth(300)
+        left.setMinimumWidth(220)
         left_lay = QtWidgets.QVBoxLayout(left)
         left_lay.setContentsMargins(0, 0, 0, 0)
         left_lay.setSpacing(6)
@@ -801,7 +918,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.left_splitter.addWidget(browser_panel)
         left_lay.addWidget(self.left_splitter)
         mid = QtWidgets.QWidget()
-        mid.setMinimumWidth(420)
+        mid.setMinimumWidth(220)
         mid_lay = QtWidgets.QVBoxLayout(mid)
         mid_lay.setContentsMargins(0, 0, 0, 0)
         mid_lay.setSpacing(6)
@@ -856,7 +973,6 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         sp_lay = QtWidgets.QVBoxLayout(step_and_params)
         sp_lay.setContentsMargins(0, 0, 0, 0)
         sp_lay.setSpacing(4)
-        self._build_step_buttons(sp_lay)
         self.review_panel = QtWidgets.QScrollArea()
         self.review_panel.setWidgetResizable(True)
         self.review_panel.setFrameShape(QtWidgets.QFrame.NoFrame)
@@ -871,11 +987,35 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         mid_splitter.setStretchFactor(1, 0)
         mid_splitter.setSizes([640, 100])
         mid_lay.addWidget(mid_splitter, 1)
-        right = QtWidgets.QWidget()
-        right.setMinimumWidth(440)
-        right_lay = QtWidgets.QVBoxLayout(right)
-        right_lay.setContentsMargins(0, 0, 0, 0)
+        self.image_workspace = QtWidgets.QWidget()
+        image_layout = QtWidgets.QVBoxLayout(self.image_workspace)
+        image_layout.setContentsMargins(0, 0, 0, 0)
+        image_layout.setSpacing(6)
+        view_header = QtWidgets.QHBoxLayout()
+        self.view_preset = QtWidgets.QComboBox()
+        self.view_preset.addItems(["3D overview", "Plane review"])
+        self.view_preset.setAccessibleName("Image layout")
+        self.view_preset.currentIndexChanged.connect(self._set_image_preset)
+        self._image_preset_override = None
+        self._image_preset_workspace = None
+        self._image_preset_sizes = {0: [630, 460], 1: [715, 330]}
+        view_header.addWidget(self.view_preset)
+        self._build_stage_actions(view_header)
+        self.case_display_name = QtWidgets.QLabel()
+        self.case_display_name.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self.case_display_name.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self.case_display_name.setMaximumWidth(230)
+        view_header.addWidget(self.case_display_name, 1)
+        image_layout.addLayout(view_header)
+        self.image_splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self.image_splitter.setChildrenCollapsible(False)
+        self.image_splitter.setHandleWidth(8)
+        self.image_splitter.setObjectName("imageColumns")
+        image_layout.addWidget(self.image_splitter, 1)
+        self.locator_panel = mid
         self.ortho_viewer = OrthoViewer(self.workspace, self)
+        self.ortho_viewer.show_plane_metric_summary = False
+        self.ortho_viewer.setMinimumWidth(385)
         self.ortho_viewer.contentRenderRequested.connect(self._on_content_render_requested)
         self.ortho_viewer.planeStepRequested.connect(self._step_plane_from_2d)
         self.ortho_viewer.planeTranslationStarted.connect(self._begin_plane_2d_translation)
@@ -884,19 +1024,24 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.ortho_viewer.planeRotationStarted.connect(self._begin_plane_2d_rotation)
         self.ortho_viewer.planeRotationChanged.connect(self._rotate_plane_from_2d)
         self.ortho_viewer.planeRotationFinished.connect(self._finish_plane_2d_rotation)
-        right_lay.addWidget(self.ortho_viewer, 1)
+        self.image_splitter.addWidget(mid)
+        self.image_splitter.addWidget(self.ortho_viewer)
+        self.image_splitter.setSizes(self._image_preset_sizes[0])
+        self.image_splitter.setStretchFactor(0, 3)
+        self.image_splitter.setStretchFactor(1, 2)
         splitter.addWidget(left)
-        splitter.addWidget(mid)
-        splitter.addWidget(right)
-        splitter.setSizes([330, 600, 830])
+        splitter.addWidget(self.image_workspace)
+        self.details_panel = QtWidgets.QWidget()
+        self.details_panel.setMinimumWidth(304)
+        self.details_layout = QtWidgets.QVBoxLayout(self.details_panel)
+        self.details_layout.setContentsMargins(0, 0, 0, 0)
+        self.details_layout.setSpacing(6)
+        splitter.addWidget(self.details_panel)
+        splitter.setSizes([252, 1090, 345])
         splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 2)
-        splitter.setStretchFactor(2, 3)
-        timeline_w = QtWidgets.QWidget()
-        tl_lay = QtWidgets.QVBoxLayout(timeline_w)
-        tl_lay.setContentsMargins(0, 0, 0, 0)
-        self._build_timeline(tl_lay)
-        mid_lay.addWidget(timeline_w, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
+        self._build_timeline(image_layout)
 
         self.selection_tabs = ContextStack(self._browser_parking)
         self.selection_tabs.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
@@ -923,10 +1068,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         log_lay.setContentsMargins(6, 6, 6, 6)
         self._build_log(log_lay)
         self._build_segmentation_dock()
-        self._build_pwv_dock()
         self._finish_compact_workspace(log_w)
         self.workflow_tabs.currentChanged.connect(self._on_workflow_stage_changed)
-        self.workflow_tabs.tabBarClicked.connect(self._reopen_workflow_page)
         self._on_workflow_stage_changed(self.workflow_tabs.currentIndex())
 
     def _build_browser(self, parent):
@@ -969,6 +1112,12 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.btn_delete_obj.setIcon(standard_icon(self, 'SP_TrashIcon'))
         self.btn_delete_obj.triggered.connect(self._on_delete_object)
         self.browser_options_menu.addAction(self.btn_delete_obj)
+        self.browser_options_menu.addSeparator()
+        view_report = self.browser_options_menu.addAction("View QC Report")
+        view_report.setObjectName("viewCaseQC")
+        view_report.triggered.connect(self._on_open_case_qc)
+        self.browser_options_menu.addAction("QC Marks and Notes", self._inspect_qc_in_3d)
+        self.browser_options_menu.addAction("Open Batch QC…", self._on_open_batch_qc)
         self.browser_options_button.setMenu(self.browser_options_menu)
 
         opacity_row = QtWidgets.QHBoxLayout()
@@ -995,66 +1144,64 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.appearance_layout.addWidget(self.plane_display_controls)
         parent.addWidget(self.browser_panel, 1)
 
-    def _build_step_buttons(self, parent):
-        grp = QtWidgets.QGroupBox("Steps")
-        self.steps_group = grp
-        gl = QtWidgets.QGridLayout(grp)
-        self.step_buttons = {}
-        all_steps = [
-            StepId.BACKGROUND_CORRECTION, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC, StepId.REMOVE_NOISE, StepId.GENERATE_PCMRA,
-            StepId.GENERATE_SKELETON, StepId.EDIT_SKELETON,
-            StepId.GENERATE_GRAPH, StepId.EDIT_GRAPH,
-            StepId.GENERATE_PLANES, StepId.COMPUTE_PLANE_METRICS,
-            StepId.COMPUTE_PWV, StepId.COMPUTE_DERIVED_METRICS,
-            StepId.GENERATE_STREAMLINES, StepId.PLANE_STREAMLINES,
-        ]
+    def _build_stage_actions(self, parent):
+        self.steps_group = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self.steps_group)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.step_actions = {}
         step_tooltips = {
             StepId.GENERATE_PCMRA: "Compute PC-MRA from current working velocity and create its 3D rendering layer.",
-            StepId.UNWRAP_PHASE: "Run phase unwrapping. DV selection unwraps only HV before reconstruction.",
-            StepId.RECONSTRUCT_DUAL_VENC: "Reconstruct DV from LV and current HV after optional HV unwrapping.",
+            StepId.SEGMENT_AND_BGC: "Reuse available preprocessing results and use the joint model for missing segmentation or background correction.",
+            StepId.UNWRAP_PHASE: "Unwrap phase with the selected method. For DV, choose LV, HV, Both or Off in settings.",
+            StepId.RECONSTRUCT_DUAL_VENC: "Reconstruct DV from current LV and HV after optional phase unwrapping.",
             StepId.EDIT_SKELETON: "Edit skeleton points. Done updates centerlines; Cancel discards this session.",
             StepId.EDIT_GRAPH: "Edit nodes and connections. Done preserves your graph and updates paths and planes.",
             StepId.COMPUTE_PWV: "Compute PWV for the configured PWV groups.",
             StepId.PLANE_STREAMLINES: "Generate time-resolved pathlines for the selected plane or planes in a background task.",
         }
-        for index, step in enumerate(all_steps):
-            label = step.label
+        for step in _WORKFLOW_STEP_ORDER:
+            label = "Basic Metrics" if step == StepId.COMPUTE_PLANE_METRICS else step.label
             if label == "WSS / TKE / Relative Pressure":
                 label = "WSS / TKE / Pressure / Vortex"
-            button = QtWidgets.QPushButton(label)
-            button.setToolTip(step_tooltips.get(step, step.label))
             if step == StepId.COMPUTE_PWV:
-                button.setText("Set up PWV…")
-                button.clicked.connect(self._configure_pwv)
-                self._attach_action_settings(button, step, partial(self._run_single_step, step))
-                button.setToolTip("Choose vessel groups and timing settings, then save and run PWV.")
-            else:
-                button.clicked.connect(partial(self._run_single_step, step))
-                if step == StepId.RECONSTRUCT_DUAL_VENC or action_sections(step, self.workspace):
-                    self._attach_action_settings(button, step, partial(self._run_single_step, step))
-            self.step_buttons[step] = button
-            row, column = divmod(index, 3)
-            gl.addWidget(button, row, column)
-        self.btn_run_all = QtWidgets.QPushButton("Run All")
+                label = "Set up PWV…"
+            action = QtGui.QAction(label.replace(" & ", " && "), self.steps_group)
+            action.setToolTip(step_tooltips.get(step, step.label))
+            callback = self._configure_pwv if step == StepId.COMPUTE_PWV else partial(self._run_single_step, step)
+            action.triggered.connect(callback)
+            self.step_actions[step] = action
+        self.btn_run_all = QtWidgets.QToolButton()
         self.btn_run_all.setIcon(standard_icon(self, "SP_MediaPlay"))
         self.btn_run_all.setProperty("role", "primary")
         self.btn_run_all.setMinimumHeight(34)
+        self.btn_run_all.setSizePolicy(QtWidgets.QSizePolicy.Minimum, QtWidgets.QSizePolicy.Fixed)
+        self.btn_run_all.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self.btn_run_all.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        self.stage_plan_menu = QtWidgets.QMenu(self.btn_run_all)
+        self.stage_plan_menu.aboutToShow.connect(self._populate_stage_plan_menu)
+        self.btn_run_all.setMenu(self.stage_plan_menu)
+        self.btn_run_all.setToolTip("Run missing or outdated steps. Open the arrow to see the plan.")
         self.btn_run_all.clicked.connect(self._run_all_pipeline)
         self._attach_action_settings(self.btn_run_all, "run_all", self._run_all_pipeline)
-        run_all_row = (len(all_steps) + 2) // 3
-        gl.addWidget(self.btn_run_all, run_all_row, 0, 1, 3)
-        parent.addWidget(grp, 0)
+        row.addWidget(self.btn_run_all)
+        self.btn_stage_actions = QtWidgets.QToolButton()
+        self.btn_stage_actions.setText("Actions")
+        self.btn_stage_actions.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.stage_actions_menu = QtWidgets.QMenu(self.btn_stage_actions)
+        self.stage_actions_menu.setToolTipsVisible(True)
+        self.stage_actions_menu.aboutToShow.connect(self._populate_stage_actions_menu)
+        self.btn_stage_actions.setMenu(self.stage_actions_menu)
+        row.addWidget(self.btn_stage_actions)
 
         self.btn_reload_input = QtWidgets.QPushButton("Reload Input")
         self.btn_reload_input.setIcon(standard_icon(self, "SP_BrowserReload"))
         self.btn_reload_input.clicked.connect(self._reload_input_case)
         self._attach_action_settings(self.btn_reload_input, "input", self._reload_input_case)
-        parent.addWidget(self.btn_reload_input)
-        self.btn_run_segmentation_auto = QtWidgets.QPushButton("Run Automatic Segmentation")
-        self.btn_run_segmentation_auto.setProperty("role", "primary")
-        self.btn_run_segmentation_auto.clicked.connect(self._on_run_auto_segmentation)
-        self._attach_action_settings(self.btn_run_segmentation_auto, "segmentation", self._on_run_auto_segmentation)
-        parent.addWidget(self.btn_run_segmentation_auto)
+        row.addWidget(self.btn_reload_input)
+        row.addWidget(self.btn_import_segmentation)
+        self.stage_summary = ElidingLabel()
+        row.addWidget(self.stage_summary, 1)
+        parent.addWidget(self.steps_group, 4)
 
     def _reset_noise_removal(self):
         if self._pipeline_running_guard("resetting noise removal"):
@@ -1157,7 +1304,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
 
         quality_buttons = QtWidgets.QHBoxLayout()
         self.btn_refresh_quality = QtWidgets.QPushButton("Refresh QC")
-        self.btn_refresh_quality.clicked.connect(lambda: self._generate_case_qc(show=False))
+        self.btn_refresh_quality.clicked.connect(self._refresh_quality_panel)
         self.btn_export_quality = QtWidgets.QPushButton("Export QC Report")
         self.btn_export_quality.clicked.connect(self._on_export_quality_report)
         quality_buttons.addWidget(self.btn_refresh_quality)
@@ -1165,14 +1312,6 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.btn_export_analysis_report.clicked.connect(self._on_export_analysis_report)
         quality_buttons.addStretch()
         quality_layout.addLayout(quality_buttons)
-        html_buttons = QtWidgets.QHBoxLayout()
-        for title, callback, name in [("Open QC Report", self._on_open_case_qc, "openCaseQC"),
-                                      ("Open Batch QC…", self._on_open_batch_qc, "openBatchQC")]:
-            button = QtWidgets.QPushButton(title)
-            button.setObjectName(name)
-            button.clicked.connect(callback)
-            html_buttons.addWidget(button)
-        quality_layout.addLayout(html_buttons)
         self.params_layout.addWidget(quality_group)
 
         self.btn_export_planes = QtWidgets.QPushButton("Export Planes…")
@@ -1188,23 +1327,20 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
 
     def _workflow_stage_state(self, stage_key):
         ws = self.workspace
+        available = ws.availability
         pending = set(ws.input_state.metadata.get("gui_pending_settings", []))
         if ws.data_loaded and any(step.value in pending and not ws.pipeline.is_done(step)
                                   for step in _WORKFLOW_STEPS.get(stage_key, ())):
             return "Needs review"
         if stage_key == "input":
             return "Ready" if ws.data_loaded else "Not ready"
-        if stage_key == "segmentation":
-            if not ws.data_loaded:
-                return "Not ready"
-            return "Ready" if ws.segmask_raw is not None else "Needs review"
         if stage_key == "correction":
             if not ws.data_loaded:
                 return "Not ready"
-            if ws.needs_dual_venc_reconstruction():
+            if ws.needs_dual_venc_reconstruction() or not available.has_segmentation:
                 return "Needs review"
-            steps = _workflow_run_all_steps("correction", ws)
-            return "Ready" if all(ws.pipeline.is_done(step) for step in steps) else "Optional"
+            plan = _workflow_stage_plan("correction", ws)
+            return "Optional" if any(status == "Run" for _, status, _ in plan) else "Ready"
         if stage_key == "centerline":
             if len(ws.planes) > 0:
                 return "Ready"
@@ -1217,102 +1353,100 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             return "Needs review" if len(ws.planes) > 0 else "Not ready"
         if stage_key == "export":
             return "Ready" if ws.data_loaded else "Not ready"
-        report_status = str((self._last_quality_report or {}).get("overall_status", ""))
-        return {
-            "ready": "Ready",
-            "needs_review": "Needs review",
-            "not_ready": "Not ready",
-            "incomplete": "Incomplete",
-        }.get(report_status, "Incomplete" if ws.data_loaded else "Not ready")
+        return "Not ready"
 
     def _refresh_workflow_status(self):
         if not hasattr(self, "workflow_tabs"):
             return
         for index, (_label, stage_key) in enumerate(_WORKFLOW_STAGES):
             self.workflow_tabs.setTabToolTip(index, self._workflow_stage_state(stage_key))
+        available = self.workspace.availability
+        if available.has_input and not available.has_tke:
+            index = next(i for i, (_, key) in enumerate(_WORKFLOW_STAGES) if key == "hemodynamics")
+            self.workflow_tabs.setTabToolTip(index, self._workflow_stage_state("hemodynamics")
+                                             + " · TKE requires an input with signal or TKE data.")
+        reasons = {}
+        if not available.has_input:
+            reasons.update(dict.fromkeys(self.step_actions, "Load a 4D Flow case first."))
+        else:
+            if not available.has_segmentation:
+                reasons[StepId.GENERATE_SKELETON] = "Import, generate, or activate a segmentation."
+            if not available.has_velocity:
+                reasons[StepId.COMPUTE_PLANE_METRICS] = "Run Dual-VENC Reconstruction first."
+            if not available.has_wrapped_phase and not available.needs_dual_venc_reconstruction:
+                reasons[StepId.UNWRAP_PHASE] = "Wrapped phase is unavailable for this input."
+        for step, action in self.step_actions.items():
+            reason = reasons.get(step, "")
+            action.setEnabled(not reason)
+            tooltip = action.toolTip()
+            previous_reason = getattr(action, "_availability_reason", "")
+            if previous_reason:
+                tooltip = tooltip.removeprefix(previous_reason + "\n")
+            if not hasattr(action, "_settings_base_tooltip"):
+                action._settings_base_tooltip = tooltip
+            action._availability_reason = reason
+            action.setToolTip(f"{reason}\n{tooltip}" if reason else tooltip)
         state = self._workflow_stage_state(self._workflow_stage_key())
         foreground, background = workflow_status_colors(state, self)
         self.workflow_status.setText(state)
         self.workflow_status.setStyleSheet(
             f"QLabel {{ color: {foreground}; background: {background}; border: 1px solid {foreground}; padding: 3px 8px; border-radius: 4px; }}"
         )
+        self._refresh_stage_actions()
 
-    def _on_workflow_stage_changed(self, index, *, open_report=True):
+    def _refresh_stage_actions(self):
+        stage = self._workflow_stage_key()
+        ws = self.workspace
+        loaded = ws.data_loaded
+        has_stage_action = stage in _WORKFLOW_ACTIONS
+        self.btn_run_all.setVisible(has_stage_action)
+        if has_stage_action:
+            self.btn_run_all.setText(_WORKFLOW_ACTIONS[stage])
+        self.btn_stage_actions.setVisible(has_stage_action or stage == "input")
+        self.btn_reload_input.setVisible(stage == "input")
+        needs_segmentation = loaded and not ws.availability.has_segmentation
+        self.btn_import_segmentation.setVisible(stage == "input" or (
+            stage in {"correction", "centerline"} and needs_segmentation))
+        self.steps_group.setVisible(loaded and stage != "export" and self._edit_mode is None)
+        self.empty_workspace.setVisible(not loaded)
+        self.workspace_splitter.setVisible(loaded)
+        name = getattr(self._active_input_case, "display_name", None)
+        name = name or os.path.basename(ws.paths.flow_path or "") or "4D Flow case"
+        self.case_display_name.setText(f"{name}  ·  {ws.time_count()} phases" if loaded else "")
+        self.case_display_name.setToolTip(str(ws.paths.flow_path or ""))
+
+        plan = _workflow_stage_plan(stage, ws)
+        run = [self.step_actions[step].text().replace("&&", "&")
+               for step, status, _ in plan if status == "Run" and step != StepId.SEGMENT_AND_BGC]
+        summary = []
+        if loaded and stage in {"input", "correction"}:
+            preprocess = next((reason for step, _, reason in plan if step == StepId.SEGMENT_AND_BGC), "")
+            if stage == "input":
+                segmentation = "Segmentation available" if not needs_segmentation else "Segmentation missing"
+                correction = "Correction missing" if missing_background_correction(ws) else "Correction available"
+                summary.extend((segmentation, correction))
+            elif preprocess:
+                reuse = any(step == StepId.SEGMENT_AND_BGC and status == "Reuse" for step, status, _ in plan)
+                summary.append("Reuse segmentation and background correction (corr)" if reuse else preprocess)
+        if run:
+            summary.append("Run " + ", ".join(run))
+        elif loaded and has_stage_action and not any(status == "Run" for _, status, _ in plan):
+            blocker = next((reason for _, status, reason in plan if status == "Skip"
+                            and reason.startswith(("Import or generate", "Run Prepare", "Build, add"))), "")
+            if blocker or not summary:
+                summary.append(blocker or "Stage results are current")
+        summary = "  ·  ".join(summary)
+        self.stage_summary.setText(summary)
+        self.stage_summary.setToolTip(summary)
+
+    def _on_workflow_stage_changed(self, index):
         QtCore.QTimer.singleShot(0, self._update_qc_overlay)
         stage_key = self._workflow_stage_key(index)
-        self.review_panel.setVisible(stage_key == "review")
-        self.btn_reload_input.setVisible(stage_key == "input")
-        self.btn_run_segmentation_auto.setVisible(stage_key == "segmentation")
-        visible_steps = set(_WORKFLOW_STEPS.get(stage_key, set()))
-        if not self.workspace.uses_dual_venc_reconstruction():
-            visible_steps.discard(StepId.RECONSTRUCT_DUAL_VENC)
-        # Reflow the action grid for the active stage so hidden stages do not
-        # leave an empty first row or a confusing button order.
-        step_layout = self.steps_group.layout()
-        while step_layout.count():
-            item = step_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setVisible(False)
-        ordered_steps = [
-            StepId.BACKGROUND_CORRECTION, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC, StepId.REMOVE_NOISE, StepId.GENERATE_PCMRA,
-            StepId.GENERATE_SKELETON, StepId.EDIT_SKELETON,
-            StepId.GENERATE_GRAPH, StepId.EDIT_GRAPH, StepId.GENERATE_PLANES,
-            StepId.COMPUTE_PLANE_METRICS, StepId.COMPUTE_PWV,
-            StepId.COMPUTE_DERIVED_METRICS, StepId.GENERATE_STREAMLINES,
-            StepId.PLANE_STREAMLINES,
-        ]
-        active_steps = [step for step in ordered_steps if step in visible_steps]
-        if stage_key == "hemodynamics":
-            flow_steps = [
-                StepId.COMPUTE_PLANE_METRICS,
-                StepId.COMPUTE_DERIVED_METRICS,
-                StepId.GENERATE_STREAMLINES,
-                StepId.PLANE_STREAMLINES,
-            ]
-            for idx, step in enumerate(flow_steps):
-                step_layout.addWidget(self.step_buttons[step], idx // 2, idx % 2)
-            step_layout.addWidget(self.btn_run_all, 2, 0, 1, 2)
-            pwv_button = self.step_buttons[StepId.COMPUTE_PWV]
-            pwv_button.setMinimumHeight(34)
-            step_layout.addWidget(pwv_button, 3, 0, 1, 2)
-        else:
-            for idx, step in enumerate(active_steps):
-                step_layout.addWidget(self.step_buttons[step], idx // 2, idx % 2)
-            if stage_key == "correction" and self.workspace.uses_dual_venc_reconstruction():
-                step_layout.addWidget(self.btn_run_all, 2, 1)
-            elif stage_key in {"correction", "centerline", "hemodynamics"}:
-                action_row = (len(active_steps) + 1) // 2
-                step_layout.addWidget(self.btn_run_all, action_row, 0, 1, 2)
-        for step, button in self.step_buttons.items():
-            button.setVisible(step in visible_steps)
-        self.btn_run_all.setVisible(stage_key in {"correction", "centerline", "hemodynamics"})
-        if stage_key in {"correction", "centerline", "hemodynamics"}:
-            self.btn_run_all.setText("Run All")
-        self.steps_group.setVisible(bool(visible_steps) or self.btn_run_all.isVisible())
-        stage_label = _WORKFLOW_STAGES[int(index)][0].replace("&", "&&")
-        self.steps_group.setTitle(f"{stage_label} Actions")
-        if hasattr(self, "mid_splitter"):
-            self.mid_splitter.setSizes([330, 360] if stage_key == "review" else [640, 100])
-
-        if hasattr(self, "segmentation_dock"):
-            self.segmentation_dock.setVisible(stage_key == "segmentation")
-            if stage_key == "segmentation":
-                self.segmentation_dock.raise_()
-        if hasattr(self, "pwv_dock"):
-            if stage_key not in {"hemodynamics", "review"}:
-                self.pwv_dock.hide()
-        if self._edit_mode is not None and self._edit_panel is not None:
-            self.steps_group.setVisible(False)
-            self._edit_panel.setVisible(True)
-        if stage_key == "review":
-            self.workspace_pages.setCurrentWidget(self.qc_page)
-            if not self.workspace.data_loaded:
-                self.qc_page.setCurrentWidget(self.qc_empty)
-            elif open_report:
-                QtCore.QTimer.singleShot(0, lambda: self._on_open_case_qc()
-                    if self._workflow_stage_key() == 'review' else None)
-        elif stage_key == "export":
+        self.review_panel.hide()
+        self.mid_splitter.widget(1).hide()
+        if stage_key != "correction":
+            self.segmentation_dock.hide()
+        if stage_key == "export":
             self._refresh_export_page()
             self.workspace_pages.setCurrentWidget(self._export_page)
         else:
@@ -1321,9 +1455,10 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self._refresh_workflow_status()
 
     def _build_timeline(self, parent):
-        grp = QtWidgets.QGroupBox("Timeline")
-        tl = QtWidgets.QGridLayout(grp)
-        tl.setVerticalSpacing(2)
+        grp = QtWidgets.QFrame()
+        grp.setObjectName("cardiacTimeline")
+        tl = QtWidgets.QHBoxLayout(grp)
+        tl.setContentsMargins(6, 3, 6, 3)
         self.btn_prev = QtWidgets.QPushButton()
         self.btn_prev.setIcon(standard_icon(self, "SP_MediaSkipBackward"))
         self.btn_prev.setToolTip("Previous frame")
@@ -1331,11 +1466,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.btn_play = QtWidgets.QPushButton()
         self.btn_play.setIcon(standard_icon(self, "SP_MediaPlay"))
         self.btn_play.setToolTip("Play")
-        self.btn_play.clicked.connect(self._on_play)
-        self.btn_pause = QtWidgets.QPushButton()
-        self.btn_pause.setIcon(standard_icon(self, "SP_MediaPause"))
-        self.btn_pause.setToolTip("Pause")
-        self.btn_pause.clicked.connect(self._on_pause)
+        self.btn_play.clicked.connect(self._toggle_playback)
         self.btn_next = QtWidgets.QPushButton()
         self.btn_next.setIcon(standard_icon(self, "SP_MediaSkipForward"))
         self.btn_next.setToolTip("Next frame")
@@ -1345,7 +1476,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.slider_t.setTracking(True)
         self.slider_t.valueChanged.connect(self._on_t_changed)
         self.slider_t.sliderReleased.connect(self._finish_timeline_scrub)
-        self.lab_t = QtWidgets.QLabel("0")
+        self.lab_t = QtWidgets.QLabel("Phase 0 · 0 phases")
         self.lab_t.setAlignment(QtCore.Qt.AlignCenter)
         self.lab_t.setMinimumWidth(32)
         self.spin_fps = QtWidgets.QDoubleSpinBox()
@@ -1362,15 +1493,26 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.lab_playback_performance.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         self.lab_playback_performance.setMinimumWidth(180)
         self.lab_playback_performance.setToolTip("Rolling time spent updating the timeline scene and slice views, plus effective playback FPS.")
-        for column, w in enumerate([self.btn_prev, self.btn_play, self.btn_pause, self.btn_next]):
+        for w in (self.btn_prev, self.btn_play, self.btn_next):
             w.setProperty("role", "icon")
             w.setAccessibleName(w.toolTip())
-            tl.addWidget(w, 0, column)
-        tl.addWidget(self.slider_t, 0, 4)
-        tl.addWidget(self.lab_t, 0, 5)
-        tl.addWidget(self.lab_playback_performance, 1, 0, 1, 5)
-        tl.addWidget(self.spin_fps, 1, 5)
-        tl.setColumnStretch(4, 1)
+            tl.addWidget(w)
+        tl.addWidget(self.slider_t, 1)
+        tl.addWidget(self.lab_t)
+        playback = QtWidgets.QToolButton()
+        playback.setText("Playback")
+        playback.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        menu = QtWidgets.QMenu(playback)
+        settings = QtWidgets.QWidget(menu)
+        options = QtWidgets.QVBoxLayout(settings)
+        options.addWidget(QtWidgets.QLabel("Target playback rate"))
+        options.addWidget(self.spin_fps)
+        options.addWidget(self.lab_playback_performance)
+        choice = QtWidgets.QWidgetAction(menu)
+        choice.setDefaultWidget(settings)
+        menu.addAction(choice)
+        playback.setMenu(menu)
+        tl.addWidget(playback)
         parent.addWidget(grp)
 
     def _build_selection_info(self, parent):
@@ -1378,14 +1520,18 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         parent.addWidget(self.text_plane_info)
         self.check_plane_unlocked = QtWidgets.QPushButton('Edit plane')
         self.check_plane_unlocked.setCheckable(True)
-        self.check_plane_unlocked.setToolTip('Edit the selected plane; Apply saves, Cancel / Esc discards the draft.')
+        self.check_plane_unlocked.setToolTip('Edit position and contour with live flow measurements; Done saves and fixes the plane.')
         self.check_plane_unlocked.toggled.connect(self._set_plane_edit_unlocked)
-        parent.addWidget(self.check_plane_unlocked)
+        self.check_plane_unlocked.setProperty("role", "primary")
+        tools = QtWidgets.QHBoxLayout()
+        tools.addWidget(self.check_plane_unlocked, 1)
+        tools.addWidget(self.ortho_viewer.btn_edit_contour, 1)
+        parent.addLayout(tools)
         plane_actions = QtWidgets.QHBoxLayout()
         self.btn_add_plane = QtWidgets.QPushButton('Add Plane', self._browser_parking)
         self.btn_add_plane.clicked.connect(self._add_manual_plane)
         self.btn_add_plane.hide()
-        self.btn_edit_plane = semantic_button(QtWidgets.QPushButton('Apply plane'), "apply")
+        self.btn_edit_plane = semantic_button(QtWidgets.QPushButton('Done'), "apply")
         self.btn_edit_plane.clicked.connect(self._toggle_selected_plane_edit)
         plane_actions.addWidget(self.btn_edit_plane)
         parent.addLayout(plane_actions)
@@ -1399,7 +1545,15 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         details_layout.setSizeConstraint(QtWidgets.QLayout.SetMinAndMaxSize)
         self._build_plane_transaction_controls(details_layout, source_layout=parent, actions_layout=plane_actions)
         self.plane_controls_scroll.setWidget(details)
+        parent.addWidget(self.ortho_viewer.contour_controls)
         parent.addWidget(self.plane_controls_scroll)
+        self.btn_plane_details = QtWidgets.QToolButton()
+        self.btn_plane_details.setText("Plane details")
+        self.btn_plane_details.setCheckable(True)
+        self.btn_plane_details.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self.btn_plane_details.setArrowType(QtCore.Qt.RightArrow)
+        self.btn_plane_details.toggled.connect(self._queue_detail_refresh)
+        parent.addWidget(self.btn_plane_details)
 
     def _build_plane_display_controls(self, parent):
         plane_display_row = QtWidgets.QHBoxLayout()
@@ -1473,8 +1627,6 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.segmentation_panel.combo_source.currentIndexChanged.connect(self._on_segmentation_source_changed)
         self.segmentation_panel.check_visible.toggled.connect(self._on_segmentation_visibility_changed)
         self.segmentation_panel.slider_opacity.valueChanged.connect(self._on_segmentation_opacity_changed)
-        self.segmentation_panel.btn_run_auto.clicked.connect(self._on_run_auto_segmentation)
-        self._attach_action_settings(self.segmentation_panel.btn_run_auto, "segmentation", self._on_run_auto_segmentation)
         self.segmentation_panel.btn_import.clicked.connect(self._on_import_segmentation)
         self.segmentation_panel.btn_save.clicked.connect(self._on_save_active_segmentation)
         self.segmentation_panel.table_labels.itemSelectionChanged.connect(self._on_segmentation_label_selected)
@@ -1485,6 +1637,104 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.segmentation_panel.btn_external_editor.clicked.connect(self._open_external_segmentation_editor)
         self._attach_action_settings(self.segmentation_panel.btn_external_editor, "labeler", self._open_external_segmentation_editor)
         self.segmentation_panel.btn_apply_cleanup_4d.clicked.connect(self._on_apply_4d_cleanup)
+
+    def _populate_preprocessing_actions(self, menu):
+        menu.addAction("Edit Segmentation…", self._edit_segmentation_from_workflow)
+        cleanup = menu.addAction("Post-process Segmentation…", self._preview_transient_islands)
+        cleanup.setEnabled(self.workspace.has_segmentation())
+        regenerate = menu.addAction("Regenerate BGC…", lambda: self._open_action_settings(
+            "regenerate_bgc", self._regenerate_background_correction))
+        regenerate.setEnabled(not self.workspace.input_state.metadata.get("phase_is_corrected"))
+
+    def _edit_segmentation_from_workflow(self):
+        if (self._pipeline_running_guard("editing segmentation")
+                or self._autoseg_running_guard("editing segmentation")
+                or self._pathline_running_guard("editing segmentation")):
+            return
+        self.segmentation_dock.show()
+        self.segmentation_dock.raise_()
+        if (self.workspace.has_segmentation()
+                and importlib.util.find_spec("spatiotemporal_labeler") is not None):
+            self._open_external_segmentation_editor()
+    def _regenerate_background_correction(self):
+        meta = self.workspace.input_state.metadata
+        self._run_single_step(StepId.BACKGROUND_CORRECTION, step_options={
+            "bgc_method": meta.get("bgc_regenerate_method", "joint"),
+            "exclude_vessels": bool(meta.get("bgc_regenerate_exclude", False)),
+        })
+
+    def _preview_transient_islands(self):
+        from ..algorithms.segmentation.temporal_cleanup import COMPONENT_MODES, remove_transient_islands
+
+        ws = self.workspace
+        labels = ws.get_active_segmentation()
+        if labels is None:
+            return
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("Post-process Segmentation")
+        form = QtWidgets.QFormLayout(dialog)
+        mode_choice = QtWidgets.QComboBox(dialog)
+        for text, value in COMPONENT_MODES:
+            mode_choice.addItem(text, value)
+        mode_choice.setCurrentIndex(max(0, mode_choice.findData(ws.segmentation.transient_island_mode)))
+        volume = QtWidgets.QDoubleSpinBox(dialog)
+        volume.setRange(0, 1e6)
+        volume.setDecimals(3)
+        volume.setValue(ws.segmentation.transient_island_max_volume_mm3)
+        volume.setToolTip("In 4D, the threshold applies to the component's largest volume in any one phase.")
+        form.addRow("Connected components", mode_choice)
+        form.addRow("Maximum island volume (mm³)", volume)
+        buttons = SemanticButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        buttons.button(QtWidgets.QDialogButtonBox.Ok).setText("Preview")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        try:
+            if dialog.exec() != QtWidgets.QDialog.Accepted:
+                return
+            mode, threshold = mode_choice.currentData(), volume.value()
+        finally:
+            dialog.deleteLater()
+        try:
+            cleaned, removed = self._run_modal_task(
+                "Post-process Segmentation", "Checking connected components…",
+                lambda _progress, _log: remove_transient_islands(labels, ws.resolution, threshold, mode=mode),
+            )
+        except TaskCancelled:
+            return
+        except Exception as exc:
+            self._show_blocking_error(str(exc))
+            return
+        if not removed:
+            ws.segmentation.transient_island_mode = mode
+            ws.segmentation.transient_island_max_volume_mm3 = threshold
+            self.statusBar().showMessage("No components matched the volume threshold.", 8000)
+            return
+        counts = np.count_nonzero(labels != cleaned, axis=(0, 1, 2))
+        phases = ", ".join(f"{t + 1} ({count})" for t, count in enumerate(counts) if count)
+        choice = QtWidgets.QMessageBox.question(
+            self, "Apply Segmentation Cleanup",
+            f"Remove {removed} isolated voxels?\nPhases (voxels): {phases}",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No,
+        )
+        if choice != QtWidgets.QMessageBox.Yes:
+            return
+        source = ws.segmentation.active_source
+        provenance = ws.get_active_segmentation_provenance()
+        provenance.update(source="manual_cleanup", edited_from=source, created_at=segmentation_timestamp(),
+                          removed_voxels=removed, transient_island_mode=mode,
+                          transient_island_max_volume_mm3=threshold)
+        candidate = ws.copy_for_task()
+        candidate.segmentation.transient_island_mode = mode
+        candidate.segmentation.transient_island_max_volume_mm3 = threshold
+        target = "imported" if source in ("", "original") else source
+        candidate.set_segmentation_source(target, cleaned, provenance=provenance)
+        try:
+            self._commit_segmentation_source_change(
+                target, f"Removed {removed} transient segmentation voxels.", candidate=candidate,
+            )
+        except Exception as exc:
+            self._show_blocking_error(f"Segmentation cleanup failed: {exc}")
 
     def _on_apply_4d_cleanup(self):
         if (self._pipeline_running_guard("rebuilding segmentation")
@@ -1601,6 +1851,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
 
         self.fig_pwv = Figure(figsize=(4.2, 5.4), dpi=90, facecolor=analysis_palette(self)["panel"])
         self.canvas_pwv = FigureCanvas(self.fig_pwv)
+        self.canvas_pwv.setMinimumHeight(230)
+        self.canvas_pwv.setMaximumHeight(280)
         for target in (panel, self.canvas_pwv, self.btn_measurements):
             target.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
             target.customContextMenuRequested.connect(lambda _pos: self._open_action_settings("measurements"))
@@ -1612,13 +1864,19 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             "resize_event", lambda event: style_analysis_figure(self)
             if event.width >= 160 and event.height >= 160 else None)
         layout.addWidget(self.canvas_pwv, 1)
+        layout.addWidget(self.label_pwv_status.pinned)
 
-        self.pwv_dock.visibilityChanged.connect(lambda visible: self._refresh_analysis_panel() if visible else None)
+        self.pwv_dock.setFeatures(QtWidgets.QDockWidget.DockWidgetClosable)
+        self.pwv_dock.visibilityChanged.connect(self._on_measurement_visibility_changed)
         self.pwv_dock.setWidget(panel)
-        self.addDockWidget(QtCore.Qt.RightDockWidgetArea, self.pwv_dock)
-        self.tabifyDockWidget(self.segmentation_dock, self.pwv_dock)
         self._sync_analysis_controls()
-        self.segmentation_dock.raise_()
+
+    def _on_measurement_visibility_changed(self, visible):
+        if visible:
+            self._refresh_analysis_panel()
+        self.btn_measurements.setVisible(not visible and not self.selection_tabs.isHidden()
+                                         and self.selection_tabs.currentIndex() in {0, 1})
+        self._queue_detail_refresh()
 
     def _analysis_mode(self):
         value = self.combo_analysis_mode.currentData() if hasattr(self, "combo_analysis_mode") else "pwv"
@@ -1631,6 +1889,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.analysis_controls_stack.setCurrentIndex(index_map.get(self._analysis_mode(), 0))
 
     def _on_analysis_mode_changed(self, _index=None):
+        self._queue_detail_refresh()
         self._sync_analysis_controls()
         self._refresh_analysis_panel()
 
@@ -1755,11 +2014,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         plane_idx = int(getattr(self, "_selected_plane_index", -1))
         if not (0 <= plane_idx < len(self.workspace.planes)):
             return -1, None
-        plane = self.workspace.planes[plane_idx]
-        metric = getattr(plane, "metrics", {}) or {}
-        if not metric and plane_idx < len(self.workspace.derived.plane_metrics):
-            metric = self.workspace.derived.plane_metrics[plane_idx]
-        metric = selected_metric(self.workspace, plane_idx)
+        metric = self._plane_display_metric(plane_idx)
         if not metric:
             return plane_idx, None
         return plane_idx, dict(metric)
@@ -1874,9 +2129,11 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.label_pwv_status.setText("No plane selected.")
             self._clear_pwv_axes("Select a plane to inspect a cardiac-phase curve.", title="Plane Curve")
             return
+        plane = self.workspace.planes[plane_idx]
+        plane_name = plane.display_name or f"Plane {plane_idx}"
         options = self._refresh_plane_curve_metric_options()
         if not options:
-            self.label_pwv_status.setText(f"Plane {int(plane_idx)} has no time-resolved metric series.")
+            self.label_pwv_status.setText(f"{plane_name} has no time-resolved metric series.")
             self._clear_pwv_axes("Run plane metrics to populate plane curves.", title="Plane Curve")
             return
         series_key = self.combo_plane_curve_metric.currentData()
@@ -1884,7 +2141,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         series_label = label_map.get(str(series_key), str(series_key or "Metric"))
         reason = measurement_unavailable_reason(self.workspace, plane_idx, metric, series_key)
         if reason:
-            self.label_pwv_status.setText(f"Plane {int(plane_idx)} · {series_label}\n{reason}")
+            self.label_pwv_status.setText(f"{plane_name} · {series_label}\n{reason}")
             self._clear_pwv_axes(reason, title=series_label)
             return
         values = update_plane_curve(self, int(plane_idx), metric, series_key, series_label, _flowrate_display_curve)
@@ -1894,7 +2151,6 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self._clear_pwv_axes("No valid ROI samples for this measurement.", title="Plane Curve")
             return
 
-        plane = self.workspace.planes[int(plane_idx)]
         path_idx = int(metric.get("path_index", getattr(plane, "path_index", -1)))
         path_dir = str(metric.get("path_direction", "") or "")
         finite = values[np.isfinite(values)]
@@ -1905,14 +2161,16 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         unit = parts[1].rstrip(")") if len(parts) == 2 else ""
         context = f"Path {path_idx}" + (f" · {path_dir}" if path_dir else "")
         context += f" · Phase {current_t} · {values.size} phases"
+        if metric.get('_preview'):
+            context += ' · Flow preview'
         self.label_pwv_status.set_measurement(
-            f"Plane {int(plane_idx)}", context, display_number(values[current_t]), unit,
+            "", "", display_number(values[current_t]), unit,
             [("Min", display_number(np.min(finite))),
              ("Mean", display_number(np.mean(finite))),
              ("Max", display_number(np.max(finite)))],
             notes="" if complete else "Incomplete cycle · unavailable phases remain gaps.",
             plain_text="\n".join([
-                f"Plane {int(plane_idx)} | Path {path_idx}", context, f"Metric: {series_label}",
+                f"{plane_name} | Path {path_idx}", context, f"Metric: {series_label}",
                 f"Current: {display_number(values[current_t])} {unit}",
                 f"Min: {display_number(np.min(finite))} | Mean: {display_number(np.mean(finite))} | Max: {display_number(np.max(finite))}",
             ]),
@@ -1970,7 +2228,10 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         plane_index, metric = self._selected_plane_metric()
         keys = pinned_metric_keys(self.workspace)
         rows = pinned_metric_rows(metric, keys) if mode == "plane_curve" or plane_index >= 0 else []
-        heading = f"Plane {plane_index} · Cycle summary" if mode != "plane_curve" and plane_index >= 0 else "Cycle summary"
+        heading = "Cycle summary"
+        if mode != "plane_curve" and 0 <= plane_index < len(self.workspace.planes):
+            name = self.workspace.planes[plane_index].display_name or f"Plane {plane_index}"
+            heading = f"{name} · Cycle summary"
         self.label_pwv_status.set_pinned_metrics(heading, [] if mode == "plane_pressure_difference" else rows)
 
     def _refresh_pwv_plot(self):
@@ -2022,6 +2283,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         me.addAction(a)
         ms = mb.addMenu("Settings")
         self.settings_menu = ms
+        results_folder = ms.addAction("Results Folder…")
+        results_folder.triggered.connect(self._on_choose_results_folder)
         a = QtGui.QAction("3D Background Color...", self)
         a.triggered.connect(self._open_background_color_settings)
         ms.addAction(a)
@@ -2316,17 +2579,9 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self._refresh_quality_panel()
         if self._last_quality_report is None:
             return
-        default_path = os.path.join(self.pipeline._output_dir(self.workspace), "quality_report.json")
-        out_path, _selected_filter = QtWidgets.QFileDialog.getSaveFileName(
-            self,
-            "Export QC Report",
-            default_path,
-            "JSON (*.json)",
-        )
+        out_path = self._select_case_export_path("Export QC Report", "quality_report.json", "JSON (*.json)")
         if not out_path:
             return
-        if not out_path.lower().endswith(".json"):
-            out_path += ".json"
         try:
             save_quality_report(
                 self.workspace,
@@ -2365,17 +2620,12 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         selection_scope = "Selected" if plane_indices else "All"
         if not plane_indices:
             plane_indices = list(range(len(self.workspace.planes)))
-        default_path = os.path.join(self.pipeline._output_dir(self.workspace), "plane_positions.json")
-        out_path, _selected_filter = QtWidgets.QFileDialog.getSaveFileName(
-            self,
-            f"Export {len(plane_indices)} {selection_scope} Planes",
-            default_path,
+        out_path = self._select_case_export_path(
+            f"Export {len(plane_indices)} {selection_scope} Planes", "plane_positions.json",
             "Plane coordinates (*.json)",
         )
         if not out_path:
             return
-        if not out_path.lower().endswith(".json"):
-            out_path += ".json"
         try:
             save_plane_positions(
                 self.workspace,
@@ -2388,14 +2638,31 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         except Exception as exc:
             self._show_blocking_error(f"PLANE EXPORT ERROR: {type(exc).__name__}: {exc}")
 
+    def _on_export_plane_measurements(self):
+        from ..core.output import atomic_json_write
+        from ..core.plane_state import current_plane_metrics
+
+        if self._pipeline_running_guard("exporting plane measurements"):
+            return
+        metrics = current_plane_metrics(self.workspace)
+        if not metrics:
+            return
+        path = self._select_case_export_path("Export Plane Measurements", "plane_metrics.json", "JSON (*.json)")
+        if path:
+            try:
+                atomic_json_write(path, metrics)
+                self.statusBar().showMessage(f"Plane measurements exported: {path}", 8000)
+            except Exception as exc:
+                self._show_blocking_error(f"PLANE EXPORT ERROR: {type(exc).__name__}: {exc}")
+
     def _bind_scene(self):
         self.scene = SceneController(self.plotter, self.workspace, self.log)
         self.scene.prepare_cycle_task = self._run_modal_task
         background = str(self._config_bundle.get("ui", {}).get("background_color") or BACKGROUND_COLOR)
         self.scene.set_background(background)
         self.scene.initialize()
-        self.scene.enable_plane_picking(self._on_3d_plane_picked)
-        self.scene.enable_path_picking(self._on_3d_path_picked)
+        self.scene.enable_plane_picking(self._on_3d_plane_picked, menu_callback=self._open_3d_plane_context_menu)
+        self.scene.enable_path_picking(self._on_3d_path_picked, menu_callback=self._open_3d_path_context_menu)
 
     def _segmentation_object_name(self):
         source = self.workspace.segmentation.active_source or "active"
@@ -2404,7 +2671,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
     def _ensure_segmentation_label_metadata(self, labels=None):
         seg = self.workspace.segmentation
         if labels is None:
-            labels = self.workspace.segmentation_display_3d()
+            labels = self._segmentation_labels_for_ui()
         if labels is None:
             return
         label_values = [int(x) for x in np.unique(labels) if int(x) != 0]
@@ -2453,15 +2720,21 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         return None
 
     def _segmentation_labels_for_ui(self):
-        seg = self.workspace.segmentation
-        if seg.working_labels_4d is not None:
-            return self._current_working_labels_3d()
-        if not seg.edit_all_timepoints:
-            display = self.workspace.segmentation_display_4d()
-            if display is not None and display.ndim == 4:
-                t = min(max(0, int(self.workspace.current_t)), max(0, display.shape[3] - 1))
-                return np.asarray(display[..., t], dtype=np.int16)
-        return self.workspace.segmentation_display_3d()
+        ws = self.workspace
+        labels, _ = ws.segmentation_surface_grid()
+        if labels is None:
+            return None
+        if ws.segmentation.edit_all_timepoints and ws.segmentation.working_labels_4d is None:
+            if labels.shape[3] == 1 or labels.strides[3] == 0:
+                return labels[..., 0]
+            from ..algorithms.preprocess import majority_vote_labels_3d
+            cached = getattr(self, "_segmentation_panel_vote", None)
+            if cached is None or cached[0] is not labels or cached[1] != ws.segmentation.revision:
+                cached = (labels, ws.segmentation.revision, majority_vote_labels_3d(labels))
+                self._segmentation_panel_vote = cached
+            return cached[2]
+        frame = min(max(0, int(ws.current_t)), labels.shape[3] - 1)
+        return labels[..., frame]
 
     def _sync_segmentation_scene_object(self):
         ws = self.workspace
@@ -2594,10 +2867,10 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self._labeler_process is not None
             and self._labeler_process.state() != QtCore.QProcess.ProcessState.NotRunning
         )
-        panel.btn_run_auto.setEnabled(bool(ws.data_loaded) and not labeler_running and self._autoseg_thread is None)
-        self.btn_run_segmentation_auto.setEnabled(panel.btn_run_auto.isEnabled())
         self.btn_reload_input.setEnabled(bool(ws.data_loaded))
-        panel.btn_import.setEnabled(bool(ws.data_loaded) and not labeler_running)
+        can_import = bool(ws.data_loaded) and not labeler_running
+        self.btn_import_segmentation.setEnabled(can_import)
+        panel.btn_import.setEnabled(can_import)
         panel.btn_save.setEnabled(ws.get_active_segmentation() is not None and not labeler_running)
         panel.btn_external_editor.setEnabled(
             ws.get_active_segmentation() is not None
@@ -2624,8 +2897,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
 
     def _rebuild_segmentation_surface(self):
         self.scene.invalidate_cache("segmask_raw_surface")
-        self.scene.rebuild_dynamic()
-        self._refresh_scene()
+        self.scene.sync_from_workspace(rebuild_prefixes=("segmask_raw_surface",))
 
     def _reset_segmentation_edit_history(self):
         self._seg_edit_history = []
@@ -2661,13 +2933,13 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self._reset_segmentation_edit_history()
         return True
 
-    def _commit_segmentation_source_change(self, source, log_message=None):
-        self._last_quality_report = None
+    def _commit_segmentation_source_change(self, source, log_message=None, *, candidate=None):
         ws = self.workspace
-        if ws.get_segmentation_source(source) is None:
+        if candidate is None:
+            candidate = ws.copy_for_task()
+        if candidate.get_segmentation_source(source) is None:
             self.log(f"Segmentation source unavailable: {source}")
             return False
-        candidate = ws.copy_for_task()
         scene_seed = self.scene.segmentation_cache()
         prepared_scene = {}
         def prepare(progress, log):
@@ -2682,6 +2954,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.log("Segmentation update cancelled; the active workspace is retained.")
             return False
         ws.__dict__.update(vars(candidate))
+        self._last_quality_report = None
         if reuse == "geometry":
             self.log("Processed 3D topology unchanged; centerlines and planes retained. Rerun metrics and trajectories.")
         elif reuse == "unchanged":
@@ -2694,7 +2967,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self._clear_plane_drag_widgets()
         self._seg_edit_active = False
         self._reset_segmentation_edit_history()
-        self._ensure_segmentation_label_metadata(ws.segmentation_display_3d())
+        self._ensure_segmentation_label_metadata(ws.get_active_segmentation())
         self._sync_segmentation_scene_object()
         if reuse in {"geometry", "unchanged"}:
             # The worker compared every processed 3D group mask exactly.
@@ -2720,29 +2993,57 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         if not ws.data_loaded:
             self.log("Load a case before importing segmentation.")
             return False
+        geometry_cache_path = None
         try:
             from ..algorithms.geometry_grid import grid_shape, bind_segmentation_geometry
+            from ..algorithms.segmentation.io import align_segmentation, segmentation_alignment
             seg, provenance = load_segmentation_file(path, spatial_shape=None, time_count=ws.time_count())
-            field = ws.flow_raw if ws.flow_raw is not None else ws.mag_raw
-            native_shape = field.shape[:3]
-            fine_shape = grid_shape(native_shape, ws.resolution)
-            if seg.shape[:3] == fine_shape and (seg.shape[:3] != native_shape or provenance.get("grid") == "shared_1mm"):
-                if not np.allclose(provenance.get("resolution", [1., 1., 1.]), 1.):
-                    raise ValueError("geometry sidecar must use 1-mm spacing")
-                if not np.allclose(provenance.get("origin", ws.origin), ws.origin):
-                    raise ValueError("segmentation origin does not match the current input")
-                seg = bind_segmentation_geometry(ws, "imported", seg, provenance, self.pipeline._output_dir(ws))
-            elif seg.shape[:3] == native_shape:
-                ws.set_segmentation_source("imported", seg, provenance=provenance)
+            if seg.shape[3] != ws.time_count():
+                raise ValueError(f"Segmentation has {seg.shape[3]} phases. The input has {ws.time_count()}.")
+            native = workspace_grid(ws)
+            fine = GridSpec.axis_aligned(grid_shape(native.shape, native.spacing), (1., 1., 1.), native.origin)
+            sidecar = seg.shape[:3] == fine.shape and (fine.shape != native.shape or provenance.get("grid") == "shared_1mm")
+            target = fine if sidecar else native
+            mode, source = segmentation_alignment(seg, provenance, target)
+            if sidecar and mode == "resample" and provenance.get("grid") != "shared_1mm":
+                sidecar = False
+                target = native
+                mode, source = segmentation_alignment(seg, provenance, target)
+            if mode in ("reorient", "resample"):
+                message = QtWidgets.QMessageBox(self)
+                message.setWindowTitle("Align segmentation")
+                message.setText("Reorient label axes to match this case?" if mode == "reorient"
+                                else "Resample labels to this case using nearest neighbours?")
+                message.setInformativeText(f"Source {source.shape}, origin {source.origin.round(3).tolist()} mm\n"
+                                           f"Target {target.shape}, origin {target.origin.round(3).tolist()} mm")
+                message.setDetailedText(f"Source index-to-world\n{source.affine}\n\nTarget index-to-world\n{target.affine}")
+                message.setStandardButtons(QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel)
+                message.setDefaultButton(QtWidgets.QMessageBox.Cancel)
+                if message.exec() != QtWidgets.QMessageBox.Ok:
+                    return False
+            seg = align_segmentation(seg, source, target, mode)
+            provenance.update(alignment=mode, input_affine=source.affine.tolist(), affine=target.affine.tolist(),
+                              origin=target.origin.tolist(), resolution=target.spacing.tolist())
+            candidate = ws.copy_for_task()
+            if sidecar:
+                bind_segmentation_geometry(candidate, "imported", seg, provenance, self.pipeline._output_dir(candidate))
+                geometry_cache_path = candidate.segmentation.imported.provenance.get("geometry_cache_path")
             else:
-                raise ValueError(f"incompatible segmentation shape {seg.shape[:3]}")
+                candidate.set_segmentation_source("imported", seg, provenance=provenance)
         except Exception as error:
             self._show_blocking_error(f"Import segmentation failed: {type(error).__name__}: {error}")
             return False
-        ws.segmentation.import_path = str(path)
-        ws.segmentation.input_source = "imported"
-        self._ensure_segmentation_label_metadata(np.max(seg, axis=3))
-        return self._commit_segmentation_source_change("imported", f"Imported segmentation: {path}")
+        candidate.segmentation.import_path = str(path)
+        candidate.segmentation.input_source = "imported"
+        try:
+            return self._commit_segmentation_source_change("imported", f"Imported segmentation: {path}",
+                                                           candidate=candidate)
+        finally:
+            if geometry_cache_path and ws.segmentation is not candidate.segmentation:
+                try:
+                    Path(geometry_cache_path).unlink(missing_ok=True)
+                except OSError as error:
+                    self.log(f"Could not remove unused segmentation cache: {error}")
 
     def _default_segmentation_sidecar_path(self, source):
         base = os.path.splitext(os.path.basename(self.workspace.paths.flow_path or self.workspace.paths.segmask_path or "segmentation"))[0]
@@ -3009,6 +3310,15 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self._commit_segmentation_source_change("original", "Using original segmentation")
 
     def _on_import_segmentation(self):
+        if not self.workspace.data_loaded:
+            return
+        action = "importing segmentation"
+        if (self._pipeline_running_guard(action) or self._autoseg_running_guard(action)
+                or self._pathline_running_guard(action) or self._labeler_case_change_blocked()):
+            return
+        if self._edit_mode is not None:
+            self.log("Finish the current geometry edit before importing segmentation.")
+            return
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self,
             "Import Segmentation",
@@ -3956,8 +4266,6 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             parent = parent.parent()
 
     def _set_browser_item_visibility(self, item, visible):
-        if item.data(0, INLINE_ROLE):
-            return False
         target_state = QtCore.Qt.Checked if visible else QtCore.Qt.Unchecked
         refresh_segmentation = False
         uid = item.data(0, QtCore.Qt.UserRole)
@@ -4006,12 +4314,13 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         if hasattr(self, "btn_edit_plane"):
             self.btn_add_plane.setEnabled(bool(self.workspace.data_loaded) and not editing and not geometry_editing)
             self.btn_edit_plane.setEnabled(selected and not geometry_editing)
-            self.btn_edit_plane.setText("Apply Plane")
+            self.btn_edit_plane.setText("Done")
             self.btn_edit_plane.setVisible(editing)
         if hasattr(self, "check_plane_unlocked"):
             blocker = QtCore.QSignalBlocker(self.check_plane_unlocked)
             self.check_plane_unlocked.setChecked(editing)
             self.check_plane_unlocked.setText('Editing plane' if editing else 'Edit plane')
+            self.check_plane_unlocked.setVisible(not editing)
             self.check_plane_unlocked.setEnabled(selected and not geometry_editing)
             del blocker
         if hasattr(self, "plane_edit_tools"):
@@ -4025,8 +4334,19 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.btn_undo_plane.setEnabled(bool(self._plane_draft_undo) if editing else self._plane_undo_stack.canUndo())
             self.btn_redo_plane.setEnabled(bool(self._plane_draft_redo) if editing else self._plane_undo_stack.canRedo())
             self.btn_cancel_plane_calculation.setVisible(self._plane_jobs.is_running)
+        if hasattr(self, 'spin_next_plane_offset'):
+            blocker = QtCore.QSignalBlocker(self.spin_next_plane_offset)
+            self.spin_next_plane_offset.setValue(self._next_plane_offset())
+            del blocker
 
-        self._queue_inline_inspector_size()
+        self.ortho_viewer.show_plane_metric_summary = editing
+        self.ortho_viewer.label_plane_metric.setVisible(editing and self.ortho_viewer.display_state()["guides"]["values"])
+        self._queue_detail_refresh()
+        self._sync_image_preset()
+
+        self._update_geometry_edit_actions()
+        if hasattr(self, 'ortho_viewer'):
+            self.ortho_viewer._update_plane_metric_label()
 
     def _position_plane_handles(self):
         if self._plane_handles is None or self._plane_drag_index is None:
@@ -4192,51 +4512,64 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
 
     def _persist_plane_outputs(self, include_pixelwise=True):
         from ..core.output import atomic_json_write
-        if self._plane_edit_session is not None or self.ortho_viewer._roi_transaction is not None:
+        ws = self.workspace
+        session = self._plane_edit_session
+        if session is not None:
+            # A completed neighbour may finish while the next plane is being
+            # edited. Persist its result without exporting the open draft.
+            ws = ws.copy_for_task()
+            if session['kind'] == 'add':
+                del ws.planes[session['index']]
+            else:
+                ws.planes[session['index']] = copy.deepcopy(session['original'])
+            refresh_plane_consistency(ws)
+            include_pixelwise = False
+        elif self.ortho_viewer._roi_transaction is not None:
             return
-        out_dir = self.pipeline._output_dir(self.workspace)
-        metrics = [dict(selected_metric(self.workspace, i, current_only=False) or {}) for i in range(len(self.workspace.planes))]
-        for i, (plane, metric) in enumerate(zip(self.workspace.planes, metrics)):
+        out_dir = self.pipeline._output_dir(ws)
+        metrics = [dict(selected_metric(ws, i, current_only=False) or {}) for i in range(len(ws.planes))]
+        for i, (plane, metric) in enumerate(zip(ws.planes, metrics)):
             if metric:
                 metric.update(plane_id=plane.plane_id, plane_index=i, validity=metric_validity(plane, metric))
-        self.workspace.derived.plane_metrics = metrics
-        qc = copy.deepcopy(self.workspace.derived.plane_qc)
+        ws.derived.plane_metrics = metrics
+        qc = copy.deepcopy(ws.derived.plane_qc)
         atomic_json_write(os.path.join(out_dir, "plane_metrics.json"), metrics)
         atomic_json_write(os.path.join(out_dir, "plane_qc.json"), qc)
         if not include_pixelwise:
             from ..algorithms.metrics.export import refresh_pixelwise_validity
             try:
-                refresh_pixelwise_validity(os.path.join(out_dir, "plane_metrics_pixelwise.h5"), self.workspace)
+                refresh_pixelwise_validity(os.path.join(out_dir, "plane_metrics_pixelwise.h5"), ws)
             except OSError as exc:
                 self.log(f"Could not update previous pixelwise-export validity: {exc}")
-        if include_pixelwise and metrics and len(metrics) == len(self.workspace.planes):
+        if include_pixelwise and metrics and len(metrics) == len(ws.planes):
             plane_pixelwise_path = os.path.join(out_dir, "plane_metrics_pixelwise.h5")
             try:
                 _, plane_pixelwise = augment_plane_metrics_with_derived(
                     metrics,
-                    self.workspace.planes,
-                    self.workspace.segmentation_analysis_binary,
-                    self.workspace.segmentation_spacing,
-                    self.workspace.origin,
-                    branch_labels_3d=self.workspace.geometry_branch_labels,
-                    segmentation_labels_3d=self.workspace.segmentation_analysis_labels_3d,
-                    segmentation_labels_4d=self.workspace.segmentation_analysis_labels,
-                    tke_array=self.workspace.derived.tke_array,
-                    pressure_gradient_array=self.workspace.derived.pressure_gradient_array,
-                    relative_pressure_array=self.workspace.derived.relative_pressure_array,
-                    wss_surfaces=self.workspace.derived.wss_surfaces,
-                    field_spacing=self.workspace.resolution,
+                    ws.planes,
+                    ws.segmask_binary,
+                    ws.resolution,
+                    ws.origin,
+                    branch_labels_3d=ws.branch_labels,
+                    segmentation_labels_3d=ws.segmask_labels_3d,
+                    segmentation_labels_4d=ws.segmask_labels,
+                    tke_array=ws.derived.tke_array,
+                    pressure_gradient_array=ws.derived.pressure_gradient_array,
+                    relative_pressure_array=ws.derived.relative_pressure_array,
+                    wss_surfaces=ws.derived.wss_surfaces,
+                    field_spacing=ws.resolution,
                 )
                 for payload in plane_pixelwise:
-                    payload["measurement_noise"] = dict(self.workspace.measurement_noise_result)
-                save_plane_pixelwise_h5(plane_pixelwise_path, plane_pixelwise, rr_ms=self.workspace.rr, source_format=self.workspace.input_state.source_format)
-                self.workspace.derived.plane_pixelwise_file = plane_pixelwise_path
+                    payload["measurement_noise"] = dict(ws.measurement_noise_result)
+                save_plane_pixelwise_h5(plane_pixelwise_path, plane_pixelwise, rr_ms=ws.rr, source_format=ws.input_state.source_format)
+                ws.derived.plane_pixelwise_file = plane_pixelwise_path
             except Exception:
                 pass
         try:
-            self.pipeline._save_planes_json(self.workspace)
-        except Exception:
-            pass
+            self.pipeline._save_planes_json(ws)
+            save_plane_positions(ws, os.path.join(out_dir, "plane_positions.json"), source_path=ws.paths.flow_path)
+        except Exception as exc:
+            self.log(f"Could not save planes: {exc}")
 
     def _legacy_finalize_plane_drag(self, plane_idx):
         if not (0 <= int(plane_idx) < len(self.workspace.planes)):
@@ -4249,11 +4582,11 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.scene.update_plane_geometry(uid, render=False)
         if int(plane_idx) in self.workspace.active_pathline_plane_indices:
             self.workspace.pathline_cache.pop(int(plane_idx), None)
-            self.scene.invalidate_cache("pathline_")
             pathline_uid = self._find_uid_by_indexed_data_key("pathline", int(plane_idx))
             if pathline_uid is not None:
                 pathline_obj = self.workspace.scene_objects.get(pathline_uid)
                 if pathline_obj is not None:
+                    self.scene.invalidate_cache(pathline_obj.data_key)
                     self.scene.readd_object(pathline_obj, refresh_scalar_bar=False)
         self.ortho_viewer.set_selected_plane(int(plane_idx))
         if self._plane_edit_enabled and not self._plane_edit_had_metrics:
@@ -4316,8 +4649,9 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             # Preview only: no time-series metrics, pathlines or disk writes.
             if self._plane_drag_metrics_dirty:
                 self.ortho_viewer.set_selected_plane(int(plane_idx))
-                self.ortho_viewer.label_plane_metric.setText("Plane metrics: pending — Apply Plane")
-                self._set_plane_info_text(f"Plane {plane_idx} · geometry preview\nApply to update metrics, or Cancel to restore.")
+                self.ortho_viewer.label_plane_metric.setText("Plane metrics: flow preview updating…")
+                name = self.workspace.planes[plane_idx].display_name or f"Plane {plane_idx}"
+                self._set_plane_info_text(f"{name} · geometry preview\nFlow previews update automatically. Done saves; Cancel restores.")
             self.plotter.render()
 
         try:
@@ -4416,9 +4750,9 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         frame_plane.roi_edit_operations = {"0": copy.deepcopy(frame_ops)} if frame_ops else {}
         flow = np.asarray(ws.flow_raw)
         flow_frame = flow[..., frame:frame + 1, :]
-        mask = np.asarray(ws.segmentation_analysis_binary, dtype=bool)
+        mask = np.asarray(ws.segmask_binary, dtype=bool)
         mask_frame = mask[..., None] if mask.ndim == 3 else mask[..., frame:frame + 1]
-        labels = getattr(ws, "segmentation_analysis_labels", None)
+        labels = getattr(ws, "segmask_labels", None)
         labels_frame = None
         if labels is not None:
             labels = np.asarray(labels)
@@ -4431,12 +4765,12 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         partial = compute_plane_metrics(
             flow_frame,
             mask_frame,
-            ws.segmentation_spacing,
+            ws.resolution,
             ws.origin,
             [frame_plane],
             RR=ws.rr,
-            branch_labels_3d=ws.geometry_branch_labels,
-            segmentation_labels_3d=getattr(ws, "segmentation_analysis_labels_3d", None),
+            branch_labels_3d=ws.branch_labels,
+            segmentation_labels_3d=getattr(ws, "segmask_labels_3d", None),
             segmentation_labels_4d=labels_frame,
             path_info=ws.path_info,
             forks=ws.forks,
@@ -4479,11 +4813,11 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 [metric],
                 [frame_plane],
                 mask_frame,
-                ws.segmentation_spacing,
+                ws.resolution,
                 ws.origin,
-                branch_labels_3d=ws.geometry_branch_labels,
-                segmentation_labels_3d=ws.segmentation_analysis_labels_3d,
-                segmentation_labels_4d=frame_slice(ws.segmentation_analysis_labels),
+                branch_labels_3d=ws.branch_labels,
+                segmentation_labels_3d=ws.segmask_labels_3d,
+                segmentation_labels_4d=frame_slice(ws.segmask_labels),
                 tke_array=frame_slice(ws.derived.tke_array),
                 pressure_gradient_array=frame_slice(ws.derived.pressure_gradient_array),
                 relative_pressure_array=frame_slice(ws.derived.relative_pressure_array),
@@ -4568,13 +4902,13 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 )
                 partial_metrics = compute_plane_metrics(
                     self.workspace.flow_raw,
-                    self.workspace.segmentation_analysis_binary,
-                    self.workspace.segmentation_spacing,
+                    self.workspace.segmask_binary,
+                    self.workspace.resolution,
                     self.workspace.origin,
                     [self.workspace.planes[plane_idx]],
                     RR=self.workspace.rr,
-                    branch_labels_3d=self.workspace.geometry_branch_labels,
-                    segmentation_labels_4d=self.workspace.segmentation_analysis_labels,
+                    branch_labels_3d=self.workspace.branch_labels,
+                    segmentation_labels_4d=self.workspace.segmask_labels,
                     path_info=self.workspace.path_info,
                     forks=self.workspace.forks,
                     paths=paths_for_tangent,
@@ -4585,12 +4919,12 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                     partial_metrics, _ = augment_plane_metrics_with_derived(
                         partial_metrics,
                         [self.workspace.planes[plane_idx]],
-                        self.workspace.segmentation_analysis_binary,
-                        self.workspace.segmentation_spacing,
+                        self.workspace.segmask_binary,
+                        self.workspace.resolution,
                         self.workspace.origin,
-                        branch_labels_3d=self.workspace.geometry_branch_labels,
-                        segmentation_labels_3d=self.workspace.segmentation_analysis_labels_3d,
-                        segmentation_labels_4d=self.workspace.segmentation_analysis_labels,
+                        branch_labels_3d=self.workspace.branch_labels,
+                        segmentation_labels_3d=self.workspace.segmask_labels_3d,
+                        segmentation_labels_4d=self.workspace.segmask_labels,
                         tke_array=self.workspace.derived.tke_array,
                         pressure_gradient_array=self.workspace.derived.pressure_gradient_array,
                         relative_pressure_array=self.workspace.derived.relative_pressure_array,
@@ -4627,16 +4961,17 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self._set_plane_info_text("")
             return
         plane = self.workspace.planes[int(plane_idx)]
-        metric = selected_metric(self.workspace, int(plane_idx))
+        plane_name = plane.display_name or f"Plane {int(plane_idx)}"
+        metric = self._plane_display_metric(int(plane_idx))
         if not metric:
             state = metric_validity(plane)
-            self._set_plane_info_text(f"Plane {plane_idx} | Path {plane.path_index}\n" +
+            self._set_plane_info_text(f"{plane_name} | Path {plane.path_index}\n" +
                 ("Preview / Needs recalculation" if state == "stale" else "Not calculated") + " · —")
             return
         t = int(np.clip(self.workspace.current_t, 0, max(0, self.workspace.time_count() - 1)))
         valid = metric.get("sample_valid_t", [])
         if t < len(valid) and not valid[t]:
-            self._set_plane_info_text(f"Plane {plane_idx} · t={t}\nNot assessable · Empty or non-finite ROI · —")
+            self._set_plane_info_text(f"{plane_name} · t={t}\nNot assessable · Empty or non-finite ROI · —")
             return
         fr = metric.get("flowrate_mL_s", [])
         ar = metric.get("area_mm2", [])
@@ -4650,7 +4985,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         peak = display(metric.get("peakv_cm_s") if complete else None, 3)
         net = display(metric.get("netflow_mL_beat") if complete else None, 4)
         path_dir = metric.get("path_direction", "")
-        header = f"Plane {int(plane_idx)} | Path {int(metric.get('path_index', plane.path_index))}"
+        header = f"{plane_name} | Path {int(metric.get('path_index', plane.path_index))}"
         if path_dir:
             header += f" {path_dir}"
         path_ic_value = metric.get("path_ic")
@@ -4675,7 +5010,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         for name, value, _unit in ic_rows[1:]:
             text_block += f"\n{name}: {value}"
         self._set_plane_info_text(text_block, summary=(
-            f"Plane {int(plane_idx)}", f"Path {int(metric.get('path_index', plane.path_index))} · {path_dir} · Phase {t}".replace(" ·  · ", " · "),
+            plane_name, f"Path {int(metric.get('path_index', plane.path_index))} · {path_dir} · Phase {t}".replace(" ·  · ", " · "),
             [("Flow rate", display(fr[t] if len(fr) > t else None, 2), "mL/s"),
              ("Area", display(ar[t] if len(ar) > t else None, 2), "mm²"),
              ("Mean velocity", display(mv[t] if len(mv) > t else None, 2), "cm/s"),
@@ -4855,7 +5190,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.text_plane_info.setPlainText(msg)
         else:
             self.text_plane_info.set_summary(*summary, plain_text=msg)
-        self._queue_inline_inspector_size()
+        self._queue_detail_refresh()
 
     def _set_path_info_text(self, text, summary=None):
         msg = str(text).strip() if text else "No path selected."
@@ -4863,7 +5198,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.text_path_info.setPlainText(msg)
         else:
             self.text_path_info.set_summary(*summary, plain_text=msg)
-        self._queue_inline_inspector_size()
+        self._queue_detail_refresh()
 
     def _autoseg_running_guard(self, action_text):
         if getattr(self, "_dicom_conversion_thread", None) is not None:
@@ -5007,6 +5342,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
     def _rebuild_plane_objects(self):
         self._clear_plane_drag_widgets()
         ws = self.workspace
+        assign_plane_names(ws)
         plane_render_cfg = dict((getattr(ws, "render_settings", {}) or {}).get("plane_render_cfg", {}) or {})
         default_cfg = plane_render_cfg.get("default", {}) if isinstance(plane_render_cfg.get("default"), dict) else {}
         groups_cfg = plane_render_cfg.get("groups", {}) if isinstance(plane_render_cfg.get("groups"), dict) else {}
@@ -5040,7 +5376,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 state.setdefault("planes", []).append(plane)
                 ws.multilabel_groups[group_name] = state
             ws.add_object(
-                name=f"plane {int(i)}",
+                name=plane.display_name,
                 kind=ObjectKind.PLANE,
                 data_key=self._plane_data_key("plane", i),
                 group_name=group_name,
@@ -5051,14 +5387,9 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 line_width=2,
             )
         self.scene.invalidate_cache("plane_")
-        self.scene.invalidate_cache("pathline_")
         self.scene.sync_from_workspace()
 
     def _refresh_all(self):
-        dv_button = self.step_buttons.get(StepId.RECONSTRUCT_DUAL_VENC)
-        show_dv = self._workflow_stage_key() == "correction" and self.workspace.uses_dual_venc_reconstruction()
-        if dv_button is not None and dv_button.isHidden() == show_dv:
-            self._on_workflow_stage_changed(self.workflow_tabs.currentIndex(), open_report=False)
         self._sync_segmentation_scene_object()
         self._refresh_browser()
         self._refresh_render_range_control()
@@ -5068,16 +5399,12 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self._refresh_segmentation_ui()
         self._refresh_pwv_plot()
         self._refresh_workflow_status()
+        if self._workflow_stage_key() == "export":
+            self._refresh_export_page()
         self._refresh_scene()
-        pane = getattr(self, '_html_document_panes', {}).get('qc')
-        if pane is not None:
-            from ..report_media import media_signature
-            if getattr(pane, 'qc_signature', None) != media_signature(self.workspace):
-                pane.set_stale(True)
-        if self._workflow_stage_key() == 'review' and not self.workspace.data_loaded:
-            self.qc_page.setCurrentWidget(self.qc_empty)
 
     def _refresh_browser(self):
+        assign_plane_names(self.workspace)
         view_state = self._capture_browser_view()
         self.tree_objects.blockSignals(True)
         self.tree_objects.clear()
@@ -5151,6 +5478,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         plane_items = {}
         for obj in plane_objects:
             plane_idx = _parse_plane_index(obj.data_key)
+            if plane_idx is not None and 0 <= plane_idx < len(self.workspace.planes):
+                obj.name = self.workspace.planes[plane_idx].display_name
             group_entry = ensure_group(obj)
             path_key = self._browser_plane_path_key(plane_idx) if plane_idx is not None else None
             if path_key is None:
@@ -5434,7 +5763,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         if self._plane_edit_enabled:
             current_uid = self._find_uid_by_indexed_data_key("plane", self._plane_drag_index)
             self._select_browser_item_by_uid(current_uid)
-            self.statusBar().showMessage("Apply or cancel the current plane draft before changing selection.", 5000)
+            self.statusBar().showMessage("Choose Done or cancel the current plane draft before changing selection.", 5000)
             return
         self.scene.set_selected_layers([obj.uid for obj in self._browser_selected_objects()], render=False)
         self._refresh_content_render_controls()
@@ -5539,8 +5868,6 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self._refresh_selection_info()
 
     def _on_tree_item_changed(self, item, column):
-        if item.data(0, INLINE_ROLE):
-            return
         _ = column
         refresh_segmentation = False
         uid = item.data(0, QtCore.Qt.UserRole)
@@ -5562,10 +5889,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
 
     def _on_browser_ctx_menu(self, pos):
         item = self.tree_objects.itemAt(pos)
-        if item is None or item.data(0, INLINE_ROLE):
+        if item is None:
             return
-        if not item.isSelected():
-            self.tree_objects.setCurrentItem(item)
         uid = item.data(0, QtCore.Qt.UserRole)
         obj = self.workspace.scene_objects.get(uid)
         if obj is not None and obj.kind == ObjectKind.PLANE:
@@ -5602,8 +5927,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 ]
                 self._trigger_pathlines(plane_indices=plane_indices, selected_plane_idx=plane_indices[0] if plane_indices else None)
             elif action == act_del_all:
-                self.tree_objects.setCurrentItem(item)
-                self._on_delete_object()
+                self._on_delete_object(items=[item])
         else:
             act_toggle = menu.addAction("Toggle Visibility")
             act_opacity = menu.addAction("Set Opacity…")
@@ -5642,7 +5966,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             elif act_reset_window_level is not None and action == act_reset_window_level:
                 self.scene.reset_volume_window_level()
             elif action == act_del:
-                self._on_delete_object()
+                self._on_delete_object(context_uid=uid)
             elif act_pathline_color is not None and action == act_pathline_color and pathline_idx is not None:
                 self._choose_pathline_color(pathline_idx)
 
@@ -5757,6 +6081,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             int(ws.flow_raw.shape[3]) + 1,
             max(1, int(params.pathline_max_steps)),
         )
+        if params.pathline_release_mode == 'continuous':
+            pathline_frame_steps *= int(ws.flow_raw.shape[3])
         progress_total = max(1, len(plane_indices) * pathline_frame_steps)
         self._pathline_progress_dialog.setRange(0, progress_total)
         self._pathline_progress_dialog.setValue(0)
@@ -5780,6 +6106,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 "pathline_seed_mode": getattr(params, "pathline_seed_mode", "fixed"),
                 "pathline_max_seeds": getattr(params, "pathline_max_seeds", 250),
                 "pathline_terminal_speed": params.pathline_terminal_speed,
+                "pathline_release_mode": params.pathline_release_mode,
                 "pathline_rng_seed": params.pathline_rng_seed,
                 "pathline_temporal_cache_mb": getattr(params, "pathline_temporal_cache_mb", 512.0),
                 "pathline_seed_region": params.pathline_seed_region,
@@ -5849,9 +6176,6 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         counts = self.workspace.input_state.metadata.setdefault("flow_seed_counts", {}).setdefault("pathlines", {})
         for index, seeds in seed_payload.items():
             counts[self.workspace.planes[index].plane_id] = len(seeds)
-        self._refresh_browser()
-        self.scene.invalidate_cache("pathline_")
-        self.scene.sync_from_workspace()
         self._refresh_all()
         if selected_plane_idx is not None and 0 <= int(selected_plane_idx) < len(self.workspace.planes):
             self._selected_plane_index = int(selected_plane_idx)
@@ -5862,8 +6186,14 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self._log_selected_plane_metric(int(selected_plane_idx))
             self._select_pathline_for_plane(int(selected_plane_idx))
         elapsed = float(data.get("elapsed_sec", 0.0))
-        temporal_cache = "reused all temporal VTK frames" if bool(data.get("temporal_cache_all_phases", False)) else "used bounded temporal VTK caching"
-        self.log(f"Generated pathlines for {len(indices)} plane(s) in {elapsed:.2f}s; {temporal_cache}.")
+        backends = sorted({str(mesh.field_data.get('IntegrationBackend', ['cached'])[0])
+            for phases in meshes.values() for mesh in phases.values() if mesh is not None})
+        self.log(f"Generated pathlines for {len(indices)} plane(s) in {elapsed:.2f}s; {', '.join(backends)}.")
+        reasons = sorted({str(mesh.field_data['IntegrationFallbackReason'][0])
+            for phases in meshes.values() for mesh in phases.values()
+            if mesh is not None and 'IntegrationFallbackReason' in mesh.field_data})
+        for reason in reasons:
+            self.log(f'Pathline CPU fallback: {reason}')
         incomplete = [index for index, phases in meshes.items() for mesh in phases.values()
                       if mesh is not None and not bool(np.asarray(mesh.field_data.get("CompletedCycle", [1]))[0])]
         if incomplete:
@@ -5932,12 +6262,19 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self._refresh_browser()
         self._refresh_scene()
 
-    def _on_delete_object(self):
+    def _on_delete_object(self, *, items=None, context_uid=None):
         if self._pipeline_running_guard("deleting scene objects"):
             return
         before = mutation_snapshot(self.workspace)
         previous_planes = list(self.workspace.planes)
-        items = self.tree_objects.selectedItems()
+        if items is None:
+            items = self.tree_objects.selectedItems()
+        if context_uid is not None:
+            target = self._find_browser_item_by_uid(context_uid)
+            if target is None:
+                return
+            if target not in items:
+                items = [target]
         if not items:
             return
         plane_indices_removed = []
@@ -5992,10 +6329,13 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.slider_t.setMaximum(T - 1)
         self.slider_t.setValue(self.workspace.current_t)
         self.slider_t.blockSignals(False)
-        self.lab_t.setText(str(self.workspace.current_t))
+        self._show_timeline_phase(self.workspace.current_t)
+
+    def _show_timeline_phase(self, phase):
+        self.lab_t.setText(f"Phase {phase} · {self.workspace.time_count()} phases")
 
     def _on_t_changed(self, v):
-        self.lab_t.setText(str(v))
+        self._show_timeline_phase(v)
         self._pending_timeline_value = int(v)
         if not self._timeline_scrub_timer.isActive():
             self._timeline_scrub_timer.start()
@@ -6024,7 +6364,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self._keyboard_navigation_active = True
         base = self.workspace.current_t if self._pending_timeline_value is None else self._pending_timeline_value
         self._pending_timeline_value = (int(base) + int(delta)) % count
-        self.lab_t.setText(str(self._pending_timeline_value))
+        self._show_timeline_phase(self._pending_timeline_value)
         # A throttle, not a trailing debounce: repeats never restart the timer.
         # It paints throughout a held key, rather than waiting for key release.
         if not self._timeline_scrub_timer.isActive():
@@ -6068,10 +6408,24 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self._refresh_render_range_control()
         move_phase_cursor(self)
 
+    def _toggle_playback(self):
+        if self.ortho_viewer._playback_active:
+            self._on_pause()
+        else:
+            self._on_play()
+
+    def _show_playback_action(self, playing):
+        self.btn_play.setIcon(standard_icon(self, "SP_MediaPause" if playing else "SP_MediaPlay"))
+        self.btn_play.setToolTip("Pause" if playing else "Play")
+        self.btn_play.setAccessibleName(self.btn_play.toolTip())
+
     def _on_play(self):
         if self.workspace.time_count() <= 1:
             return
-        if not self.scene.prepare_render_cycles(self.workspace.scene_objects.values(), retry=True):
+        pending = self.scene.unprepared_visible_layers()
+        if pending:
+            self.log(f"Playback needs complete frames for {', '.join(pending)}. Regenerate the affected layer.")
+            self.statusBar().showMessage("Regenerate unfinished 3D layers before playback.", 8000)
             return
         self._playback_frame_times_ms.clear()
         self._playback_render_times_ms.clear()
@@ -6079,6 +6433,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.lab_playback_performance.setText("Render: --")
         self.scene.set_playback_active(True)
         self.ortho_viewer.set_playback_active(True)
+        self._show_playback_action(True)
         self._play_timer.start(0)
 
     def _on_pause(self):
@@ -6086,6 +6441,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self._playback_last_tick_started_at = None
         self.scene.set_playback_active(False)
         self.ortho_viewer.set_playback_active(False)
+        self._show_playback_action(False)
         self.ortho_viewer.refresh()
         self._refresh_segmentation_ui()
         self._refresh_selection_info()
@@ -6136,6 +6492,15 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             return
         try:
             resolved = resolve_input_case(case)
+            features = resolved.metadata
+            if resolved.input_kind == "h5" and "preview" not in features:
+                features.update(inspect_h5_input_case(resolved))
+            preview = summarize_h5_preview(features)
+            errors = features.get("preview", {}).get("errors", [])
+            if errors:
+                self._show_blocking_error(errors[0], title="Invalid input", details=preview)
+                return False
+            self.log(preview)
             previous = self.workspace
             pending = Workspace()
             pending._defer_preprocess_qc = True
@@ -6151,9 +6516,18 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 setattr(pending.segmentation, name, copy.deepcopy(getattr(previous.segmentation, name)))
             pending.paths.segmask_path = resolved.input_path
             pending.paths.flow_path = resolved.input_path
-            configured_out = str(self._config_bundle.get("batch", {}).get("output_dir", "") or "").strip()
-            if configured_out:
-                pending.paths.output_dir = os.path.join(configured_out, resolved.output_name or Path(resolved.input_path).stem)
+            from ..case_output import case_directory_name, case_output_directory, case_output_id
+            name = case_directory_name(resolved)
+            identity = case_output_id(resolved, "gui")
+            root = self._results_root()
+            if previous.paths.output_case_id == identity and previous.paths.output_dir:
+                root = Path(previous.paths.output_dir).parent
+            try:
+                pending.paths.output_dir = case_output_directory(root, name, identity)
+            except OSError:
+                pending.paths.output_dir = str(root / name)
+            pending.paths.output_case_id = identity
+            pending.paths.output_case_name = name
 
             prepared_scene = {}
             def load(progress, log):
@@ -6162,7 +6536,9 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 prepared_scene.update(SceneController.prepare_segmentation_cache(pending))
                 return pending
 
+            load_started = time.perf_counter()
             self._run_modal_task("Load Input", f"Loading {resolved.display_name or resolved.input_path}…", load)
+            self.log(f"Load time: {time.perf_counter() - load_started:.2f} s")
             if self._edit_mode is not None:
                 self._exit_interactive_edit(False)
             self._clear_plane_drag_widgets()
@@ -6183,14 +6559,13 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.scene.reset_scene()
             self.scene.adopt_segmentation_cache(prepared_scene)
             self._refresh_all()
-            self.log(f"Loaded input: {resolved.display_name or resolved.input_path}. Saved corr applied when available; Background Correction recomputes from source.")
+            self.log(f"Loaded input: {resolved.display_name or resolved.input_path}. Saved corr applied when available.")
             self._input_signature = self._current_input_signature()
             return True
         except TaskCancelled:
             self.log("Input loading cancelled; the previous workspace is retained.")
         except Exception as e:
-            self._show_blocking_error(f"LOAD ERROR: {type(e).__name__}: {e}")
-            self.log(traceback.format_exc())
+            self._show_blocking_error(f"LOAD ERROR: {type(e).__name__}: {e}", details=traceback.format_exc())
         return False
 
     def _current_input_signature(self):
@@ -6356,10 +6731,15 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         if self._labeler_case_change_blocked() or self._pipeline_running_guard("loading another case") or self._autoseg_running_guard("loading another case"):
             return
         options = QtWidgets.QFileDialog.Option.DontUseNativeDialog
-        self.statusBar().showMessage("DICOM directory selected. Choose a new H5 destination in Save Converted H5.")
+        self.statusBar().showMessage("DICOM directory selected. Choose the converted H5 destination.")
         self.log(f"DICOM directory selected: {root}. Waiting for H5 destination.")
+        conversion_root = self._results_root() / "_dicom_h5"
+        try:
+            conversion_root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            conversion_root = self._results_root()
         target, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save Converted H5", os.path.join(root, "../converted-flow.h5"),
+            self, "Save Converted H5", str(conversion_root / f"{Path(root).name}_converted.h5"),
             "H5 (*.h5 *.hdf5)",
             options=options | QtWidgets.QFileDialog.Option.DontConfirmOverwrite,
         )
@@ -6370,10 +6750,41 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         if not target.lower().endswith((".h5", ".hdf5")):
             target += ".h5"
         if os.path.exists(target):
-            message = f"Destination exists: {target}. Choose a new filename or use File > Load H5."
-            self.log(f"DICOM CONVERSION ERROR: {message}")
-            self.statusBar().showMessage("DICOM import stopped: destination already exists.", 10000)
-            QtWidgets.QMessageBox.warning(self, "DICOM import", message)
+            try:
+                cases = reuse_dicom_conversion(root, target)
+            except (OSError, ValueError) as exc:
+                message = f"Destination exists: {target}. {exc}"
+                self.log(message)
+                self.statusBar().showMessage("DICOM import stopped: destination already exists.", 10000)
+                QtWidgets.QMessageBox.warning(self, "DICOM import", message)
+                return
+            self.log(f"Reusing converted H5: {target}")
+            self._apply_dicom_conversion_cases(cases)
+            return
+        try:
+            rows = self._run_modal_task("Scan DICOM", "Reading DICOM headers…",
+                                        lambda progress, _log: preview_dicom_input(root, progress_callback=progress))
+        except TaskCancelled:
+            self.statusBar().showMessage("DICOM scan cancelled.", 8000)
+            return
+        except Exception as exc:
+            self._show_blocking_error(str(exc), title="Cannot preview DICOM", details=traceback.format_exc())
+            return
+        description = []
+        for row in rows:
+            venc = ", ".join(f"{value:g}" for value in row["venc"]) or "unavailable in header preview"
+            orientation = row["direction"] or "unavailable"
+            description.append(f"{row['description']} · {row['vendor']} · {row['objects']} unique objects\n"
+                               f"VENC {venc} · phases {row['phases'] or 'unavailable'}\n"
+                               f"Patient orientation {orientation}")
+        preview = QtWidgets.QMessageBox(self)
+        preview.setWindowTitle("DICOM Preview")
+        preview.setText(f"Convert {len(rows)} scanned series to H5?")
+        preview.setInformativeText(target)
+        preview.setDetailedText("\n\n".join(description))
+        preview.setStandardButtons(QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel)
+        preview.setDefaultButton(QtWidgets.QMessageBox.Ok)
+        if preview.exec() != QtWidgets.QMessageBox.Ok:
             return
         self._dicom_conversion_progress = self._create_progress_dialog(
             "Load DICOM", "Converting DICOM and validating H5..."
@@ -6402,6 +6813,9 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
 
     def _apply_dicom_conversion_cases(self, cases):
         self.log(f"Dicom2H5 saved {len(cases)} case(s): {cases[0].input_path}")
+        seconds = cases[0].metadata.get("dicom_conversion_seconds")
+        if seconds is not None:
+            self.log(f"Conversion time: {seconds:.2f} s")
         selected = cases[0]
         if len(cases) > 1:
             dialog = H5CaseSelectDialog(cases, self)
@@ -6541,7 +6955,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         return summary_path
 
     def _prompt_video_export_options(self):
-        default_dir = self.workspace.paths.output_dir or os.path.dirname(self.workspace.paths.flow_path or ".") or "."
+        default_dir = self._case_results_path()
         dialog = QtWidgets.QDialog(self)
         dialog.setWindowTitle("Export Videos")
         layout = QtWidgets.QVBoxLayout(dialog)
@@ -6578,7 +6992,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         layout.addWidget(buttons)
 
         def _browse_dir():
-            chosen = QtWidgets.QFileDialog.getExistingDirectory(dialog, "Choose Video Output Directory", path_edit.text().strip() or default_dir)
+            chosen = QtWidgets.QFileDialog.getExistingDirectory(dialog, "Choose Video Output Directory",
+                                                                path_edit.text().strip() or str(default_dir))
             if chosen:
                 path_edit.setText(chosen)
 
@@ -6592,6 +7007,12 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         if not any([check_plane.isChecked(), check_wss.isChecked(), check_tke.isChecked(), check_pg.isChecked(), check_streamlines.isChecked()]):
             self.log("Video export cancelled: no video items selected.")
             return None
+        if Path(out_dir).resolve() == default_dir.resolve():
+            try:
+                out_dir = self.pipeline._output_dir(self.workspace)
+            except OSError as exc:
+                self._show_blocking_error(f"Unable to write to the results folder: {exc}", title="Export Videos")
+                return None
         return _VideoExportOptions(
             out_dir=out_dir,
             export_plane=check_plane.isChecked(),
@@ -6602,6 +7023,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         )
 
     def _on_export_videos(self):
+        from datetime import datetime
+
         if self._pipeline_running_guard("exporting videos") or self._autoseg_running_guard("exporting videos"):
             return
         if not self.workspace.data_loaded:
@@ -6617,6 +7040,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         render_config = self._rendering_kwargs()
         workspace = self.workspace.copy_for_task()
         started = time.perf_counter()
+        export_time = datetime.now()
         def export(progress, log):
             from ..rendering.jobs import export_videos_in_process
             if workspace.segmask_binary is None and workspace.segmask_raw is not None:
@@ -6630,10 +7054,10 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                     refresh_scene_objects=False, compute_wss=requested["wss"],
                     compute_tke=requested["tke"], compute_pressure_gradient=requested["pg"])
             check_cancelled()
-            return export_videos_in_process(workspace, options.out_dir, render_config, requested, progress)
+            return export_videos_in_process(workspace, options.out_dir, render_config, requested, progress,
+                                            export_time=export_time)
         try:
             result = self._run_modal_task("Export Videos", "Preparing video export…", export)
-            workspace.paths.output_dir = options.out_dir
             self.workspace.__dict__.update(vars(workspace))
             for name, output in result["outputs"].items():
                 self.log(f"[Video Export] {name}: {output or 'skipped: upstream data unavailable'}"
@@ -6649,7 +7073,6 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 record = self.workspace.input_state.metadata.get('report_videos', {}).get(name)
                 if record is not None:
                     record['browser_error'] = error
-            self._save_current_case_html(show=False)
         except TaskCancelled:
             self.log("Video export cancelled.")
         except Exception as e:
@@ -6689,10 +7112,10 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.log("Current-view video export is running; cancel or wait before " + action_text + ".")
             return True
         if not allow_plane_drafts and getattr(self.ortho_viewer, "_roi_transaction", None) is not None:
-            self.log("Apply or cancel the ROI draft before " + action_text + ".")
+            self.log("Choose Done or cancel the plane draft before " + action_text + ".")
             return True
         if not allow_plane_drafts and self._plane_edit_session is not None and action_text not in {"editing a plane", "adding a plane"}:
-            self.log("Apply or cancel the plane draft before " + action_text + ".")
+            self.log("Choose Done or cancel the plane draft before " + action_text + ".")
             return True
         if self._plane_jobs.is_running and action_text not in {"editing a plane", "adding a plane"}:
             self.log("Plane measurements are updating; wait or cancel before " + action_text + ".")
@@ -6705,7 +7128,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.log(f"A pipeline task is running. Wait for it to finish before {action_text}.")
         return True
 
-    def _start_pipeline_task(self, steps, task_label):
+    def _start_pipeline_task(self, steps, task_label, *, step_options=None):
         if self._pipeline_running_guard("starting another pipeline task"):
             return False
         steps = list(steps)
@@ -6721,7 +7144,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self._pipeline_progress_dialog.setValue(0)
         self._pipeline_thread = QtCore.QThread(self)
         self._pipeline_worker = _PipelineTaskWorker(
-            self.pipeline, self.workspace, steps, self.scene.segmentation_cache())
+            self.pipeline, self.workspace, steps, self.scene.segmentation_cache(), step_options)
         self._bind_task_progress(self._pipeline_progress_dialog, self._pipeline_worker)
         self._pipeline_worker.moveToThread(self._pipeline_thread)
         self._pipeline_thread.started.connect(self._pipeline_worker.run)
@@ -6755,6 +7178,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self._pipeline_progress_dialog.setLabelText("Refreshing views...")
         steps = set(steps or [])
         prefix_map = {
+            StepId.SEGMENT_AND_BGC: ("segmask_raw_surface", "segmask_pre_surface", "segmask_group_",
+                                     "phase_wrap_mask", "phase_wrap_count"),
             StepId.BACKGROUND_CORRECTION: ("phase_wrap_mask", "phase_wrap_count"),
             StepId.REMOVE_NOISE: ("noise_region", "pcmra_volume"),
             StepId.GENERATE_PCMRA: ("pcmra_volume",),
@@ -6774,7 +7199,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 "swirling_strength_volume",
             ),
         }
-        rebuild_prefixes = ["content_volume_"]
+        rebuild_prefixes = []
         for step in steps:
             rebuild_prefixes.extend(prefix_map.get(step, ()))
         if any(
@@ -6789,7 +7214,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self._pathline_selected_plane_idx = None
             self.ortho_viewer.set_selected_plane(None)
         for prefix in rebuild_prefixes:
-            self.scene.invalidate_cache(prefix)
+            self.scene.invalidate_cache(prefix, keep_prepared=True)
         if segmentation_cache is not None:
             self.scene.adopt_segmentation_cache(segmentation_cache)
         self._sync_segmentation_scene_object()
@@ -6862,7 +7287,6 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         dialog.open()
 
     def _on_pipeline_failed(self, error_text):
-        self._run_all_pathlines_after_pipeline = False
         if str(error_text) == "Cancelled":
             steps = list(getattr(self._pipeline_worker, "completed_steps", []))
             if steps:
@@ -6870,7 +7294,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.log(f"{self._pipeline_task_label} cancelled; completed steps were retained.")
             self.statusBar().showMessage("Task cancelled", 8000)
             return
-        correction_steps = {StepId.BACKGROUND_CORRECTION, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC, StepId.REMOVE_NOISE, StepId.GENERATE_PCMRA}
+        correction_steps = {StepId.SEGMENT_AND_BGC, StepId.BACKGROUND_CORRECTION, StepId.UNWRAP_PHASE, StepId.RECONSTRUCT_DUAL_VENC, StepId.REMOVE_NOISE, StepId.GENERATE_PCMRA}
         partial_steps = correction_steps.intersection(getattr(self, "_pipeline_task_steps", []))
         if partial_steps:
             self._finish_pipeline_scene_refresh(partial_steps)
@@ -6888,32 +7312,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self._pipeline_worker = None
         self._pipeline_thread = None
         self._pipeline_task_label = ""
-        if self._run_all_pathlines_after_pipeline:
-            self._run_all_pathlines_after_pipeline = False
-            QtCore.QTimer.singleShot(0, self._finish_run_all_hemodynamics)
 
-    def _finish_run_all_hemodynamics(self):
-        """Add live flow views after the background Hemodynamics stages finish."""
-        if self._pathline_running_guard("finishing Hemodynamics Run All"):
-            return
-        try:
-            if self.workspace.streamline_params.seed_region == "segmentation":
-                self.pipeline.preprocess(self.workspace)
-            if self.scene.trigger_streamlines() is False:
-                return
-            self.workspace.pipeline.mark_done(StepId.GENERATE_STREAMLINES)
-            self._refresh_browser()
-            self._refresh_workflow_status()
-            self.log("[Run All: Hemodynamics] Live streamlines enabled; generating pathlines for all planes.")
-            self._trigger_pathlines(
-                plane_indices=list(range(len(self.workspace.planes))),
-                prepare_segmentation=False,
-            )
-        except Exception as exc:
-            self._show_blocking_error(f"RUN ALL FLOW VISUALIZATION ERROR: {type(exc).__name__}: {exc}")
-            self.log(traceback.format_exc())
-
-    def _run_single_step(self, step):
+    def _run_single_step(self, step, *, step_options=None):
         if self._autoseg_running_guard("running pipeline steps"):
             return
         if self._pathline_running_guard("running pipeline steps"):
@@ -6935,7 +7335,9 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             return
         try:
             self._sync_params_to_ws()
-            if self.workspace.needs_dual_venc_reconstruction() and (step == StepId.REMOVE_NOISE or step not in _WORKFLOW_STEPS["correction"]):
+            if self.workspace.needs_dual_venc_reconstruction() and (
+                    step in {StepId.REMOVE_NOISE, StepId.GENERATE_PCMRA}
+                    or step not in _WORKFLOW_STEPS["correction"] | {StepId.BACKGROUND_CORRECTION}):
                 self._show_blocking_error("Run Dual-VENC Reconstruction before Noise Removal or analysis. Open Preprocessing → Dual-VENC Reconstruction, run it, then retry.")
                 return
             if step == StepId.UNWRAP_PHASE:
@@ -6953,8 +7355,6 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 self._start_graph_interactive_edit()
                 return
             if step == StepId.GENERATE_STREAMLINES:
-                if self.workspace.streamline_params.seed_region == "segmentation":
-                    self.pipeline.preprocess(self.workspace)
                 if self.scene.trigger_streamlines() is False:
                     return
                 self.workspace.pipeline.mark_done(StepId.GENERATE_STREAMLINES)
@@ -6965,7 +7365,9 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             if step == StepId.PLANE_STREAMLINES:
                 self._on_plane_streamlines_step()
                 return
-            self._start_pipeline_task([step], step.label)
+            label = "Regenerate BGC" if step == StepId.BACKGROUND_CORRECTION else step.label
+            kwargs = {"step_options": {step: step_options}} if step_options else {}
+            self._start_pipeline_task([step], label, **kwargs)
         except Exception as e:
             self._show_blocking_error(f"{type(e).__name__}: {e}", details=traceback.format_exc())
 
@@ -6979,12 +7381,57 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.log(result.message)
         self._finish_pipeline_scene_refresh([StepId.UNWRAP_PHASE])
 
-    def _run_all_pipeline(self):
-        if self._autoseg_running_guard("running the full pipeline"):
+    def _populate_stage_plan_menu(self):
+        menu = self.stage_plan_menu
+        menu.clear()
+        stage = self._workflow_stage_key()
+        for step, status, reason in _workflow_stage_plan(stage, self.workspace):
+            name = self.step_actions[step].text().replace("&&", "&")
+            label = f"{status} · {name}"
+            if reason:
+                label += f" ({reason})"
+            menu.addAction(label.replace("&", "&&")).setEnabled(False)
+        menu.addSeparator()
+        rerun = menu.addAction("Rerun Stage")
+        rerun.setEnabled(any(status == "Run" for _, status, _ in
+                             _workflow_stage_plan(stage, self.workspace, rerun=True)))
+        rerun.triggered.connect(partial(self._run_all_pipeline, rerun=True))
+        menu.addAction("Settings…", lambda: self._open_action_settings("run_all", self._run_all_pipeline))
+
+    def _populate_stage_actions_menu(self):
+        menu = self.stage_actions_menu
+        menu.clear()
+        stage = self._workflow_stage_key()
+        if stage == "input":
+            menu.addAction("Input Calibration…", lambda: self._open_action_settings("input", self._reload_input_case))
+            menu.addAction("QC Marks and Notes", self._inspect_qc_in_3d)
+            menu.addAction("View QC Report", self._on_open_case_qc)
             return
-        if self._pathline_running_guard("running the full pipeline"):
+        active = _WORKFLOW_STEPS[stage]
+        settings = []
+        for step in _WORKFLOW_STEP_ORDER:
+            if step not in active or (step == StepId.RECONSTRUCT_DUAL_VENC
+                                      and not self.workspace.uses_dual_venc_reconstruction()):
+                continue
+            action = self.step_actions[step]
+            menu.addAction(action)
+            if step != StepId.COMPUTE_PWV and action_sections(step, self.workspace):
+                settings.append((step, action.text()))
+        if stage == "correction":
+            menu.addSeparator()
+            self._populate_preprocessing_actions(menu)
+        if settings:
+            submenu = QtWidgets.QMenu("Step settings", menu)
+            menu.addMenu(submenu)
+            for step, name in settings:
+                submenu.addAction(name, partial(self._open_action_settings, step, partial(self._run_single_step, step)))
+
+    def _run_all_pipeline(self, _checked=False, *, rerun=False):
+        if self._autoseg_running_guard("running the stage"):
             return
-        if self._pipeline_running_guard("running the full pipeline",
+        if self._pathline_running_guard("running the stage"):
+            return
+        if self._pipeline_running_guard("running the stage",
                                         allow_plane_drafts=self._workflow_stage_key() == "hemodynamics"):
             return
         if not self.workspace.data_loaded:
@@ -7001,18 +7448,13 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         if stage_key != "correction" and self.workspace.needs_dual_venc_reconstruction():
             self._show_blocking_error("Run Dual-VENC Reconstruction before analysis. Open Preprocessing → Dual-VENC Reconstruction, run it, then retry.")
             return
-        all_steps = _workflow_run_all_steps(stage_key, self.workspace)
-        if StepId.UNWRAP_PHASE in all_steps:
-            self._prepare_unwrap_action()
-        if not all_steps:
-            self.log("Run All is available in Correction, Centerline & Planes or Hemodynamics.")
+        plan = _workflow_stage_plan(stage_key, self.workspace, rerun=rerun)
+        steps = [step for step, status, _ in plan if status == "Run"]
+        if not steps:
+            skipped = next((reason for _, status, reason in plan if status == "Skip"), "")
+            self.statusBar().showMessage(skipped or "Stage results are current.", 8000)
             return
-        stage_label = next(
-            label for label, key in _WORKFLOW_STAGES if key == stage_key
-        )
-        self._run_all_pathlines_after_pipeline = stage_key == "hemodynamics"
-        if not self._start_pipeline_task(all_steps, f"Run All: {stage_label}"):
-            self._run_all_pathlines_after_pipeline = False
+        self._start_pipeline_task(steps, _WORKFLOW_ACTIONS[stage_key].replace("&&", "&"))
 
     def _on_plane_streamlines_step(self):
         ws = self.workspace

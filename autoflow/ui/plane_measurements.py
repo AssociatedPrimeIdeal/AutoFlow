@@ -35,10 +35,13 @@ def measurement_unavailable_reason(workspace, plane_index, metric, key):
     if not 0 <= int(plane_index) < len(workspace.planes):
         return 'Select a plane in the Browser or 3D View.'
     plane = workspace.planes[int(plane_index)]
-    original = plane.metrics or metric or {}
-    if not metric or (original and metric_validity(plane, original) != 'current'):
-        return 'Apply the plane/ROI draft, then calculate plane metrics.'
+    preview = bool(metric and metric.get('_preview'))
+    original = metric if preview else plane.metrics or metric or {}
+    if not metric or (not preview and original and metric_validity(plane, original) != 'current'):
+        return 'Flow preview is updating. Done fixes the plane and updates its measurements.'
     family = metric_family(key)
+    if preview and family:
+        return 'Derived plane measurements update after Done.'
     stale = workspace.input_state.metadata.get('stale_metric_families', [])
     if family and (family in stale or original.get('field_validity', {}).get(family) == 'stale'):
         return f'{family.upper()} results are stale. Run Hemodynamics → Advanced Metrics, then update plane metrics.'

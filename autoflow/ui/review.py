@@ -71,12 +71,9 @@ class ReviewMixin:
         from ..report_snapshot import build_report_snapshot, save_report_html
         if self._pipeline_running_guard("exporting an analysis report") or not self.workspace.data_loaded:
             return
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export Analysis Report",
-            os.path.join(self.pipeline._output_dir(self.workspace), "analysis_report.html"), "HTML (*.html)")
+        path = self._select_case_export_path("Export Analysis Report", "analysis_report.html", "HTML (*.html)")
         if not path:
             return
-        if not path.lower().endswith(".html"):
-            path += ".html"
         dialog = QtWidgets.QDialog(self)
         dialog.setWindowTitle("Report sections")
         layout = QtWidgets.QVBoxLayout(dialog)
@@ -100,12 +97,15 @@ class ReviewMixin:
         try:
             sections = [key for key, box in options.items() if box.isChecked()]
             images = self._capture_report_images() if "images" in sections else []
-            snapshot = build_report_snapshot(self.workspace, images=images)
-            self._run_modal_task("Export analysis report", "Writing curves and a self-contained HTML report…",
-                                 lambda: save_report_html(snapshot, path, sections=sections))
+            workspace = self.workspace
+
+            def export():
+                snapshot = build_report_snapshot(workspace, images=images, include_spatial="images" in sections)
+                return save_report_html(snapshot, path, sections=sections)
+
+            self._run_modal_task("Export analysis report", "Writing a self-contained HTML report…", export)
             self.log("Analysis report exported: "+path)
-            from .html_view import open_html_document
-            open_html_document(self, path, "QC", "qc")
+            self._open_report_file(path)
         except Exception as exc:
             self.log(f"REPORT EXPORT ERROR: {type(exc).__name__}: {exc}")
 

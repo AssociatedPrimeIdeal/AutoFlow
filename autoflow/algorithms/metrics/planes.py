@@ -3,6 +3,7 @@
 import os
 import numpy as np
 from ...task_control import check_cancelled, task_scope
+from ...core.resources import available_cpu_threads, bounded_workers
 from ..paths import _determine_plane_forward, _vector_orientation_text
 from ..surfaces import _build_branch_grid
 
@@ -386,7 +387,7 @@ def _run_plane_metric_processes(
     progress_callback, flow_spacing=None, noise_keep_mask=None,
 ):
     import tempfile
-    from joblib import Parallel, delayed
+    from joblib import Parallel, delayed, parallel_config
     worker_count = max(1, min(int(max_workers), len(planes)))
     indexed = list(enumerate(planes))
     chunks = [indexed[offset::worker_count] for offset in range(worker_count)]
@@ -394,13 +395,14 @@ def _run_plane_metric_processes(
         progress_path = os.path.join(progress_dir, "progress.log")
         open(progress_path, "ab").close()
         def calculate():
-            return Parallel(n_jobs=worker_count, backend="loky", max_nbytes="10M", mmap_mode="r")(
-                delayed(_compute_plane_metrics_process_chunk)(
-                    chunk, flow, mask, spacing, origin, RR, branch_labels_3d,
-                    path_info, paths, segmentation_labels_3d, segmentation_labels_4d, progress_path, flow_spacing,
-                    noise_keep_mask,
-                ) for chunk in chunks if chunk
-            )
+            with parallel_config(backend="loky", inner_max_num_threads=1):
+                return Parallel(n_jobs=worker_count, max_nbytes="10M", mmap_mode="r")(
+                    delayed(_compute_plane_metrics_process_chunk)(
+                        chunk, flow, mask, spacing, origin, RR, branch_labels_3d,
+                        path_info, paths, segmentation_labels_3d, segmentation_labels_4d, progress_path, flow_spacing,
+                        noise_keep_mask,
+                    ) for chunk in chunks if chunk
+                )
         chunk_results = _wait_plane_processes(calculate, progress_path, len(planes), progress_callback)
     results = [None] * len(planes)
     for chunk in chunk_results or []:
@@ -409,11 +411,27 @@ def _run_plane_metric_processes(
     return results
 
 
+def plane_metric_worker_count(plane_count, phase_count, input_bytes, *, worker_limit=0):
+    """Scale automatic basic-metric processes with the plane-phase workload."""
+    work = plane_count * phase_count
+    if plane_count < 4 or work < 160:
+        return 1
+
+    # Calibrated on first-run metric timings. Rounding to a multiple of four
+    # keeps nearby workloads on the same worker count.
+    estimated_workers = max(4, 4 * int((work / 2.5)**0.5 / 4 + 0.5))
+    cpu_count = available_cpu_threads()
+    manual_limit = max(0, int(worker_limit or 0))
+    requested = min(estimated_workers, plane_count, cpu_count, manual_limit or cpu_count)
+    return bounded_workers(requested, max(128 * 1024**2, int(input_bytes)))
+
+
 def compute_plane_metrics_multithread(flow_xyzt3, segmask_binary_4d, spacing, origin, planes, RR=1000.0,
                                        branch_labels_3d=None, path_info=None, forks=None,
                                        paths=None, return_qc=False, max_workers=None,
                                        segmentation_labels_3d=None, segmentation_labels_4d=None,
-                                       progress_callback=None, flow_spacing=None, noise_keep_mask=None):
+                                       progress_callback=None, flow_spacing=None, noise_keep_mask=None,
+                                       *, worker_limit=0):
     flow = _ensure_flow5d(flow_xyzt3)
     noise_keep_mask = _prepare_noise_keep_mask(noise_keep_mask, flow.shape)
     mask = np.asarray(segmask_binary_4d, dtype=bool)
@@ -432,17 +450,8 @@ def compute_plane_metrics_multithread(flow_xyzt3, segmask_binary_4d, spacing, or
         return []
 
     if max_workers is None:
-        import os as _os
-        # Separate processes avoid concurrent access to shared VTK datasets.
-        # Temporal workloads can be expensive even below 128 planes: the
-        # controlled 26-plane/20-phase case benefits from isolated workers.
-        # Keep short/small jobs serial to avoid startup and memmap overhead.
-        plane_phase_work = len(planes) * int(flow.shape[3])
-        if len(planes) < 128 and plane_phase_work < 512:
-            max_workers = 1
-        else:
-            worker_limit = 8
-            max_workers = min(len(planes), worker_limit, max(1, _os.cpu_count() or 4))
+        max_workers = plane_metric_worker_count(
+            len(planes), flow.shape[3], flow.nbytes + mask.nbytes, worker_limit=worker_limit)
     if int(max_workers) <= 1:
         result = compute_plane_metrics(
             flow, mask, spacing, origin, planes, RR=RR,

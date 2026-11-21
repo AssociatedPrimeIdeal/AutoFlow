@@ -1,8 +1,9 @@
-"""Optional CUDA RK4 integration over the existing sampled VTK voxel domain.
+"""Optional CUDA RK4 for instantaneous and temporal particle trajectories.
 
-VTK still prepares the masked field. CUDA advances one seed/direction per
-thread; double precision positions avoid accumulating float32 spatial error.
-Importing AutoFlow does not import CuPy or initialize a CUDA context.
+Instantaneous flow uses the sampled VTK voxel domain. Temporal pathlines
+sample the normalized periodic array directly, with one thread per seed
+and release phase. Positions use double precision; importing this module
+does not import CuPy or initialize a CUDA context.
 """
 
 from functools import lru_cache
@@ -11,6 +12,138 @@ import numpy as np
 import pyvista as pv
 
 from ..task_control import check_cancelled
+
+
+_TEMPORAL_SOURCE = r'''
+__device__ bool temporal_sample(const float *flow, const unsigned char *mask,
+    int nx, int ny, int nz, int nt, int mask_time, const double *spacing,
+    const double *origin, const double *p, double phase, double *v) {
+    int lo[3], hi[3], shape[3]={nx,ny,nz}; double f[3];
+    for (int d=0;d<3;d++) {
+        double x=(p[d]-origin[d])/spacing[d];
+        if (!isfinite(x) || x<0. || x>shape[d]) return false;
+        x=fmin(x,shape[d]-1.); lo[d]=(int)floor(x);
+        hi[d]=min(lo[d]+1,shape[d]-1); f[d]=x-lo[d]; v[d]=0.;
+    }
+    phase=fmod(phase,(double)nt); if (phase<0.) phase+=nt;
+    int first=(int)floor(phase); double tf=phase-first;
+    for (int t=0;t<2;t++) for (int z=0;z<2;z++)
+    for (int y=0;y<2;y++) for (int x=0;x<2;x++) {
+        int it=(first+t)%nt;
+        long long at=((long long)(x?hi[0]:lo[0])*ny+(y?hi[1]:lo[1]))*nz+(z?hi[2]:lo[2]);
+        if (!mask[at*mask_time+(mask_time==1?0:it)]) continue;
+        double w=(t?tf:1.-tf)*(x?f[0]:1.-f[0])*(y?f[1]:1.-f[1])*(z?f[2]:1.-f[2]);
+        for (int d=0;d<3;d++) {
+            float value=flow[(at*nt+it)*3+d];
+            if (isfinite(value)) v[d]+=10.*w*value;
+        }
+    }
+    return true;
+}
+extern "C" __global__ void temporal_rk4(const float *flow, const unsigned char *mask,
+    int nx,int ny,int nz,int nt,int mask_time,const double *spacing,const double *origin,
+    const double *seeds,int nseeds,int offset,int tracks,int launch,
+    const double *times,int nsamples,double rr,double peak,double spatial_step,double threshold,
+    float *points,float *vectors,int *counts) {
+    int row=blockDim.x*blockIdx.x+threadIdx.x; if(row>=tracks) return;
+    int track=offset+row, cohort=track/nseeds, seed=track%nseeds;
+    double p[3], k1[3], k2[3], k3[3], k4[3], tmp[3];
+    for(int d=0;d<3;d++) p[d]=seeds[seed*3+d];
+    int count=0;
+    for(int s=0;s<nsamples;s++) {
+        double phase=launch+cohort+times[s]/rr*nt;
+        if(!temporal_sample(flow,mask,nx,ny,nz,nt,mask_time,spacing,origin,p,phase,k1)) break;
+        double speed=sqrt(k1[0]*k1[0]+k1[1]*k1[1]+k1[2]*k1[2]);
+        if(threshold>0. && speed<=threshold) break;
+        for(int d=0;d<3;d++) {
+            long long at=((long long)row*nsamples+s)*3+d;
+            points[at]=p[d]; vectors[at]=k1[d];
+        }
+        count++;
+        if(s+1==nsamples) break;
+        double duration=times[s+1]-times[s];
+        int substeps=max(1,(int)ceil(duration*peak/spatial_step));
+        double h=duration/substeps, hp=.5*h/rr*nt;
+        bool active=true;
+        for(int sub=0;sub<substeps;sub++) {
+            double at=launch+cohort+(times[s]+sub*h)/rr*nt;
+            if(!temporal_sample(flow,mask,nx,ny,nz,nt,mask_time,spacing,origin,p,at,k1)) {active=false;break;}
+            for(int d=0;d<3;d++) tmp[d]=p[d]+.5*h*k1[d];
+            if(!temporal_sample(flow,mask,nx,ny,nz,nt,mask_time,spacing,origin,tmp,at+hp,k2)) {active=false;break;}
+            for(int d=0;d<3;d++) tmp[d]=p[d]+.5*h*k2[d];
+            if(!temporal_sample(flow,mask,nx,ny,nz,nt,mask_time,spacing,origin,tmp,at+hp,k3)) {active=false;break;}
+            for(int d=0;d<3;d++) tmp[d]=p[d]+h*k3[d];
+            if(!temporal_sample(flow,mask,nx,ny,nz,nt,mask_time,spacing,origin,tmp,at+2*hp,k4)) {active=false;break;}
+            double end_speed=sqrt(k4[0]*k4[0]+k4[1]*k4[1]+k4[2]*k4[2]);
+            if(threshold>0. && end_speed<=threshold) {active=false;break;}
+            for(int d=0;d<3;d++) p[d]+=h/6.*(k1[d]+2*k2[d]+2*k3[d]+k4[d]);
+        }
+        if(!active) break;
+    }
+    counts[row]=count;
+}
+'''
+
+
+@lru_cache(maxsize=1)
+def _temporal_kernel():
+    import cupy as cp
+    return cp.RawKernel(_TEMPORAL_SOURCE, 'temporal_rk4', options=('--std=c++11',))
+
+
+def trace_temporal_pathlines(source, seeds, cohorts, times, launch, threshold, spatial_step,
+                             progress_callback=None):
+    """Optional bounded CUDA batch; return host samples in the CPU schema."""
+    import cupy as cp
+    if not cp.cuda.runtime.getDeviceCount():
+        raise RuntimeError('No CUDA device available')
+    seeds = np.ascontiguousarray(seeds, np.float64)
+    nsamples, nseeds = len(times), len(seeds)
+    tracks = cohorts*nseeds
+    free, _ = cp.cuda.runtime.memGetInfo()
+    mask = source._mask
+    if mask is None:
+        mask = np.ones(source._flow.shape[:3], np.uint8)
+    required = source._flow.nbytes+mask.nbytes+min(tracks, 4096)*nsamples*24
+    if required > .5*free and not hasattr(source, '_cuda_pathline_field'):
+        raise RuntimeError('Insufficient free GPU memory for temporal pathlines')
+    kernel = _temporal_kernel()
+    continuous = cohorts > 1 or bool(getattr(source, '_continuous_release', False))
+    samples = []
+    with cp.cuda.Stream(non_blocking=True) as stream:
+        if not hasattr(source, '_cuda_pathline_field'):
+            source._cuda_pathline_field = (cp.asarray(np.ascontiguousarray(source._flow)),
+                cp.asarray(np.ascontiguousarray(mask, dtype=np.uint8)),
+                cp.asarray(source._spacing), cp.asarray(source._origin))
+        field = source._cuda_pathline_field
+        gpu_seeds, gpu_times = cp.asarray(seeds), cp.asarray(times)
+        for offset in range(0, tracks, 4096):
+            check_cancelled()
+            count = min(4096, tracks-offset)
+            points = cp.empty((count, nsamples, 3), cp.float32)
+            vectors = cp.empty_like(points)
+            lengths = cp.empty(count, cp.int32)
+            kernel(((count+127)//128,), (128,), (field[0], field[1],
+                *[np.int32(n) for n in source._flow.shape[:4]],
+                np.int32(mask.shape[3] if mask.ndim == 4 else 1), field[2], field[3],
+                gpu_seeds, np.int32(nseeds), np.int32(offset), np.int32(count), np.int32(launch),
+                gpu_times, np.int32(nsamples), np.float64(source._rr_seconds), np.float64(source.peak_speed()),
+                np.float64(spatial_step), np.float64(threshold), points, vectors, lengths))
+            keep = cp.arange(nsamples)[None, :] < lengths[:, None]
+            row, sample = cp.asnumpy(cp.nonzero(keep)[0]), cp.asnumpy(cp.nonzero(keep)[1])
+            xyz, values = cp.asnumpy(points[keep]), cp.asnumpy(vectors[keep])
+            ids = offset+row
+            age, cohort = times[sample], ids//nseeds
+            for cycle in ((0, 1) if continuous else (0,)):
+                phase = age/source._rr_seconds+cohort/cohorts-(1 if continuous else 0)+cycle
+                select = phase <= 1.+1e-9
+                samples.append(dict(points=xyz[select], vectors=values[select], phase=phase[select],
+                    age=age[select], seed=(ids % nseeds)[select], injection=(cohort+cycle*cohorts)[select],
+                    source=np.zeros(np.count_nonzero(select), np.int64)))
+            if progress_callback is not None:
+                progress_callback(min(tracks, offset+count), tracks)
+        stream.synchronize()
+    return samples
 
 
 _SOURCE = r'''

@@ -3,8 +3,10 @@ import hashlib
 import importlib
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
+from time import perf_counter
 
 import h5py
 import numpy as np
@@ -28,12 +30,121 @@ def _converter_module():
         ) from exc
 
 
+def _header_venc(header, converter, vendor):
+    """Read classic vendor calibration from the same tags as the converter."""
+    if "siemens" in vendor and "P" in getattr(header, "ImageType", ()):
+        return converter.extract_siemens_venc(str(getattr(header, "SequenceName", "") or ""))
+    if "philips" in vendor:
+        image_type = getattr(header, "ImageType", ())
+        return getattr(header, "RescaleIntercept", None) if len(image_type) > 1 and image_type[-2] == "P" else None
+    if "ge" in vendor and (0x0019, 0x10CC) in header:
+        return float(header[0x0019, 0x10CC].value) / 10
+    if "uih" in vendor:
+        private = header.get((0x0065, 0x1012))
+        label = private.value if private is not None else ""
+        if isinstance(label, bytes):
+            label = label.decode(errors="replace")
+        parsed = converter.parse_uih_flowq_label(str(label))
+        if parsed is not None:
+            return parsed["venc"]
+        match = re.search(r"(?:VENC\s*|v)(\d+)",
+                          f"{getattr(header, 'SeriesDescription', '')} {label}", re.IGNORECASE)
+        return float(match.group(1)) if match else None
+    return None
+
+
+def preview_dicom_input(dicom_directory, progress_callback=None):
+    """Inventory series from DICOM headers without loading pixel data."""
+    converter = _converter_module()
+    import pydicom
+    files = converter.get_filtered_dcm_files(str(dicom_directory))
+    series = {}
+    tags = ["SeriesInstanceUID", "SeriesDescription", "Manufacturer", "NumberOfFrames",
+            "NumberOfTemporalPositions", "TemporalPositionIdentifier", "MRVelocityEncodingSequence",
+            "VelocityEncodingMaximumValue", "SharedFunctionalGroupsSequence",
+            "PerFrameFunctionalGroupsSequence", "ImageOrientationPatient", "SOPInstanceUID",
+            "ImageType", "SequenceName", "TriggerTime", "RescaleIntercept",
+            (0x0019, 0x0010), (0x0019, 0x10CC), (0x0065, 0x0010), (0x0065, 0x1012),
+            (0x2001, 0x0010), (0x2001, 0x1008)]
+    for index, file in enumerate(files):
+        check_cancelled()
+        if progress_callback and index % 64 == 0:
+            progress_callback({"message": "Reading DICOM headers…", "current": index, "total": len(files)})
+        try:
+            header = pydicom.dcmread(file, stop_before_pixels=True, specific_tags=tags, force=True)
+        except (OSError, ValueError, pydicom.errors.InvalidDicomError):
+            continue
+        uid = str(getattr(header, "SeriesInstanceUID", ""))
+        if not uid:
+            continue
+        row = series.setdefault(uid, {
+            "description": str(getattr(header, "SeriesDescription", "")) or "Unnamed series",
+            "vendor": str(getattr(header, "Manufacturer", "")),
+            "objects": set(), "venc": set(), "phases": set(), "trigger_times": set(),
+            "phase_count": None, "direction": None,
+        })
+        object_id = str(getattr(header, "SOPInstanceUID", "") or file)
+        if object_id in row["objects"]:
+            continue
+        row["objects"].add(object_id)
+        phase = getattr(header, "TemporalPositionIdentifier", None)
+        if phase is not None:
+            row["phases"].add(str(phase))
+        vendor = str(row["vendor"]).lower()
+        trigger = getattr(header, "TriggerTime", None)
+        if "philips" in vendor and (0x2001, 0x1008) in header:
+            trigger = header[0x2001, 0x1008].value
+        if trigger is not None:
+            row["trigger_times"].add(str(trigger))
+        count = getattr(header, "NumberOfTemporalPositions", None)
+        if count is not None:
+            row["phase_count"] = int(count)
+        if row["direction"] is None:
+            orientation = converter.get_image_orientation_patient(header)
+            if orientation is not None:
+                row["direction"] = [round(float(value), 3) for value in orientation]
+        try:
+            value = converter.canonical_venc(_header_venc(header, converter, vendor))
+        except (AttributeError, TypeError, ValueError):
+            value = None
+        if value is not None and np.isfinite(value) and value > 0:
+            row["venc"].add(value)
+        for element in header.iterall():
+            if element.keyword == "VelocityEncodingMaximumValue" and element.value is not None:
+                try:
+                    standard_venc = abs(float(element.value))
+                except (TypeError, ValueError):
+                    continue
+                if np.isfinite(standard_venc) and standard_venc > 0:
+                    row["venc"].add(standard_venc)
+            elif element.keyword == "TemporalPositionIndex" and element.value is not None:
+                row["phases"].add(str(element.value))
+            elif element.keyword == "NominalCardiacTriggerDelayTime" and element.value is not None:
+                row["trigger_times"].add(str(element.value))
+    if not series:
+        raise ValueError("No DICOM series were found. Choose a folder containing the original flow DICOM files.")
+    return [{"description": row["description"], "vendor": row["vendor"], "direction": row["direction"],
+             "objects": len(row["objects"]), "venc": sorted(row["venc"]),
+             "phases": row["phase_count"] or len(row["phases"]) or len(row["trigger_times"]) or None}
+            for row in series.values()]
+
+
+def _converted_cases(root, target, seconds=None):
+    cases = discover_h5_input_cases(target)
+    for case in cases:
+        case.input_path = str(target)
+        case.metadata.update({"dicom_backend": "dicom2h5", "dicom_source_directory": str(root),
+                              "converted_h5": str(target), "dicom_conversion_seconds": seconds})
+    return cases
+
+
 def convert_dicom_input(dicom_directory, output_h5, progress_callback=None):
     """Convert a directory into a new H5 and return all validated InputCases.
 
     Existing destinations are never replaced. A failed/empty conversion does not
     publish an H5. The original DICOM files are read only.
     """
+    started = perf_counter()
     root = Path(dicom_directory).expanduser().resolve()
     target = Path(output_h5).expanduser().absolute()
     if not root.is_dir():
@@ -66,7 +177,7 @@ def convert_dicom_input(dicom_directory, output_h5, progress_callback=None):
         report = converter.validate_native_h5(temporary)
         if not report.get("valid") or not report.get("groups"):
             raise ValueError(f"Dicom2H5 produced no valid flow cases: {report.get('errors', [])}")
-        with h5py.File(temporary, "r") as handle:
+        with h5py.File(temporary, "r+") as handle:
             for name in report["groups"]:
                 check_cancelled()
                 group = handle[name] if name else handle
@@ -74,9 +185,11 @@ def convert_dicom_input(dicom_directory, output_h5, progress_callback=None):
                     value = np.asarray(group[key], dtype=float)
                     if not np.all(np.isfinite(value)) or (key != "Origin" and np.any(value <= 0)):
                         raise ValueError(f"Dicom2H5 group {name or '<root>'} has invalid {key}. Verify DICOM calibration before converting again.")
+            handle.attrs["autoflow_dicom_source"] = str(root)
         cases = discover_h5_input_cases(temporary)
-        if not cases:
-            raise ValueError("Dicom2H5 produced no AutoFlow-compatible mag + flow groups.")
+        if not cases or all(case.metadata.get("preview", {}).get("errors") for case in cases):
+            errors = [error for case in cases for error in case.metadata.get("preview", {}).get("errors", [])]
+            raise ValueError("Dicom2H5 produced no loadable flow cases. " + " ".join(errors))
         # Atomic publication without replacing another run's output.
         check_cancelled()
         try:
@@ -87,14 +200,7 @@ def convert_dicom_input(dicom_directory, output_h5, progress_callback=None):
             # Windows rename is atomic and fails if the target exists. This
             # supports filesystems that do not implement hard links.
             os.rename(temporary, target)
-        cases = discover_h5_input_cases(target)
-        for case in cases:
-            case.input_path = str(target)
-            case.metadata.update({
-                "dicom_backend": "dicom2h5",
-                "dicom_source_directory": str(root),
-                "converted_h5": str(target),
-            })
+        cases = _converted_cases(root, target, perf_counter() - started)
         if progress_callback:
             progress_callback({"message": f"Converted {len(cases)} H5 case(s)", "current": 1, "total": 1})
         return cases
@@ -108,7 +214,22 @@ def converted_input_cases(dicom_directory, output_directory):
     root = Path(dicom_directory).expanduser().resolve()
     digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:10]
     target = Path(output_directory) / f"{root.name or 'dicom'}-{digest}.h5"
-    return convert_dicom_input(root, target)
+    try:
+        return convert_dicom_input(root, target)
+    except FileExistsError:
+        return reuse_dicom_conversion(root, target)
+
+
+def reuse_dicom_conversion(dicom_directory, output_h5):
+    root = Path(dicom_directory).expanduser().resolve()
+    target = Path(output_h5).expanduser().absolute()
+    with h5py.File(target, "r") as handle:
+        if handle.attrs.get("autoflow_dicom_source") != str(root):
+            raise ValueError("This H5 was not saved by AutoFlow for the selected DICOM folder. Choose a new output name, or open it as H5.")
+    cases = _converted_cases(root, target)
+    if not cases or all(case.metadata.get("preview", {}).get("errors") for case in cases):
+        raise ValueError("The saved conversion contains no loadable 4D Flow cases. Choose a new output name to reconvert.")
+    return cases
 
 
 if __name__ == "__main__":

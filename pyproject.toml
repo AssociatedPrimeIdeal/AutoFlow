@@ -20,6 +20,7 @@ dependencies = [
   "pyvista",
   "h5py",
   "nibabel",
+  "pynrrd>=1.0,<2",
   "tqdm",
   "imageio",
   "Pillow",
@@ -80,7 +81,10 @@ include = ["autoflow", "autoflow.*"]
 
 [tool.setuptools.package-data]
 autoflow = [
+  "report_assets/*.html",
+  "report_assets/*.js",
   "ui/icons/*.svg",
+  "ui/assets/autoflow-logo.png",
   "ui/assets/orientation/*.vtp",
   "segmodel/nnUNetTrainerPartBalanced__nnUNetPlans__3d_fullres_iso1mm/dataset.json",
   "segmodel/nnUNetTrainerPartBalanced__nnUNetPlans__3d_fullres_iso1mm/plans.json",

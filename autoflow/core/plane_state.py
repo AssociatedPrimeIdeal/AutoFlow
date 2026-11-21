@@ -22,7 +22,7 @@ def ensure_plane_identity(plane):
 
 def requires_manual_contour(plane):
     placement = getattr(plane, "placement", {}) or {}
-    return (placement.get("contour_source") == "manual"
+    return (placement.get("contour_source") in {"manual", "automatic_lumen"}
             or (placement.get("manual_geometry", False) and int(plane.path_index) < 0
                 and placement.get("geometry_source") not in {"coordinates", "imported"}))
 

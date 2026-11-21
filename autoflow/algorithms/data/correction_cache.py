@@ -57,7 +57,7 @@ def _background_phase_corr_attr_scalar(attrs, name, default=None):
     return item
 
 
-def _read_background_phase_corr_cache(scope, cache_name, expected_shape, cfg, expected_source_group=None, allow_untagged_root=True, match_config=True):
+def _read_background_phase_corr_cache(scope, cache_name, expected_shape, cfg, expected_source_group=None, allow_untagged_root=True, match_config=True, combined_index=None):
     report = {
         "cache_hit": False,
         "cache_name": str(cache_name),
@@ -67,7 +67,14 @@ def _read_background_phase_corr_cache(scope, cache_name, expected_shape, cfg, ex
     if ds is None:
         return None, report
 
-    corr = np.asarray(ds[:], dtype=np.float32)
+    if combined_index is not None:
+        if ds.ndim not in (4, 5) or ds.shape[-1] != 6:
+            report["cache_reason"] = f"combined_shape_mismatch:{tuple(ds.shape)}"
+            return None, report
+        start = 3 * int(combined_index)
+        corr = np.asarray(ds[..., start:start + 3], dtype=np.float32)
+    else:
+        corr = np.asarray(ds[:], dtype=np.float32)
     if corr.ndim == len(expected_shape) - 1 and corr.shape[-1] == 3 and len(expected_shape) == corr.ndim + 1:
         corr = corr[..., np.newaxis, :]
     corr_shape = tuple(corr.shape)
@@ -182,7 +189,7 @@ def _read_background_phase_corr_cache(scope, cache_name, expected_shape, cfg, ex
     return corr, report
 
 
-def _read_background_phase_corr_cache_from_scopes(scopes, cache_name, expected_shape, cfg, expected_source_group=None, allow_untagged_root=True, match_config=True):
+def _read_background_phase_corr_cache_from_scopes(scopes, cache_name, expected_shape, cfg, expected_source_group=None, allow_untagged_root=True, match_config=True, combined_index=None):
     if match_config and bool(getattr(cfg, "force_recompute", False)):
         return None, {"cache_hit": False, "cache_reason": "force_recompute", "cache_name": str(cache_name)}
     last_report = None
@@ -195,6 +202,7 @@ def _read_background_phase_corr_cache_from_scopes(scopes, cache_name, expected_s
             expected_source_group=expected_source_group,
             allow_untagged_root=allow_untagged_root,
             match_config=match_config,
+            combined_index=combined_index,
         )
         if (
             last_report is not None
@@ -211,7 +219,7 @@ def _read_background_phase_corr_cache_from_scopes(scopes, cache_name, expected_s
 
 def _prepare_background_phase_corr_cache(scopes, cache_name, expected_shape, cfg,
                                        expected_source_group=None, allow_untagged_root=True,
-                                       reuse_existing_corr=False, progress_callback=None):
+                                       reuse_existing_corr=False, progress_callback=None, combined_index=None):
     """Prepare a normal correction or a read-only application of saved results."""
     if not cfg.enabled and not reuse_existing_corr:
         return cfg, None, {"cache_hit": False, "cache_reason": "hit", "cache_name": cache_name}
@@ -224,6 +232,13 @@ def _prepare_background_phase_corr_cache(scopes, cache_name, expected_shape, cfg
         allow_untagged_root=allow_untagged_root,
         match_config=not reuse_existing_corr,
     )
+    if corr is None and reuse_existing_corr and combined_index is not None:
+        combined, combined_report = _read_background_phase_corr_cache_from_scopes(
+            scopes, "corr", expected_shape, cfg, expected_source_group=expected_source_group,
+            allow_untagged_root=allow_untagged_root, match_config=False, combined_index=combined_index,
+        )
+        if combined is not None:
+            corr, report = combined, combined_report
     if reuse_existing_corr:
         cfg = coerce_background_phase_correction_config(cfg)
         cfg.enabled = corr is not None

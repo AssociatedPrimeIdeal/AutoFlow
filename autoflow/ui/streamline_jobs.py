@@ -4,15 +4,31 @@ import weakref
 import numpy as np
 from PySide6 import QtCore
 
+from ..algorithms.flow_seeding import phase_mask
 from ..algorithms.streamlines import generate_streamlines_at_t
 
 
 _requests = {}
 
 
+def streamline_segmentation(workspace):
+    """Prefer prepared masks and otherwise read the active native labels."""
+    if workspace.segmask_binary is not None:
+        return workspace.segmask_binary
+    if workspace.segmask_raw is not None:
+        return workspace.segmask_raw
+    return workspace.segmask_3d
+
+
+def streamline_phase_mask(workspace, phase):
+    if workspace.streamline_params.seed_region != "segmentation":
+        return None
+    return phase_mask(streamline_segmentation(workspace), workspace.flow_raw.shape[:3], phase)
+
+
 def _context(workspace):
     parameters = workspace.streamline_params
-    return (id(workspace.flow_raw), id(workspace.segmask_binary), id(workspace.streamline_seeds),
+    return (id(workspace.flow_raw), id(streamline_segmentation(workspace)), id(workspace.streamline_seeds),
             tuple(workspace.resolution), tuple(workspace.origin), parameters.max_steps,
             parameters.terminal_speed, parameters.seed_ratio, parameters.min_seeds, parameters.rng_seed,
             id(workspace.pcmra_render_mask), int(workspace.segmentation.revision),
@@ -23,8 +39,7 @@ def _context(workspace):
 
 def streamline_arguments(workspace, phase):
     parameters = workspace.streamline_params
-    binary = None if workspace.segmask_binary is None else np.asarray(workspace.segmask_binary)
-    mask = (binary[..., min(phase, binary.shape[3] - 1)] if binary.ndim == 4 else binary) if binary is not None else None
+    mask = streamline_phase_mask(workspace, phase)
     seeds = workspace.streamline_seeds if parameters.seed_distribution == "random" and parameters.seed_region == "segmentation" else None
     return ((workspace.flow_raw, phase, None if seeds is None else np.array(seeds, copy=True),
                 np.array(workspace.resolution, copy=True), np.array(workspace.origin, copy=True)),
@@ -65,8 +80,8 @@ class StreamlineRequests(QtCore.QObject):
     def __init__(self, workspace):
         super().__init__(QtCore.QCoreApplication.instance())
         self.workspace = weakref.ref(workspace)
-        self.context = None
         self.generation = 0
+        self.context = (_context(workspace), self.generation) if workspace.streamline_cache else None
         self.clear_on_request = False
         self.busy = False
         self.active = None
@@ -79,6 +94,16 @@ class StreamlineRequests(QtCore.QObject):
         self.generation += 1
         self.clear_on_request = True
         self.queued = None
+        self.errors.clear()
+
+    def cache_is_current(self):
+        workspace = self.workspace()
+        return workspace is not None and self.context == (_context(workspace), self.generation)
+
+    def adopt_current_cache(self):
+        workspace = self.workspace()
+        self.context = (_context(workspace), self.generation)
+        self.clear_on_request = False
         self.errors.clear()
 
     def request(self, phase):
@@ -106,7 +131,12 @@ class StreamlineRequests(QtCore.QObject):
             return None
         if self.queued is not None and self.queued[:2] == (context, phase):
             return None
-        args, kwargs = streamline_arguments(workspace, phase)
+        try:
+            args, kwargs = streamline_arguments(workspace, phase)
+        except ValueError as exc:
+            self.errors.add((context, phase))
+            self.failed.emit(f"Streamline generation failed: {exc}")
+            return None
         request = (context, phase, args, kwargs)
         if QtCore.QCoreApplication.instance() is None:
             mesh, count = generate_streamlines_at_t(*request[2], **request[3], return_seed_count=True)
@@ -137,7 +167,7 @@ class StreamlineRequests(QtCore.QObject):
                    and context == self.context and context == (_context(workspace), self.generation))
         if current:
             if error is None:
-                workspace.streamline_cache[phase] = mesh
+                workspace.streamline_cache.setdefault(phase, mesh)
                 workspace.input_state.metadata.setdefault("flow_seed_counts", {})["streamlines"] = f"Phase {phase + 1}: {count:,}"
             else:
                 self.errors.add((context, phase))
