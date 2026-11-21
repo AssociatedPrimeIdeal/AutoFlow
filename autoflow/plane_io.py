@@ -105,14 +105,15 @@ def _plane_name_prefix(ws, label):
 
 
 def _plane_naming_label(ws, plane):
-    label = int(plane.segmentation_label or 0)
-    if label > 0 or plane.path_index < 0 or plane.placement.get("manual_geometry"):
+    label = int(getattr(plane, "segmentation_label", 0) or 0)
+    placement = getattr(plane, "placement", {}) or {}
+    if label > 0 or plane.path_index < 0 or placement.get("manual_geometry"):
         return label
     # Fixed/count placement can leave the owner unset when filtering is disabled.
-    labels, spacing = ws.segmask_labels_3d, ws.resolution
+    labels = getattr(ws, "segmask_labels_3d", None)
     if labels is None:
         return 0
-    voxel = np.rint(np.asarray(plane.center) / np.asarray(spacing))
+    voxel = np.rint(np.asarray(plane.center) / np.asarray(ws.resolution))
     if not np.all((voxel >= 0) & (voxel < labels.shape)):
         return 0
     return int(labels[tuple(voxel.astype(int))])
@@ -126,14 +127,15 @@ def _next_plane_name(prefix, reserved):
 
 def plane_names(ws):
     """Return (display name, default name) in plane order, including legacy planes."""
-    reserved = {name for plane in ws.planes for name in (plane.name, plane.default_name) if name}
+    stored = [(getattr(plane, "name", ""), getattr(plane, "default_name", ""))
+              for plane in ws.planes]
+    reserved = {name for pair in stored for name in pair if name}
     names = []
-    for plane in ws.planes:
-        default = plane.default_name
+    for plane, (name, default) in zip(ws.planes, stored):
         if not default:
             default = _next_plane_name(_plane_name_prefix(ws, _plane_naming_label(ws, plane)), reserved)
             reserved.add(default)
-        names.append((plane.name or default, default))
+        names.append((name or default, default))
     return names
 
 

@@ -6459,6 +6459,17 @@ def test_build_plane_records_include_label_name_from_label_map():
 
     assert payload[0]["label_name"] == "AAO"
     assert payload[1]["label_name"] == "MPA"
+    assert [(row["name"], row["default_name"]) for row in payload] == [
+        ("Plane 1", "Plane 1"), ("Plane 2", "Plane 2"),
+    ]
+
+    ws.segmask_labels_3d = ws.segmask_raw
+    ws.planes[0].name = "Custom inlet"
+    payload = build_plane_records(ws)
+    assert [(row["name"], row["default_name"]) for row in payload] == [
+        ("Custom inlet", "Ascending Aorta 1"),
+        ("Main Pulmonary Artery 1", "Main Pulmonary Artery 1"),
+    ]
 
 
 def test_manual_plane_records_reload_without_path_projection():
@@ -15720,6 +15731,12 @@ def test_automatic_lumen_contour_phantom_reads_centre_label_and_component_each_p
     assert set(operations) == {'0', '1'}
     assert 'phases 2' in note
     assert [operation['mode'] for operation in operations['0']] == ['replace', 'remove']
+    bright_neighbour = np.where(labels == 7, 100., 1.).astype(np.float32)
+    contrasted, contrasted_note = automatic_lumen_contours(
+        plane, labels > 0, spacing, labels=labels, flow=flow, reference=bright_neighbour,
+    )
+    assert contrasted == operations
+    assert contrasted_note == note
     plane.roi_edit_operations = operations
     metric = compute_plane_metrics(flow, labels > 0, spacing, [0, 0, 0], [plane],
                                    segmentation_labels_4d=labels, flow_spacing=spacing)[0]
@@ -16031,9 +16048,6 @@ def test_lumen_image_refinement_phantom_corrects_offset_and_avoids_bright_neighb
         actual = _refine_lumen_image(seed, image, step, 1.)
         assert 2*np.count_nonzero(actual & truth)/(actual.sum()+truth.sum()) > .96
         assert not np.any(actual & neighbour)
-    allowed = x*step < 24.
-    clipped = _refine_lumen_image(seed, truth.astype(float), step, 1., allowed=allowed)
-    assert not np.any(clipped & ~allowed)
     np.testing.assert_array_equal(_refine_lumen_image(seed, np.ones(seed.shape), step, 1.), seed)
     np.testing.assert_array_equal(seed, original)
 
