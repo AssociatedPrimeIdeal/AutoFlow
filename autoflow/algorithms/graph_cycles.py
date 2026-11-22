@@ -89,8 +89,8 @@ def _evaluate_chain(chain, points, node_labels, flow, labels, mask, spacing, ori
     from .graph_mask_flow import weighted_flow_direction
 
     curve = points[np.asarray(chain, dtype=int)]
-    direction = weighted_flow_direction(curve, flow, labels, mask, spacing, origin)
-    score = direction["flow_confidence"]
+    direction = weighted_flow_direction(curve, flow, labels, mask, spacing, origin, include_phase_score=True)
+    score = direction["phase_flow_confidence"]
     available = direction["flow_signal_available"] and score is not None and np.isfinite(score)
     geometry = tuple(map(tuple, np.round(curve, 9)))
     geometry = min(geometry, geometry[::-1])
@@ -102,7 +102,8 @@ def _evaluate_chain(chain, points, node_labels, flow, labels, mask, spacing, ori
         "removal_unit": "flow_inconsistent_path", "input_node_indices": list(chain),
         "points_mm": curve.tolist(), "length_mm": float(np.linalg.norm(np.diff(curve, axis=0), axis=1).sum()),
         "direction_status": direction["flow_direction_status"],
-        "direction_confidence": float(score) if score is not None and np.isfinite(score) else None,
+        "direction_confidence": direction["flow_confidence"],
+        "flow_C": float(score) if available else None,
         "flow_alignment": float(direction["flow_alignment"]) if direction["flow_alignment"] is not None else None, "flow_threshold": threshold,
         "flow_evidence": direction, "decision": "retained", "evaluation_pass": iteration,
         "reason": "flow_C_at_or_above_threshold" if available else "flow_signal_unavailable",
@@ -149,8 +150,9 @@ def remove_intralabel_cycles(graph, segmentation_labels, spacing=(1, 1, 1), *,
     """
     threshold, preserve_connectivity = validate_cycle_cleanup_parameters(flow_threshold, preserve_connectivity)
     network = graph_to_networkx(graph)
-    report = {"schema": "autoflow.flow_cycle_cleanup.v6", "connectivity_scope": "full_physical_graph", "status": "unchanged",
+    report = {"schema": "autoflow.flow_cycle_cleanup.v7", "connectivity_scope": "full_physical_graph", "status": "unchanged",
         "algorithm": "flow_alignment_filter", "sampling": "native_centerline_nearest", "flow_threshold": threshold,
+        "score_aggregation": "sum_abs_per_phase",
         "preserve_connectivity": preserve_connectivity, "stage": "before_terminal_pruning",
         "policy": "all_positive_labels", "protect_original_endpoints": False, "cross_label_protection": False,
         "cycle_rank_before": int(_rank(network)), "cycle_rank_after": int(_rank(network)),

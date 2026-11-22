@@ -8,6 +8,7 @@ import numpy as np
 
 from .task_control import TaskCancelled
 from .batch_status import case_status, checkpoint_batch, record_batch_result
+from .report_plane_path_changes import add_plane_path_comparison, read_plane_paths
 from .core.models import StepId, Workspace
 from .core.pipeline import PipelineEngine
 from .core.preprocessing import supports_joint_model
@@ -1332,6 +1333,7 @@ def run_batch():
             continue
 
         try:
+            before_paths = read_plane_paths(os.path.join(case_out, "analysis_report.html"))
             summary = process_single(
                 case,
                 case_out,
@@ -1374,6 +1376,7 @@ def run_batch():
             )
             status = case_status(summary)
             result = {"file": case.input_path, "case": case.display_name, "status": status, "summary": summary}
+            add_plane_path_comparison(result, before_paths)
         except TaskCancelled:
             raise
         except Exception:

@@ -7,7 +7,7 @@
         {
           "anchor": "label_branch",
           "scope": "label",
-          "path_selection": "longest",
+          "path_selection": "lowest_fh_endpoint",
           "position": "fractions",
           "fractions": [
             0.3,
@@ -23,6 +23,7 @@
       "placements": [
         {
           "anchor": "mpa_connected_trunk",
+          "connection_fallback": "flow_endpoint",
           "position": "fractions",
           "fractions": [
             0.3
@@ -47,15 +48,16 @@
       "plane_count": 3,
       "placements": [
         {
-          "anchor": "label_branch",
+          "anchor": "flow_inlet_branch",
           "scope": "label",
-          "path_selection": "longest",
+          "path_selection": "unique",
           "position": "fractions",
           "fractions": [
             0.1,
             0.3,
             0.5
-          ]
+          ],
+          "inlet_selection": "highest_fh"
         }
       ]
     },
@@ -65,11 +67,12 @@
       "placements": [
         {
           "anchor": "label_reference_branch",
-          "path_selection": "longest",
+          "path_selection": "unique",
           "position": "fractions",
           "fractions": [
             0.3
-          ]
+          ],
+          "connection_fallback": "flow_endpoint"
         }
       ]
     },
@@ -79,11 +82,12 @@
       "placements": [
         {
           "anchor": "label_reference_branch",
-          "path_selection": "longest",
+          "path_selection": "unique",
           "position": "fractions",
           "fractions": [
             0.3
-          ]
+          ],
+          "connection_fallback": "flow_endpoint"
         }
       ]
     },
@@ -117,6 +121,7 @@
       "placements": [
         {
           "anchor": "label_reference_branch",
+          "connection_fallback": "flow_endpoint",
           "path_selection": "all",
           "position": "fractions",
           "fractions": [
@@ -133,6 +138,7 @@
       "placements": [
         {
           "anchor": "label_reference_branch",
+          "connection_fallback": "flow_endpoint",
           "path_selection": "all",
           "position": "fractions",
           "fractions": [
@@ -251,7 +257,7 @@
     },
     "LTS": {
       "plane_mode": "landmark",
-      "plane_count": 1,
+      "plane_count": 0,
       "placements": [
         {
           "anchor": "label_reference_branch",
@@ -265,7 +271,7 @@
     },
     "SSS": {
       "plane_mode": "landmark",
-      "plane_count": 1,
+      "plane_count": 0,
       "placements": [
         {
           "anchor": "label_reference_branch",
@@ -279,7 +285,7 @@
     },
     "RTS": {
       "plane_mode": "landmark",
-      "plane_count": 1,
+      "plane_count": 0,
       "placements": [
         {
           "anchor": "label_reference_branch",
@@ -293,7 +299,7 @@
     },
     "StrS": {
       "plane_mode": "landmark",
-      "plane_count": 1,
+      "plane_count": 0,
       "placements": [
         {
           "anchor": "label_reference_branch",
@@ -310,7 +316,7 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "ba_lpca_anterior_entry",
+          "anchor": "ba_pca_shortest_entry",
           "connection_fallback": "flow_endpoint",
           "position": "fractions",
           "fractions": [
@@ -324,7 +330,7 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "ba_pca_fork_entry",
+          "anchor": "ba_pca_shortest_entry",
           "connection_fallback": "flow_endpoint",
           "position": "fractions",
           "fractions": [
@@ -339,7 +345,8 @@
       "placements": [
         {
           "anchor": "mca_ica_exit",
-          "path_selection": "longest",
+          "connection_fallback": "flow_endpoint",
+          "path_selection": "unique",
           "position": "fractions",
           "fractions": [
             0.1
@@ -353,7 +360,8 @@
       "placements": [
         {
           "anchor": "mca_ica_exit",
-          "path_selection": "longest",
+          "connection_fallback": "flow_endpoint",
+          "path_selection": "unique",
           "position": "fractions",
           "fractions": [
             0.1
@@ -367,6 +375,7 @@
       "placements": [
         {
           "anchor": "label_reference_branch",
+          "connection_fallback": "flow_endpoint",
           "path_selection": "all",
           "position": "fractions",
           "fractions": [
@@ -381,7 +390,8 @@
       "placements": [
         {
           "anchor": "label_reference_branch",
-          "path_selection": "longest",
+          "connection_fallback": "flow_endpoint",
+          "path_selection": "unique",
           "position": "near",
           "offset_mm": 10.0
         }
@@ -416,7 +426,7 @@
               "AAO",
               "ARCH"
             ],
-            "path_selection": "longest",
+            "path_selection": "unique",
             "position": "near",
             "offset_mm": 10.0
           }
@@ -429,7 +439,8 @@
       "placements": [
         {
           "anchor": "label_reference_branch",
-          "path_selection": "longest",
+          "connection_fallback": "flow_endpoint",
+          "path_selection": "unique",
           "position": "near",
           "offset_mm": 10.0
         }

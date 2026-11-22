@@ -89,6 +89,134 @@ def test_cvi_style_contour_edit_creates_and_replaces_one_local_arc():
     assert abs(polygon_area(edited)) > abs(polygon_area(original))
 
 
+@pytest.mark.parametrize("expansion_mm", (2.0, 12.0))
+def test_exterior_contour_stroke_preserves_lumen_when_replacing_long_arc(expansion_mm):
+    from matplotlib.path import Path as PolygonPath
+
+    theta = np.linspace(-np.pi, np.pi, 240, endpoint=False)
+    original = 10.0 * np.column_stack((np.cos(theta), np.sin(theta)))
+    angles = np.linspace(-2.2, 2.2, 100)
+    radius = 9.6 + expansion_mm * np.sin(np.linspace(0.0, np.pi, len(angles))) ** 0.4
+    stroke = radius[:, None] * np.column_stack((np.cos(angles), np.sin(angles)))
+    lumen_samples = np.vstack(([0.0, 0.0], original * 0.95))
+
+    for boundary in (original, original[::-1]):
+        for drawn in (stroke, stroke[::-1]):
+            edited, message = replace_contour_segment(boundary, drawn, 0.35, 1.5)
+            assert edited is not None, message
+            assert abs(polygon_area(edited)) > abs(polygon_area(original))
+            assert PolygonPath(edited).contains_points(lumen_samples).all()
+
+
+def test_closed_exterior_contour_replaces_the_enclosed_roi():
+    angles = np.linspace(0.0, 2.0 * np.pi - 0.04, 160)
+    unit = np.column_stack((np.cos(angles), np.sin(angles)))
+    original = 10.0 * unit
+    outer = 14.0 * unit
+
+    for stroke in (outer, outer[::-1]):
+        edited, message = replace_contour_segment(original, stroke, 0.35, 1.5)
+        assert edited is not None, message
+        assert abs(polygon_area(edited)) == pytest.approx(np.pi * 14.0**2, rel=0.03)
+
+    for stroke in (outer + [40.0, 0.0], outer[:-12], original * 0.75):
+        edited, _message = replace_contour_segment(original, stroke, 0.35, 1.5)
+        assert edited is None
+
+
+def test_contour_edit_keeps_original_only_on_an_exact_area_tie():
+    from matplotlib.path import Path as PolygonPath
+
+    square = [[-4.0, -4.0], [4.0, -4.0], [4.0, 4.0], [-4.0, 4.0]]
+    edited, message = replace_contour_segment(square, [[0.0, -6.0], [0.0, 6.0]], 1.0, 2.0)
+    assert edited is None
+    assert "equal area" in message
+
+    for x in (-0.00001, 0.00001):
+        edited, message = replace_contour_segment(square, [[x, -6.0], [x, 6.0]], 1.0, 2.0)
+        assert edited is not None, message
+        np.testing.assert_array_equal(
+            PolygonPath(edited).contains_points([(-2.0, 0.0), (2.0, 0.0)]),
+            [x > 0.0, x < 0.0],
+        )
+
+
+def test_freehand_contour_edits_multiple_sections_and_limits_snap_distance():
+    from matplotlib.path import Path as PolygonPath
+
+    original = np.array([[-9., -6.], [9., -6.], [9., 6.], [-9., 6.]])
+    stroke = np.array([[-8, 7], [-7, 6], [-5, 4], [-3, 4], [-2, 7], [0, 8],
+                       [2, 7], [3, 4], [5, 4], [7, 7], [8, 7]])
+    for drawn in (stroke, stroke[::-1]):
+        contour, message = replace_contour_segment(original, drawn, 0.35, 1.5)
+        assert contour is not None, message
+        assert PolygonPath(contour).contains_points([(-5, 5), (0, 7), (5, 5), (0, 0)]).tolist() == [
+            False, True, False, True,
+        ]
+
+    contour, message = replace_contour_segment(original, [[-3, 6.5], [0, 10], [15, 18]], 0.35, 1.5)
+    assert contour is None
+    assert "snap distance" in message
+
+
+def test_livewire_phantom_follows_an_image_edge():
+    from autoflow.ui.contour_edit import Livewire, finish_anchored_contour
+
+    u, v = np.mgrid[-30:31, -30:31]
+    image = 0.5 * (1.0 - np.tanh((np.hypot(u, v) - 15.) / 0.7))
+    livewire = Livewire(image, (-30., -30.), (1., 1.))
+    anchors = [(15., 0.), (0., 15.), (-15., 0.), (0., -15.)]
+    segments = []
+    for first, last in zip(anchors, anchors[1:] + anchors[:1]):
+        assert livewire.set_anchor(first)
+        segment = livewire.path_to(last)
+        np.testing.assert_array_equal(segment[[0, -1]], [first, last])
+        assert np.max(np.abs(np.linalg.norm(segment, axis=1) - 15.)) < 1.2
+        segments.append(segment[:-1])
+
+    contour, message = finish_anchored_contour(np.vstack(segments), 0.75, livewire=True)
+    assert contour is not None, message
+    assert abs(polygon_area(contour)) == pytest.approx(np.pi * 15.0**2, rel=0.08)
+
+
+def _moving_lumen_tracking_phantom():
+    u, v = np.mgrid[-24:25, -24:25]
+    poses = [(0.0, 0.0, 8.0), (1.4, 0.5, 8.6), (2.3, 1.15, 9.2), (1.0, -0.5, 8.0), (-1.4, -1.5, 7.5)]
+    images = [0.5 * (1.0 - np.tanh((np.hypot(u - x, v - y) - radius) / 0.55)) for x, y, radius in poses]
+    images[3].fill(0.0)
+    return np.repeat(np.stack(images, axis=-1)[:, :, None, :], 7, axis=2).astype(np.float32), poses
+
+
+def test_track_phase_contour_phantom_preserves_manual_and_skips_missing_edges():
+    from autoflow.ui.contour_tracking import track_roi_operations
+
+    magnitude, poses = _moving_lumen_tracking_phantom()
+    theta = np.linspace(0.0, 2 * np.pi, 100, endpoint=False)
+    unit_circle = np.column_stack((np.cos(theta), np.sin(theta)))
+    original = 8.0 * unit_circle
+    plane = PlaneData(center=np.array([24., 24., 3.]), normal=np.array([0., 0., 1.]))
+    copy_all = [{"mode": "replace", "scope": "all", "polygon": original.tolist()}]
+    plane.roi_edit_operations = {str(frame): copy_all for frame in range(len(poses))}
+    x, y, radius = poses[2]
+    manual = radius * unit_circle + (x, y)
+    plane.roi_edit_operations["2"] = [{"mode": "replace", "scope": "frame", "polygon": manual.tolist()}]
+
+    updates, missed, message = track_roi_operations(plane, magnitude, (1., 1., 1.),
+                                                   ((1., 0., 0.), (0., 1., 0.)), 0, original)
+    assert missed == [3] and "Review phases 4" in message
+    assert set(updates) == {"0", "1", "4"}
+    assert updates["0"][0]["polygon"] == original.tolist()
+    assert plane.roi_edit_operations["2"][0]["polygon"] == manual.tolist()
+    assert plane.roi_edit_operations["3"] == copy_all
+    for frame in (1, 4):
+        x, y, radius = poses[frame]
+        candidate = updates[str(frame)][0]
+        assert candidate["scope"] == "tracked"
+        polygon = np.asarray(candidate["polygon"])
+        np.testing.assert_allclose(polygon.mean(axis=0), (x, y), atol=0.6)
+        assert abs(polygon_area(polygon)) == pytest.approx(np.pi * radius**2, rel=0.12)
+
+
 def _verify_hierarchy_browser_phantom(ws, report, monkeypatch):
     from autoflow.core.models import ObjectKind
     from types import SimpleNamespace, MethodType
@@ -637,6 +765,7 @@ def test_intralabel_cycle_phantom_pipeline_cleans_before_short_pruning_and_persi
     assert called == [True]
     stages = ws.multilabel_groups['phantom']['graph_review_outputs']['stages']
     names = list(stages)
+    assert names.index('Mask clipping') < names.index('Terminal ring removal') < names.index('Loop opening')
     assert names.index('Loop opening') < names.index('Flow-C filtering')
     assert names.index('Flow-C filtering') < names.index('Loop path cleanup') < names.index('Terminal pruning')
     assert ws.multilabel_groups['phantom']['cycle_cleanup']['component_connectivity_preserved']
@@ -769,6 +898,31 @@ def test_clip_phantom_keeps_multiedge_bridge_and_removes_outside_spur_and_island
     assert report['retained_outside_mm'] == pytest.approx(4.)
     assert len(out.edges) == 3
 
+def test_processing_path_audit_phantom_preserves_stage_score_count_and_chains():
+    from autoflow.report_processing import build_processing_audit
+
+    kept = {
+        "audit_id": "kept", "source_labels": [2], "points_mm": [[0,0,0], [1,0,0], [0,0,0]],
+        "input_node_indices": [4,7,4], "decision": "retained", "flow_C": .61,
+        "direction_confidence": .013, "flow_threshold": .25, "reason": "flow_C_at_or_above_threshold",
+    }
+    removed = dict(kept, audit_id="removed", decision="removed", flow_C=.073,
+                   reason="flow_C_below_threshold", removal_pass=2)
+    prior = dict(kept, audit_id="former", decision="superseded", superseded_pass=4,
+                 reason="path_resegmented", evaluation_pass=1)
+    groups = [{
+        "group_name": "pulmonary_arteries", "paths": [{"labels": [{"label": 2, "label_name": "MPA"}]}],
+        "cycle_cleanup": {"removed_paths": [removed], "path_evaluations": [kept, removed, prior]},
+    }]
+    rows = build_processing_audit(groups)["Flow-C filtering"]
+    assert [r["action"] for r in rows] == ["removed", "retained", "resegmented"]
+    assert rows[1]["pointCount"] == 2 and rows[1]["edgeCount"] == 2
+    assert rows[1]["score"] == .61 and rows[1]["signedConfidence"] == .013 and rows[1]["threshold"] == .25
+    assert rows[1]["labels"] == ["MPA"]
+    assert rows[0]["decisionPass"] == 2 and rows[2]["decisionPass"] == 4
+    assert "replaced by a new chain" in rows[2]["reason"]
+
+
 def test_flow_cycle_phantom_uses_only_the_nearest_native_centerline_voxel():
     from autoflow.algorithms.graph_mask_flow import weighted_flow_direction
     labels = np.zeros((7, 3, 3, 2), np.uint8)
@@ -809,6 +963,22 @@ def test_flow_cycle_phantom_threshold_is_strict_and_reverse_alignment_is_kept(si
         assert qc['removed_paths'][0]['direction_confidence'] == pytest.approx(.25)
         assert qc['removed_paths'][0]['length_mm'] == pytest.approx(32.)
         assert 'mean_radius_mm' not in qc['removed_paths'][0]
+
+
+def test_flow_cycle_phantom_keeps_coherent_flow_that_reverses_between_phases():
+    from autoflow.algorithms.graph_cycles import remove_intralabel_cycles
+
+    graph = GraphData(points=np.array([[3., 3., 2.], [8., 3., 2.]]), edges=np.array([[0, 1]]))
+    labels = np.ones((12, 8, 5), dtype=np.int16)
+    flow = np.zeros(labels.shape + (2, 3))
+    flow[..., 0, 0], flow[..., 1, 0] = 1., -1.
+    cleaned, audit = remove_intralabel_cycles(graph, labels, flow=flow, preserve_connectivity=False)
+    record = audit["path_evaluations"][0]
+    assert cleaned is graph
+    assert record["direction_confidence"] == 0.
+    assert record["direction_status"] == "flow_direction_unreliable"
+    assert record["flow_C"] == pytest.approx(1.)
+    assert record["reason"] == "flow_C_at_or_above_threshold"
 
 
 @pytest.mark.parametrize('threshold,vector,deleted', [(.6,(3.,4.,0.),False),(.60001,(3.,4.,0.),True),(0.,(0.,1.,0.),False)])
@@ -976,7 +1146,7 @@ def test_pca_phantom_explicit_flow_inlet_rule_chooses_upstream_branch(name, code
 
 @pytest.mark.parametrize("name,code", [("LPCA", 26), ("RPCA", 27)])
 @pytest.mark.parametrize("mode", ["unique", "multiple", "uncertain"])
-def test_pca_default_fallback_phantom_uses_upstream_label_span(name, code, mode):
+def test_legacy_pca_fallback_phantom_uses_upstream_label_span(name, code, mode):
     from autoflow.algorithms.label_planes import generate_label_planes
     from autoflow.plane_rules import default_label_plane_rules
 
@@ -996,7 +1166,8 @@ def test_pca_default_fallback_phantom_uses_upstream_label_span(name, code, mode)
         signs.append(1)
     mapping = {name: code, "BA": 21, "ACA": 30}
     volume, infos = _landmark_phantom(paths, labels, nodes, mapping, [{"flow_sign": s} for s in signs])
-    rule = default_label_plane_rules()[name]
+    rule = _legacy_landmark_rule("ba_pca_fork_entry", fractions=[.1])
+    rule["placements"][0]["connection_fallback"] = "flow_endpoint"
     planes, _, _, qc = generate_label_planes(paths, volume, mapping, {name: rule}, path_info=infos,
                                            smoothing_method="none", inter_time=1)
     if mode == "unique":
@@ -1227,8 +1398,7 @@ def test_short_terminal_graph_branches_use_minimum_edge_points():
     assert SkeletonParams.from_dict({"min_edge_points": 0}).min_edge_points == 0
     assert SkeletonParams.from_dict({"min_edge_count": 4}).min_edge_points == 4
 
-    # The shared default removes an eight-edge terminal arm but keeps the
-    # nine-edge arm. Explicit smaller values retain their existing semantics.
+    # The shared default removes the eight-edge arm and keeps the nine-edge arm.
     points = [[0., 0., 0.]]
     edges = []
     for direction, length in [((1, 0, 0), 9), ((0, 1, 0), 8), ((0, 0, 1), 3)]:
@@ -1741,7 +1911,13 @@ def test_shipped_plane_plans_load_into_workspace():
     config = AutoFlowConfig.from_config_dir()
     assert config.plane_mode == "by_label" and config.cc_filter_mode == "hybrid"
     assert config.cc_rel_min_ratio == .10 and config.min_cc_volume == 50.
-    assert build_workspace(config).plane_gen_params.label_rules == default_label_plane_rules()
+    defaults = build_workspace(config).plane_gen_params.label_rules
+    assert defaults == default_label_plane_rules()
+    for label in ("LTS", "RTS", "SSS", "StrS"):
+        assert defaults[label]["plane_count"] == 0
+        assert defaults[label]["placements"][0]["fractions"] == [.1]
+    for label in ("LVenousOutflow", "RVenousOutflow"):
+        assert defaults[label]["plane_count"] == 2
     assert PlaneGenerationParams.from_dict({"use_center_plane": False}).plane_mode == "distance"
     directory = DATA_DIR.parent / "configs" / "plane_plans"
     for name in ("default", "match"):
@@ -2131,7 +2307,10 @@ def test_portal_inlet_short_arm_uses_midpoint_and_recovers_physical_fork(transit
     assert sv.placement["branch_target_distance_mm"] == pytest.approx(10.)
     assert all(p.placement["branch_confluence_source"] == "skeleton_fork" for p in planes)
     assert all(p.placement["anchor_nodes"][0]["point_mm"] == [*entry, 10.] for p in planes)
-    assert [p.center[0] for p in by_name["PV"]] == pytest.approx([26.4, 33., 39.6])
+    pv_start = 24. if transition in ("smv", "smv_pv") else 22.
+    assert [p.center[0] for p in by_name["PV"]] == pytest.approx(
+        [pv_start + fraction * (split[0] - pv_start) for fraction in (.2, .5, .8)]
+    )
     smv_start, sv_start = {"none": (23, 21), "smv": (24, 20),
                            "smv_pv": (24, 16), "pv_prefix": (22, 15)}[transition]
     assert smv.center == pytest.approx([22., (18. + smv_start) / 2, 10.])
@@ -11187,7 +11366,7 @@ def test_batch_report_phantom_offline_failed_cases_escaping_and_portable_links(t
     canonical.write_text('canonical data must remain unchanged')
     malicious = '<script>alert("case")</script> & detail'
     results = [
-        {'case': malicious, 'status': 'ok', 'summary': {
+        {'case': malicious, 'status': 'ok', 'plane_revision': 'plane-v2', 'summary': {
             'total_time_sec': 1.25, 'output_status': 'complete',
             'output_dir': str(case), 'analysis_report_file': str(case / 'analysis_report.html'),
             'quality_report_file': str(case / 'missing.json'),
@@ -11203,8 +11382,9 @@ def test_batch_report_phantom_offline_failed_cases_escaping_and_portable_links(t
     assert '<script>alert(' not in text and '&lt;script&gt;alert' in text
     assert '&lt;missing&gt; &amp; failed' in text
     assert 'needs_review' in text and '1 not evaluated' in text
+    assert 'data-plane-revision="plane-v2"' in text and 'Planes changed' in text
     assert 'Failed case' in text and 'Timed out case' in text
-    assert '<noscript>' in text and 'All case rows remain visible' in text
+    assert '<noscript>' in text and 'Case report links remain visible' in text
     assert 'https://' not in text and 'http://' not in text
     assert 'missing.json' not in text
     class Links(HTMLParser):
@@ -11212,8 +11392,8 @@ def test_batch_report_phantom_offline_failed_cases_escaping_and_portable_links(t
             super().__init__(); self.hrefs = []; self.statuses = []
         def handle_starttag(self, tag, attributes):
             attrs = dict(attributes)
-            if tag == 'a': self.hrefs.append(attrs['href'])
-            if tag == 'tr' and 'data-status' in attrs: self.statuses.append(attrs['data-status'])
+            if tag == 'a' and attrs.get('href'): self.hrefs.append(attrs['href'])
+            if tag == 'li' and 'data-status' in attrs: self.statuses.append(attrs['data-status'])
     parsed = Links(); parsed.feed(text)
     assert parsed.statuses == ['ok', 'error', 'timeout']
     assert any('case%20%231%20%26%20two/analysis_report.html' == url for url in parsed.hrefs)
@@ -12482,7 +12662,7 @@ def test_cycle_retention_phantom_explains_actual_cleanup_C_and_guard(confidence,
                       edges=np.array([[0,1],[1,2],[2,3],[3,0]]))
     labels = np.ones((8,8,8), dtype=np.int16)
     monkeypatch.setattr(sampling, 'weighted_flow_direction', lambda *a, **k: {
-        'flow_sign':1, 'flow_confidence':confidence, 'flow_alignment':confidence,
+        'flow_sign':1, 'flow_confidence':confidence, 'phase_flow_confidence':confidence, 'flow_alignment':confidence,
         'flow_direction_status':'reliable' if confidence is not None else 'flow_unavailable',
         'flow_signal_available':available})
     cleaned, audit = remove_intralabel_cycles(graph, labels, flow_threshold=.3)
@@ -16422,8 +16602,8 @@ def test_flow_component_phantom_can_erase_low_C_island_while_preserving_its_labe
     labels = np.ones((9,6,6), dtype=np.int16)
     def direction(path, *args, **kwargs):
         score = .1 if path[:,0].max() < 3 else .9
-        return dict(flow_confidence=score, flow_alignment=score, flow_signal_available=True,
-                    flow_direction_status='reliable', flow_sign=1)
+        return dict(flow_confidence=score, phase_flow_confidence=score, flow_alignment=score,
+                    flow_signal_available=True, flow_direction_status='reliable', flow_sign=1)
     monkeypatch.setattr(sampling, 'weighted_flow_direction', direction)
     cleaned, report = remove_intralabel_cycles(graph, labels)
     np.testing.assert_array_equal(cleaned.points, points[2:])
@@ -16579,8 +16759,8 @@ def test_pca_phantom_anterior_connections_do_not_exclude_entries(name, label, ar
     assert [p.path_index for p in planes] == [2]
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_mca_default_phantom_enters_durable_mca_after_mixed_junction(mixed):
+@pytest.mark.parametrize("shape", ["direct", "mixed", "upstream_pca"])
+def test_mca_default_phantom_enters_durable_mca_after_mixed_junction(shape):
     from autoflow.algorithms.label_planes import generate_label_planes
     from autoflow.plane_rules import default_label_plane_rules
 
@@ -16590,10 +16770,20 @@ def test_mca_default_phantom_enters_durable_mca_after_mixed_junction(mixed):
     mapping = {"RICA": 20, "RMCA": 29, "ACA": 30, "RPCA": 27}
     paths = [line(np.arange(5., 23.), 20.), line(np.arange(22., 41.), 20.),
              line(22., np.arange(20., 25.)), line(22., np.arange(24., 35.))]
+    edges = [(0, 1), (1, 2), (1, 3), (3, 4)]
+    if shape == "upstream_pca":
+        paths[0] = paths[0][10:]
+        paths.extend([line(np.arange(5., 16.), 20.), line(15., np.arange(20., 9., -1.))])
+        edges[0] = (5, 1)
+        edges.extend([(0, 5), (5, 6)])
     values = [np.where(paths[0][:, 0] < 21, 20, 29)] + [np.full(len(p), 29) for p in paths[1:]]
+    mixed = shape != "direct"
     if mixed:
-        values[-1][2:] = 30
-    volume, infos = _landmark_phantom(paths, values, [(0, 1), (1, 2), (1, 3), (3, 4)], mapping,
+        values[3][2:] = 30
+    if shape == "upstream_pca":
+        values[4][:] = 20
+        values[5][:] = np.where(paths[5][:, 1] < 20, 27, 20)
+    volume, infos = _landmark_phantom(paths, values, edges, mapping,
                                      [{"flow_sign": 1} for _ in paths])
     rule = default_label_plane_rules()["RMCA"]
     planes, _, _, _ = generate_label_planes(paths, volume, mapping, {"RMCA": rule}, path_info=infos,
@@ -16610,19 +16800,56 @@ def test_mca_default_phantom_enters_durable_mca_after_mixed_junction(mixed):
         assert plane.placement["connection_kind"] == "label_boundary"
 
 
-def test_lpca_default_phantom_rejects_remote_transition_before_ranking_anterior_entries():
+@pytest.mark.parametrize("shape", ["mixed_path", "shared_node"])
+def test_pca_shortest_entry_phantom_keeps_the_pca_measurement_path(shape):
+    from autoflow.algorithms.label_planes import generate_label_planes
+    from autoflow.plane_rules import default_label_plane_rules
+
+    trunk = np.array([[20., 20., float(i)] for i in range(2, 14)])
+    arm = np.array([[20. + i, 20., 13.] for i in range(13)])
+    later = np.array([[32., 20., 13. + i] for i in range(7)])
+    distant = np.array([[20., 21. + i, 13.] for i in range(17)])
+    paths = [trunk, arm, later, distant]
+    values = [np.full(len(trunk), 21), np.where(np.arange(len(arm)) < 3, 21, 26),
+              np.full(len(later), 26), np.where(np.arange(len(distant)) < 12, 21, 26)]
+    edges = [(0, 1), (1, 2), (2, 3), (1, 4)]
+    if shape == "shared_node":
+        values[0][-1] = 26
+        values[1][:] = 26
+        paths[-1] = np.array([[20., 20. + i, 12.] for i in range(17)])
+        edges[-1] = (5, 4)
+    mapping = {"BA": 21, "LPCA": 26}
+    volume, infos = _landmark_phantom(paths, values, edges, mapping)
+    rule = default_label_plane_rules()["LPCA"]
+    planes, _, _, qc = generate_label_planes(paths, volume, mapping, {"LPCA": rule}, path_info=infos,
+                                            smoothing_method="none", inter_time=1)
+    plane, = planes
+    trace = plane.placement["rule_trace"]
+    assert trace["path_selection"]["path_index"] == plane.path_index == 1
+    assert trace["start"]["connection"] == ("ba_pca_shared_node" if shape == "shared_node"
+                                            else "ba_pca_path_boundary")
+    assert trace["position"]["fraction"] == pytest.approx(.1)
+    assert trace["position"]["distance_mm"] < trace["path_selection"]["selection_distance_mm"]
+    assert [p["path_index"] for row in qc[0]["placements"][0]["branch_selection"]
+            for p in row.get("ba_pca_entries", []) if p["path_index"] == 2] == []
+
+
+@pytest.mark.parametrize("ba_samples,path_samples", [(14, 24), (6, 8)], ids=["distant", "short"])
+def test_legacy_lpca_phantom_filters_entries_before_anterior_ranking(ba_samples, path_samples):
     from autoflow.algorithms.label_planes import generate_label_planes
     from autoflow.plane_rules import default_label_plane_rules
 
     origin = np.array([30., 30., 10.])
     paths = [origin + np.arange(24)[:, None] * direction
-             for direction in ([0, 0, -0.25], [0, 1, 0], [1, -1, 0], [0, -1, 0])]
-    values = [np.full(24, 21)] + [np.where(np.arange(24) < length, 21, 26) for length in (4, 4, 14)]
+             for direction in ([0, 0, -0.25], [0, 1, 0], [1, -1, 0])]
+    paths.append(origin + np.arange(path_samples)[:, None] * [0, -1, 0])
+    values = [np.full(24, 21)] + [np.where(np.arange(len(path)) < length, 21, 26)
+                                for path, length in zip(paths[1:], (4, 4, ba_samples))]
     mapping = {"BA": 21, "LPCA": 26}
     volume, infos = _landmark_phantom(paths, values, [(0, 1), (0, 2), (0, 3), (0, 4)], mapping)
-    rule = default_label_plane_rules()["LPCA"]
+    rule = _legacy_landmark_rule("ba_lpca_anterior_entry", fractions=[.1])
     planes, _, _, qc = generate_label_planes(paths, volume, mapping, {"LPCA": rule}, path_info=infos,
-                                           smoothing_method="none", inter_time=1)
+                                            smoothing_method="none", inter_time=1)
     plane, = planes
     assert plane.path_index == 2
     assert plane.placement["branch_fork_to_entry_mm"] == pytest.approx(3.5 * np.sqrt(2))
@@ -16781,12 +17008,77 @@ def test_live_plane_flow_phantom_done_scope_offset_and_zoom(monkeypatch, tmp_pat
         view = viewer.slice_views['axial']
         view.view_box.setRange(xRange=(-10, 10), yRange=(-10, 10), padding=0)
         manual_range = np.array(view.view_box.viewRange())
-        viewer._commit_contour(polygon*1.7, 'second stroke')
+        angles = np.linspace(0.0, 2.0 * np.pi, 65)
+        stroke = 3.75 * np.column_stack((np.cos(angles), np.sin(angles)))
+        viewer._on_contour_stroke_started("axial", *stroke[0])
+        for point in stroke[1:]:
+            viewer._on_contour_stroke_moved("axial", *point)
+        assert view.draft_stroke_item.isVisible()
+        assert not window._plane_flow_timer.isActive()
+        prior_requests = len(requests)
+        viewer._on_contour_stroke_finished("axial")
+        assert not view.draft_stroke_item.isVisible()
+        assert window._plane_flow_timer.interval() == 0
+        assert window._plane_flow_timer.isActive() or len(requests) > prior_requests, window.statusBar().currentMessage()
+        u, v = view.contour_items[0].getData()
+        np.testing.assert_array_equal([u[0], v[0]], [u[-1], v[-1]])
+        settle(lambda: not window._plane_jobs.is_running and not window._plane_flow_timer.isActive()
+               and window._plane_display_metric(0) is not None)
+        assert window._plane_display_metric(0)['area_mm2'][0] > 9.
         assert window._edit_undo_action.isEnabled()
         window._edit_undo_action.trigger()
         settle(lambda: not window._plane_jobs.is_running and not window._plane_flow_timer.isActive()
                and window._plane_display_metric(0) is not None)
         assert window._plane_display_metric(0)['area_mm2'][0] == pytest.approx(9.)
+
+        def anchor_position(point):
+            scene = view.view_box.mapViewToScene(QtCore.QPointF(*point))
+            return view.plot.mapFromScene(scene)
+
+        def click_anchor(point, *, double=False):
+            click = QtTest.QTest.mouseDClick if double else QtTest.QTest.mouseClick
+            click(view.plot.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=anchor_position(point))
+
+        for mode in ("spline", "livewire"):
+            viewer.combo_contour_tool.setCurrentIndex(viewer.combo_contour_tool.findData(mode))
+            undo_count = len(window._plane_draft_undo)
+            anchors = [(-3., -3.), (3., -3.), (3., 3.), (-3., 3.)]
+            for point in anchors:
+                click_anchor(point)
+            assert len(viewer._contour_anchors) == 4
+            if mode == "spline":
+                old = anchor_position(anchors[0])
+                new = anchor_position((-4., -4.))
+                viewport = view.plot.viewport()
+                QtTest.QTest.mousePress(viewport, QtCore.Qt.MouseButton.LeftButton, pos=old)
+                QtTest.QTest.mouseMove(viewport, new)
+                QtTest.QTest.mouseRelease(viewport, QtCore.Qt.MouseButton.LeftButton, pos=new)
+                assert viewer._contour_anchors[0][0] < -3.5
+                anchors[0] = (-4., -4.)
+            assert not window._plane_flow_timer.isActive()
+            QtTest.QTest.keyClick(view.plot.viewport(), QtCore.Qt.Key.Key_Backspace)
+            assert len(viewer._contour_anchors) == 3
+            click_anchor(anchors[-1])
+            if mode == "spline":
+                click_anchor(anchors[0])
+            else:
+                click_anchor(anchors[-1], double=True)
+            assert not viewer._contour_anchors, window.statusBar().currentMessage()
+            assert len(window._plane_draft_undo) == undo_count + 1
+            assert window._plane_flow_timer.interval() == 0
+            settle(lambda: not window._plane_jobs.is_running and not window._plane_flow_timer.isActive()
+                   and window._plane_display_metric(0) is not None)
+            expected_scope = [0] if with_mask else [0, 1, 2]
+            area = np.asarray(window._plane_display_metric(0)['area_mm2'])
+            assert np.all(area[expected_scope] > 9.)
+            if not with_mask:
+                operations = ws.planes[0].roi_edit_operations
+                assert all(operations[str(frame)] == operations['0'] for frame in expected_scope)
+            window._undo_plane_change()
+            settle(lambda: not window._plane_jobs.is_running and not window._plane_flow_timer.isActive()
+                   and window._plane_display_metric(0) is not None)
+            assert window._plane_display_metric(0)['area_mm2'][0] == pytest.approx(9.)
+        viewer.combo_contour_tool.setCurrentIndex(viewer.combo_contour_tool.findData("freehand"))
         np.testing.assert_allclose(view.view_box.viewRange(), manual_range)
         fixed_center = ws.planes[0].center.copy()
         fixed_normal = ws.planes[0].normal.copy()
@@ -16837,6 +17129,86 @@ def test_live_plane_flow_phantom_done_scope_offset_and_zoom(monkeypatch, tmp_pat
     finally:
         window._cancel_plane_edit()
         window.close(); window.deleteLater(); app.processEvents()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux SSH renderer")
+def test_track_phase_contour_phantom_applies_as_one_plane_draft_edit(monkeypatch, tmp_path):
+    from PySide6 import QtCore, QtTest
+    import autoflow.ui.app as ui_app
+    from autoflow.ui.remote_plotter import RemotePlotter
+
+    app = _smoke_qt_application(monkeypatch)
+    monkeypatch.setenv("AUTOFLOW_SSH_RENDERING", "1")
+    monkeypatch.setattr(ui_app, "RemotePlotter", RemotePlotter, raising=False)
+    window = ui_app.MainWindow()
+    failures = []
+    window._plane_jobs.failed.connect(failures.append)
+
+    def wait_for_preview():
+        for _ in range(1500):
+            app.processEvents()
+            if (not window._plane_flow_timer.isActive() and not window._plane_jobs.is_running
+                    and window._plane_display_metric(0) is not None):
+                return
+            QtTest.QTest.qWait(10)
+        pytest.fail((window.statusBar().currentMessage(), failures, window._plane_jobs.is_running,
+                     window._plane_preview_result is not None))
+
+    try:
+        ws = window.workspace
+        ws.data_loaded = True
+        ws.measurement_noise_params.enabled = False
+        ws.paths.output_dir = str(tmp_path)
+        ws.mag_raw, poses = _moving_lumen_tracking_phantom()
+        ws.flow_raw = np.zeros(ws.mag_raw.shape + (3,), dtype=np.float32)
+        ws.flow_raw[..., 2] = 10.0
+        ws.pcmra_array = ws.mag_raw.mean(axis=3)
+        ws.ortho_cursor = np.array([24, 24, 3])
+        viewer = window.ortho_viewer
+        viewer.update_slider_ranges()
+        window.resize(1400, 900)
+        window.show()
+        app.processEvents()
+        window._select_workflow_page("hemodynamics")
+        window._sync_context_panels()
+        assert window.btn_browser_add_plane.isEnabled()
+        window.btn_browser_add_plane.click()
+        assert len(ws.planes) == 1
+        QtTest.QTest.mouseClick(viewer.btn_edit_contour, QtCore.Qt.MouseButton.LeftButton)
+        app.processEvents()
+        assert viewer.btn_track_plane_roi.isVisible(), (
+            f"Stack {window.selection_tabs.currentIndex()} visible={window.selection_tabs.isVisible()}, "
+            f"browser selected={len(window.tree_objects.selectedItems())}, "
+            f"workspace={window.workspace_pages.currentWidget() is window.workspace_page}, "
+            f"contour controls hidden={viewer.contour_controls.isHidden()}, "
+            f"ROI tools hidden={viewer.roi_edit_tools.isHidden()}, "
+            f"track hidden={viewer.btn_track_plane_roi.isHidden()}"
+        )
+        angles = np.linspace(0., 2 * np.pi, 100, endpoint=False)
+        viewer._commit_contour(8. * np.column_stack((np.cos(angles), np.sin(angles))), "phantom")
+        wait_for_preview()
+        before = dict(ws.planes[0].roi_edit_operations)
+        n_undo = len(window._plane_draft_undo)
+
+        QtTest.QTest.mouseClick(viewer.btn_track_plane_roi, QtCore.Qt.MouseButton.LeftButton)
+        wait_for_preview()
+        operations = ws.planes[0].roi_edit_operations
+        assert not viewer.check_roi_all_frames.isChecked()
+        assert len(window._plane_draft_undo) == n_undo + 1
+        assert operations["3"] == before["3"]
+        assert all(operations[str(frame)][0]["scope"] == "tracked" for frame in (1, 2, 4))
+        area = np.asarray(window._plane_display_metric(0)["area_mm2"])
+        for frame in (1, 2, 4):
+            assert area[frame] == pytest.approx(np.pi * poses[frame][2]**2, rel=0.12)
+        assert "Review phases 4" in window.statusBar().currentMessage()
+        assert not (tmp_path / "plane_metrics.json").exists()
+        window._undo_plane_change()
+        wait_for_preview()
+        assert ws.planes[0].roi_edit_operations == before
+    finally:
+        window._cancel_plane_edit()
+        window.close()
+        app.processEvents()
 
 
 def test_live_plane_sampling_phantom_reuses_flow_and_keeps_phase_fields(monkeypatch):

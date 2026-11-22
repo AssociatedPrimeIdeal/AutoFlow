@@ -13,6 +13,7 @@ ANCHORS = (
     ("Label branch", "label_branch"),
     ("Branch at vessel connection", "label_reference_branch"),
     ("MCA exit from ICA junction", "mca_ica_exit"),
+    ("Shortest BA route to the PCA inlet", "ba_pca_shortest_entry"),
     ("Anterior LPCA entry at BA fork", "ba_lpca_anterior_entry"),
     ("BA fork entry (left: superior exit; right: medial entry)", "ba_pca_fork_entry"),
     ("Most medial PCA entry connected to BA", "medial_ba_pca"),
@@ -26,7 +27,7 @@ ANCHORS = (
     ("Observed label connections (all arms)", "label_connections"),
     ("Longest label interval on one branch", "label_longest"),
     ("Label-local path level", "label_level"), ("Highest label-local path level", "label_terminal"),
-    ("MPA trunk at LPA/RPA · flow exit if absent", "mpa_connected_trunk"),
+    ("MPA trunk at LPA/RPA", "mpa_connected_trunk"),
     ("MPA / LPA / RPA junction", "pulmonary_split"), ("SMV / SV / PV confluence", "portal_confluence"),
     ("First PV split after confluence", "pv_first_split"), ("Common PV route", "portal_trunk"),
     ("LVA / RVA / BA confluence", "vertebral_confluence"), ("BA / LPCA / RPCA junction", "pca_split"),
@@ -37,7 +38,8 @@ ANCHORS = (
 ANCHOR_TITLES = {value: title for title, value in ANCHORS}
 PATH_CHOICES = (("Require one branch", "unique"), ("Dominant branch / longest saved interval", "longest"),
                 ("Each independent origin / saved path", "all"),
-                ("Longest HF-oriented branch", "hf_longest"))
+                ("Longest FH-oriented branch", "hf_longest"),
+                ("Most inferior label endpoint", "lowest_fh_endpoint"))
 
 
 def placement_summary(rule):
@@ -60,6 +62,7 @@ def placement_summary(rule):
             position += " from flow-oriented " + ("end" if spec["fraction_reference"] == "flow_end" else "start")
         rows.append(title + " → " + position)
         if spec.get('inlet_selection') == 'lowest_z': rows[-1] += '; lowest Z terminal entry'
+        if spec.get('inlet_selection') == 'highest_fh': rows[-1] += '; most superior terminal entry'
         if spec.get('outlet_selection') == 'lowest_z': rows[-1] += '; lowest Z terminal exit'
         if spec.get("connection_fallback") == "flow_endpoint":
             endpoint = "PCA flow entry" if spec["anchor"] in PCA_CONNECTION_ANCHORS else "label flow endpoint"
@@ -94,11 +97,11 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
         self.enabled.setChecked(rule.get("plane_count", 0) > 0)
         layout.addWidget(self.enabled)
         self.enabled.setToolTip("Each row defines a connection or path property and positions inside the target label. "
-            "Portal veins and PCA can use a label flow endpoint when the anatomical entry cannot be resolved. "
+            "The pulmonary and portal defaults can use a label flow endpoint when a connection is missing. "
             "Missing placements and rejected sections retain per-label reasons.")
         self.table = QtWidgets.QTableWidget(0, 11)
         self.table.setObjectName("landmark_placements")
-        self.table.setHorizontalHeaderLabels(["Branch selection", "Label level", "Candidate policy", "Position method", "Offset (mm)", "Positions / range (%)", "No connection", "Level condition", "Scope", "Flow endpoint", "Connection fallback"])
+        self.table.setHorizontalHeaderLabels(["Starting anchor", "Label level", "Path selection", "Position method", "Offset (mm)", "Positions / range (%)", "No connection", "Level condition", "Scope", "Flow endpoint", "Connection fallback"])
         for column, explanation in enumerate((
                 "Anatomical connection or path property used to locate this measurement.",
                 "Label-local level of the selected path.", "Which paths at that level receive measurements.",
@@ -201,7 +204,7 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
                 continue
             if value == "mpa_connected_trunk" and self.name != "MPA":
                 continue
-            if value in {"ba_pca_fork_entry", "medial_ba_pca"} and self.name not in {"LPCA", "RPCA"} and spec["anchor"] != value:
+            if value in {"ba_pca_shortest_entry", "ba_pca_fork_entry", "medial_ba_pca"} and self.name not in {"LPCA", "RPCA"} and spec["anchor"] != value:
                 continue
             if value in {"label_trunk","label_reference"} and spec["anchor"] != value:
                 continue
@@ -267,14 +270,17 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
         inlet.addItem("Most anterior endpoint", "anterior")
         inlet.addItem("Patient rightmost endpoint", "rightmost")
         inlet.addItem("Patient leftmost endpoint", "leftmost")
-        inlet.addItem("Lowest Z terminal endpoint", "lowest_z")
+        inlet.addItem("Most inferior terminal endpoint", "lowest_z")
+        inlet.addItem("Most superior terminal endpoint", "highest_fh")
         inlet.setCurrentIndex(inlet.findData(spec.get("outlet_selection", spec.get("inlet_selection", "any"))))
         self.table.setCellWidget(row, 9, inlet); inlet.currentIndexChanged.connect(self.refresh)
         fallback_combo = QtWidgets.QComboBox()
+        fallback_combo.setProperty("original_value", spec.get("connection_fallback"))
         fallback_combo.addItem("No fallback", "none")
         fallback_label = "Use PCA flow entry" if self.name in {"LPCA", "RPCA"} else "Use label flow endpoint"
         fallback_combo.addItem(fallback_label, "flow_endpoint")
-        fallback_combo.setCurrentIndex(fallback_combo.findData(spec.get("connection_fallback", "none")))
+        fallback_combo.setCurrentIndex(fallback_combo.findData(spec.get("connection_fallback",
+            "flow_endpoint" if spec["anchor"] == "mpa_connected_trunk" else "none")))
         self.table.setCellWidget(row, 10, fallback_combo)
         fallback_combo.currentIndexChanged.connect(self.refresh)
         self.table.selectRow(row)
@@ -345,6 +351,8 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
                 spec["reference_labels"] = list(anchor.property("reference_labels"))
             if spec["anchor"] in {"label_level", "label_terminal", "label_trunk", "label_reference", "label_branch", "label_reference_branch", "mca_ica_exit", "flow_inlet_branch", "flow_outlet_branch", "portal_branch"}:
                 choice = paths.currentData()
+                if choice == "lowest_fh_endpoint" and spec["anchor"] != "label_branch":
+                    choice = "unique"
                 if choice != "unique" or spec["anchor"] in {"label_branch","label_reference_branch","mca_ica_exit","flow_inlet_branch","flow_outlet_branch","portal_branch"}:
                     spec["path_selection"] = choice
             scope=self.table.cellWidget(row,8)
@@ -372,8 +380,11 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
                     spec['inlet_selection'] = inlet.currentData()
                 elif spec['anchor'] == 'flow_outlet_branch':
                     spec['outlet_selection'] = inlet.currentData()
-            if supports_connection_flow_fallback(self.name, spec['anchor']) and fallback_combo.currentData() != 'none':
-                spec['connection_fallback'] = fallback_combo.currentData()
+            if supports_connection_flow_fallback(self.name, spec['anchor']):
+                selected_fallback = fallback_combo.currentData()
+                implicit_fallback = 'flow_endpoint' if spec['anchor'] == 'mpa_connected_trunk' else 'none'
+                if selected_fallback != implicit_fallback or fallback_combo.property("original_value") is not None:
+                    spec['connection_fallback'] = selected_fallback
             placements.append(spec)
         return placements
 

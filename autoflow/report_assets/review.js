@@ -6,11 +6,11 @@ const bytes=s=>{if(typeof Uint8Array.fromBase64==="function")return Uint8Array.f
 const fmt=(n,d=1)=>Number.isFinite(n)?n.toFixed(d):"—";
 const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
 const unit=a=>{const len=Math.hypot(...a)||1;return a.map(v=>v/len)};
-const camera=()=>({yaw:.30,pitch:.11,zoom:1,x:0,y:0});
+const camera=()=>({yaw:0,pitch:0,zoom:1,x:0,y:0});
 const tabNames=["overview","processing","review"];
 const layers=Object.fromEntries(Array.from(document.querySelectorAll("[data-layer]"),el=>[el.dataset.layer,el]));
-const ink={graph:"#91caff",removed:"#ff7786",retained:"#ffcb76",mask:"#5f9fce",planes:"#57dcee"};
-let data,stages,stageIndex=0,decisionIndex=0,current="overview",phase=0,planeIndex=0;
+const ink={graph:"#91caff",removed:"#ff7786",retained:"#ffcb76",mask:"#5f9fce",planes:"#ff8b9f"};
+let data,stages,stageIndex=0,decisionIndex=0,decisionView="changes",current="overview",phase=0,planeIndex=0;
 let stageCamera=camera(),sceneCamera=camera(),timer,picks=[],bounds,surface,planeSlices=new Map();
 function activePanel(name,focus=false){
  current=name;
@@ -27,6 +27,14 @@ tabNames.forEach((name,i)=>{
   const next={ArrowLeft:(i+2)%3,ArrowRight:(i+1)%3,Home:0,End:2}[e.key];
   if(data&&next!==undefined){e.preventDefault();activePanel(tabNames[next],true);}
  };
+});
+if(window.parent!==window)document.addEventListener("keydown",event=>{
+ if(event.defaultPrevented||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||
+    event.target.closest?.("input,select,textarea,[contenteditable=true]"))return;
+ if(event.key==="ArrowUp"||event.key==="ArrowDown"){
+  event.preventDefault();
+  window.parent.postMessage({type:"autoflow-case-step",direction:event.key==="ArrowUp"?-1:1},"*");
+ }
 });
 function issues(){
  const count=data.issues.length;
@@ -49,7 +57,7 @@ function issues(){
   if(j<0){const evidence=$("source-evidence");evidence.open=true;evidence.scrollIntoView({block:"start"});return;}
   if(link.record){
    const item=data.decisions[link.stage].find(r=>r.code===link.record);
-   selectStage(j,stageRecords(j).indexOf(item));
+   selectStage(j,stageRecords(j,"changes").indexOf(item));
   }else selectStage(j);
   activePanel("processing",true);
  });
@@ -61,36 +69,132 @@ function revealStage(){
  if(top<list.scrollTop)list.scrollTop=top;
  if(bottom>list.scrollTop+list.clientHeight)list.scrollTop=bottom-list.clientHeight+4;
 }
-function stageRecords(i=stageIndex){
- return data.decisions[stages[i][0]]||[];
+function stageRecords(i=stageIndex,view=decisionView){
+ const name=stages[i][0];
+ if(view==="changes")return data.decisions[name]||[];
+ return (data.pathAudit[name]||[]).filter(r=>r.action===view);
 }
+function installPathAudit(audit){
+ data.pathAudit={};
+ const groups=new Map(data.groups.map(g=>[g.key,g]));
+ for(const [name,records] of Object.entries(audit||{})){
+  const changes=data.decisions[name]||=[];
+  const changed=new Map(changes.map(r=>[r.group+"\n"+r.id,r]));
+  const paths=[];
+  for(const record of records){
+   const prior=changed.get(record.group+"\n"+record.id);
+   if(record.action==="removed"&&prior){
+    Object.assign(prior,record);
+    continue;
+   }
+   const group=groups.get(record.group);
+   if(record.action==="removed")continue;
+   const code=(group?.prefix||"P")+"-"+(record.action==="retained"?"R":"H")+String(paths.length+1).padStart(3,"0");
+   paths.push({...record,code,groupName:group?.name||record.group});
+  }
+  data.pathAudit[name]=paths;
+ }
+ const signature=points=>JSON.stringify(points);
+ const retained=new Map();
+ for(const row of data.pathAudit["Flow-C filtering"]||[]){
+  if(row.action!=="retained"||!row.points?.length)continue;
+  retained.set(row.group+"\n"+signature(row.points),row.code);
+  retained.set(row.group+"\n"+signature(row.points.slice().reverse()),row.code);
+ }
+ data.pathNames=new Map((data.extractedPaths||[]).map(path=>[
+  path.id,retained.get(path.group+"\n"+signature(path.points))
+ ]).filter(([,name])=>name));
+}
+const pathName=index=>data.pathNames.get(index)||"Path "+index;
 function key(color,label){return '<span class="key" style="--swatch:'+color+'">'+escape(label)+'</span>';}
-function selectStage(i,j=0){
- stageIndex=i;decisionIndex=Math.max(0,j);
- const [name]=stages[i], records=stageRecords();
+function selectStage(i,j=0,view="changes"){
+ stageIndex=i;
+ const [name]=stages[i], mode=$("decisionMode");
+ const choices=["changes","retained","resegmented"];
+ const available=choices.filter(choice=>stageRecords(i,choice).length>0);
+ decisionView=available.includes(view)?view:available[0]||"changes";
+ decisionIndex=Math.max(0,Math.min(j,stageRecords().length-1));
+ for(const option of mode.options)option.disabled=!available.includes(option.value);
+ mode.hidden=available.length<2;
+ mode.value=decisionView;
+ const records=stageRecords();
  $("stageTitle").textContent=name;
  $("corrTools").hidden=name!=="Segment & BGC"||!loaded.prep.pcmra.count;
  $("stageFooter").hidden=name==="Segment & BGC";
  $("stageLegend").hidden=name==="Segment & BGC";
+ $("pathPickTip").hidden=!data.order.includes(name)||!available.length;
+ const placement=name==="Plane Placement";
+ $("showChanges").parentElement.hidden=placement;
+ document.querySelectorAll(".stage").forEach((button,k)=>button.setAttribute("aria-pressed",k===i));
+ if(placement){
+  showMissingPlanes();
+  $("stageLegend").innerHTML=key(ink.mask,"Segmentation mask")+key(ink.graph,"Final centerline")+key(ink.planes,"Placed planes");
+  if(current==="processing"){revealStage();drawStage();}
+  return;
+ }
  $("changeTitle").textContent=records.length?"Decisions":"Stage result";
  $("changeCount").textContent=records.length?records.length+" records":"";
- document.querySelectorAll(".stage").forEach((button,k)=>button.setAttribute("aria-pressed",k===i));
  $("changes").innerHTML=records.map((r,k)=>'<button class="change" aria-label="'+escape(r.action+" "+r.code)+'" aria-pressed="'+(k===decisionIndex)+'"><span>'+escape(r.code||r.group)+'</span><em>'+escape(r.action.charAt(0).toUpperCase()+r.action.slice(1))+'</em></button>').join("");
- $("changes").querySelectorAll("button").forEach((button,k)=>button.onclick=()=>selectStage(i,k));
+ $("changes").querySelectorAll("button").forEach((button,k)=>button.onclick=()=>selectStage(i,k,decisionView));
+ const list=$("changes"),selected=list.querySelector('[aria-pressed="true"]');
+ if(selected){
+  const top=selected.offsetTop-list.offsetTop;
+  if(top<list.scrollTop||top+selected.offsetHeight>list.scrollTop+list.clientHeight)list.scrollTop=Math.max(0,top-35);
+ }
  const r=records[decisionIndex],detail=$("changeDetail");
  detail.hidden=false;
  $("focusChange").hidden=!r?.points.length;
  detail.innerHTML=r?'<strong>'+escape(r.action.charAt(0).toUpperCase()+r.action.slice(1))+'</strong><br>'+escape(r.reason)
-  +"<br>"+escape(r.groupName||r.group)+(r.nodes?.length?"<br>"+r.nodes.map(escape).join(" → "):"")
+  +"<br>"+escape(r.groupName||r.group)+(r.nodes?.length?"<br>"+r.nodes.map(escape).join(" → "):"")+auditFacts(r,name)
   :escape(stageSummary(name));
  detail.style.borderTop=r?"":"0";detail.style.marginTop=r?"":"0";detail.style.paddingTop=r?"":"0";
  const graphSteps=data.order.includes(name);
- const addDecisionLegend=(records.some(r=>r.action!=="retained")?key(ink.removed,"Changed input"):"")+(records.some(r=>r.action==="retained")?key(ink.retained,"Flagged retention"):"");
+ const addDecisionLegend=(records.some(r=>r.action!=="retained")?key(ink.removed,decisionView==="resegmented"?"Resegmented":"Changed input"):"")+(records.some(r=>r.action==="retained")?key(ink.retained,"Retained"):"");
  $("stageLegend").innerHTML=graphSteps?data.groups.map(g=>key(g.color,g.name)).join("")+addDecisionLegend
  :name==="Skeleton"?key(ink.mask,"Segmentation mask")+data.groups.map(g=>key(g.color,g.name)).join("")
  :key(ink.mask,"Segmentation mask")+(i>2?key(ink.graph,"Final centerline"):"");
  $("showChanges").disabled=!records.length;
+ $("showChanges").parentElement.lastChild.textContent=decisionView==="changes"?" Highlight changes":" Highlight selected path";
  if(current==="processing"){revealStage();drawStage();}
+}
+function auditFacts(r,name){
+ const facts=[];
+ const flow=name==="Flow-C filtering"&&Object.hasOwn(r,"score");
+ if(r.pointCount!==undefined)facts.push(["Points",r.pointCount],["Edges",r.edgeCount]);
+ if(flow){
+  facts.push(["Flow-C",fmt(r.score,6)],["Cutoff",fmt(r.threshold,6)]);
+  if(Number.isFinite(r.signedConfidence))facts.push(["Signed-score magnitude",fmt(r.signedConfidence,6)]);
+ }
+ if(Number.isFinite(r.areaFraction))facts.push(["In-mask area",fmt(100*r.areaFraction,1)+"%"],["Required area",fmt(100*r.areaThreshold,1)+"%"]);
+ if(r.labels?.length)facts.push(["Source labels",r.labels.join(", ")]);
+ if(r.evaluatedPass!==undefined&&r.evaluatedPass!==null)facts.push(["Evaluated pass",r.evaluatedPass]);
+ if(r.decisionPass!==undefined&&r.decisionPass!==null)facts.push([r.action==="resegmented"?"Resegmented pass":"Deletion pass",r.decisionPass]);
+ if(r.auditId)facts.push(["Audit ID",r.auditId]);
+ return facts.length?'<dl class="volumes facts">'+facts.map(([label,value])=>"<dt>"+escape(label)+"</dt><dd>"+escape(value)+"</dd>").join("")+"</dl>":"";
+}
+function pickStagePath(x,y,after){
+ const name=stages[stageIndex][0];
+ if(!data.order.includes(name))return;
+ const canvas=$(after?"after":"before"),project=projector(canvas.clientWidth,canvas.clientHeight,stageCamera);
+ const views=after?["retained"]:decisionView==="resegmented"?["resegmented"]:["changes","retained"];
+ let best=null;
+ for(const view of views){
+  const rows=stageRecords(stageIndex,view);
+  rows.forEach((row,index)=>{
+   let last=null;
+   for(const point of row.points){
+    const p=project(point),a=last||p;
+    const dx=p[0]-a[0],dy=p[1]-a[1],length=dx*dx+dy*dy;
+    const t=length?Math.max(0,Math.min(1,((x-a[0])*dx+(y-a[1])*dy)/length)):0;
+    const distance=Math.hypot(x-a[0]-t*dx,y-a[1]-t*dy),depth=a[2]+t*(p[2]-a[2]);
+    if(distance<=8&&(!best||distance<best.distance-.25||Math.abs(distance-best.distance)<=.25&&depth>best.depth)){
+     best={view,index,distance,depth};
+    }
+    last=p;
+   }
+  });
+ }
+ if(best)selectStage(stageIndex,best.index,best.view);
 }
 const groupColor=key=>data.groups.find(g=>g.key===key)?.color||ink.graph;
 const graphAt=(g,name,before=false)=>{
@@ -124,8 +228,8 @@ function stageSummary(name){
  }
  if(name==="Mask cleanup")return "Input mask temporal union and the prepared analysis mask.";
  if(name==="Skeleton")return data.skeleton.length+" recorded skeleton points.";
+ if(name==="Path extraction")return (data.extractedPaths||[]).length+" extracted paths shown before smoothing.";
  if(name==="Final centerlines")return data.paths.length+" final paths across "+data.groups.length+" vessel groups.";
- if(name==="Plane Placement")return data.planes.length+" measurement planes placed.";
  const n=combined(name,false).length;
  if(data.missing[name]?.length)return "Decision evidence unavailable for "+data.missing[name].join(", ")+".";
  return n?"No change decisions recorded at this step. All available groups are shown.":"Stage output was unavailable.";
@@ -155,13 +259,14 @@ function drawStage(){
   }
   return;
  }
- const rows=$("showChanges").checked?stageRecords():[];
+ const selected=stageRecords()[decisionIndex];
+ const rows=$("showChanges").checked?(decisionView==="changes"?stageRecords():selected?[selected]:[]):[];
  for(const [i,k] of ["before","after"].entries()){
   const after=i===1,o={},side=$(after?"afterCount":"beforeCount");
   if(isGraph){
    o.graphs=combined(name,!after);
    if(!after&&name==="Voxel graph")o.skeleton=groupedSkeleton();
-   o.records=rows;o.after=after;
+   o.records=after&&decisionView==="resegmented"?[]:rows;o.activeRecord=selected;o.after=after;
    side.textContent=o.skeleton?"Skeleton":o.graphs.reduce((n,g)=>n+g.edges.length/2,0).toLocaleString()+" edges";
   }else if(name==="Mask cleanup"||name==="Skeleton"&&!after){
    o.mask=true;
@@ -175,9 +280,12 @@ function drawStage(){
    side.textContent=input?"Input mask · temporal union":"Prepared mask";
   }else if(name==="Skeleton"){
    o.skeleton=groupedSkeleton();side.textContent="Skeleton";
+  }else if(name==="Path extraction"){
+   if(after)o.rawPaths=data.extractedPaths||[];else o.graphs=combined(data.order.at(-1),false);
+   side.textContent=after?"Extracted paths":"Final graph";
   }else if(name==="Final centerlines"){
-   if(after)o.center=true;else o.graphs=combined(data.order.at(-1),false);
-   side.textContent=after?"Final paths":"Final graph";
+   if(after)o.center=true;else o.rawPaths=data.extractedPaths||[];
+   side.textContent=after?"Smoothed and label-restored paths":"Extracted paths";
   }else{
    o.center=true;o.mask=true;o.planes=after;
    side.textContent=after?data.planes.length+" placed planes":"Centerlines";
@@ -232,14 +340,51 @@ function paintCorr(canvas,side){
 
 function projectPlane(p){
  const n=unit(p.normal),u=unit(cross(n,Math.abs(n[2])>.9?[0,1,0]:[0,0,1])),v=unit(cross(n,u));
- return [[-1,-1],[1,-1],[1,1],[-1,1]].map(([a,b])=>p.p.map((x,i)=>x+p.r*(a*u[i]+b*v[i])));
+ const areas=(p.series[data.metrics.findIndex(row=>row[0]==="Area")]||[]).filter(a=>Number.isFinite(a)&&a>0).sort((a,b)=>a-b);
+ const half=1.5*(areas.length?Math.min(7.5,Math.max(2.3,1.15*Math.sqrt(areas[Math.floor(areas.length/2)]/Math.PI))):4);
+ return [[-1,-1],[1,-1],[1,1],[-1,1]].map(([a,b])=>p.p.map((x,i)=>x+half*(a*u[i]+b*v[i])));
+}
+const sectionGeometry=new WeakMap();
+function measuredSection(plane,frame){
+ const slice=plane.slices[frame];
+ if(!slice?.m)return null;
+ if(sectionGeometry.has(slice))return sectionGeometry.get(slice);
+ const normal=unit(plane.normal),axisIndex=normal.reduce((best,value,i)=>Math.abs(value)<Math.abs(normal[best])?i:best,0);
+ const axis=[0,0,0];axis[axisIndex]=1;
+ const u=unit(cross(axis,normal)),v=cross(normal,u),mask=bytes(slice.m),size=slice.size;
+ const at=(x,y)=>{
+  if(x<0||x>=size||y<0||y>=size)return false;
+  const i=y*size+x;
+  return Boolean((mask[i>>2]>>(2*(i%4)))&3);
+ };
+ const point=(x,y)=>plane.p.map((p,i)=>p+slice.fov*((x/size-.5)*u[i]-(y/size-.5)*v[i]));
+ const fill=[],border=[];
+ for(let y=0;y<size;y++){
+  for(let x=0;x<size;){
+   if(!at(x,y)){x++;continue;}
+   const start=x;
+   while(at(x,y)){
+    if(!at(x,y-1))border.push([point(x,y),point(x+1,y)]);
+    if(!at(x,y+1))border.push([point(x,y+1),point(x+1,y+1)]);
+    if(x===start)border.push([point(x,y),point(x,y+1)]);
+    if(!at(x+1,y))border.push([point(x+1,y),point(x+1,y+1)]);
+    x++;
+   }
+   fill.push([point(start,y),point(x,y),point(x,y+1),point(start,y+1)]);
+  }
+ }
+ const geometry=fill.length?{fill,border}:null;
+ sectionGeometry.set(slice,geometry);
+ return geometry;
 }
 const maskColors=["#73a6d2","#80b7d7","#759ec8","#96bedb","#6e9ec8","#979ecf"];
+const viewScale=(w,h,c)=>Math.min(w/(bounds.extent*.91),h/(bounds.extent*1.10))*c.zoom;
 function projector(w,h,c){
  const ca=Math.cos(c.yaw),sa=Math.sin(c.yaw),cb=Math.cos(c.pitch),sb=Math.sin(c.pitch);
- const scale=Math.min(w/(bounds.extent*.91),h/(bounds.extent*1.10))*c.zoom;
+ const scale=viewScale(w,h,c);
  return p=>{
-  const x=p[1]-bounds.mid[1],y=p[2]-bounds.mid[2],z=p[0]-bounds.mid[0];
+  // The posterior view starts with patient right on screen right and superior up.
+  const x=p[0]-bounds.mid[0],y=p[2]-bounds.mid[2],z=p[1]-bounds.mid[1];
   const u=x*ca+z*sa,t=z*ca-x*sa,v=y*cb-t*sb,d=t*cb+y*sb, perspective=bounds.distance/(bounds.distance-d);
   return [w/2+c.x+u*scale*perspective,h/2+c.y-v*scale*perspective,d];
  };
@@ -286,11 +431,18 @@ function paint(canvas,c,mode){
   ctx.beginPath();for(let i=0;i<g.edges.length;i+=2){const a=pts[g.edges[i]],b=pts[g.edges[i+1]];if(a&&b){ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);}}
   ctx.strokeStyle=g.color||ink.graph;ctx.lineWidth=1.15;ctx.stroke();
  }
- if(mode.center)data.paths.forEach(p=>stroke(p.points.map(project),groupColor(p.group),1.65));
+ if(mode.center){
+  const selectedPath=mode.pick?data.planes[planeIndex]?.pathId:null;
+  ctx.globalAlpha=Number.isInteger(selectedPath)&&selectedPath>=0 ? .82 : 1;
+  data.paths.forEach(p=>{if(p.id!==selectedPath)stroke(p.points.map(project),groupColor(p.group),2);});
+  ctx.globalAlpha=1;
+  data.paths.filter(p=>p.id===selectedPath).forEach(p=>stroke(p.points.map(project),"#ffd46a",3.1));
+ }
+ if(mode.rawPaths)mode.rawPaths.forEach(p=>stroke(p.points.map(project),groupColor(p.group),1.65));
  if(!gpu)nativeLayers(ctx,project,mode);
- if(mode.records)mode.records.forEach((r,i)=>{
+ if(mode.records)mode.records.forEach(r=>{
   if(!r.points.length)return;
-  const pts=r.points.map(project), active=i===decisionIndex,kept=r.action==="retained",color=kept?ink.retained:ink.removed;
+  const pts=r.points.map(project), active=r===mode.activeRecord,kept=r.action==="retained",color=kept?ink.retained:ink.removed;
   if(pts.length>1)stroke(pts,color,active?3.7:2.2,mode.after&&!kept?[4,4]:[]);
   else point(pts[0],active?5:3,color);
   if(active){const [x,y]=pts[Math.floor(pts.length/2)];ctx.beginPath();ctx.arc(x,y,8,0,Math.PI*2);ctx.strokeStyle=color;ctx.lineWidth=1;ctx.stroke();
@@ -301,23 +453,62 @@ function paint(canvas,c,mode){
  const result=[];
  if(mode.planes)data.planes.forEach((p,i)=>{
   if(!p.quad)return;
-  const mid=project(p.p),active=mode.pick&&i===planeIndex;
-  const corners=p.quad.map(project), color=active?"#ffdb7f":ink.planes;
-  fill(corners,active?"#ffcf6954":"#49a7cd30");
-  stroke(corners.concat([corners[0]]),color,active?2.3:1.05);
-  if(mode.pick)result.push({i,corners,mid,active,color});
+  const active=mode.pick&&i===planeIndex;
+  result.push({i,mid:project(p.p),active,corners:p.quad.map(project)});
  });
- for(const item of result.sort((a,b)=>Number(a.active)-Number(b.active))){
+ // The projection's depth increases toward the camera. Draw far planes first.
+ result.sort((a,b)=>a.mid[2]-b.mid[2]);
+ const far=result[0]?.mid[2]??0,near=result.at(-1)?.mid[2]??0;
+ for(const item of result){
+  const {corners,active,mid}=item, depth=(mid[2]-far)/Math.max(1,near-far);
+  const color=active?"#ffdb7f":'rgba(255, 130, 153, '+(.83+.16*depth)+')';
+  const section=active?measuredSection(data.planes[item.i],phase):null;
+  if(section){
+   stroke(corners.concat([corners[0]]),"#ffdb7f66",1.1,[3,3]);
+   ctx.beginPath();
+   for(const polygon of section.fill){
+    const [first,...rest]=polygon.map(project);
+    ctx.moveTo(first[0],first[1]);
+    for(const p of rest)ctx.lineTo(p[0],p[1]);
+    ctx.closePath();
+   }
+   ctx.fillStyle="#ffce62ab";ctx.fill();
+   ctx.beginPath();
+   for(const [a,b] of section.border){
+    const x=project(a),y=project(b);
+    ctx.moveTo(x[0],x[1]);ctx.lineTo(y[0],y[1]);
+   }
+   ctx.strokeStyle="#fff1bb";ctx.lineWidth=1.5;ctx.stroke();
+  }else{
+   if(mode.pick&&!active)fill(corners,'rgba(255, 99, 139, '+(.14+.08*depth)+')');
+   stroke(corners.concat([corners[0]]),color,active?2:1.6+.25*depth);
+  }
+  if(active)point(mid,2.8,color);
+  item.color=color;
+ }
+ for(const item of result.filter(item=>item.active)){
   const {corners,i,active,color}=item,[right,centerY]=corners.reduce((a,p)=>p[0]>a[0]?p:a),x=Math.min(w-28,right+3),y=centerY-8;
   ctx.fillStyle=active?"#ffdb7f":"#274760";ctx.fillRect(x,y,24,16);ctx.fillStyle=active?"#1b2d3e":"#e9f8ff";
   ctx.font="bold 10px system-ui";ctx.fillText(two(data.planes[i].index),x+6,y+11);
   item.box=[x,y];item.color=color;
  }
- const o=[w-28,h-24], m=bounds.mid;
- [[0,0,12,"#9fe9a8","FH"],[12,0,0,"#ff9ca6","LR"],[0,12,0,"#9accff","AP"]].forEach(([x,y,z,col,label])=>{
-  const a=project(m),b=project([m[0]+x,m[1]+y,m[2]+z]),dx=b[0]-a[0],dy=b[1]-a[1];
-  stroke([o,[o[0]+dx,o[1]+dy]],col,1);ctx.font="8px system-ui";ctx.fillStyle=col;ctx.fillText(label,o[0]+dx-3,o[1]+dy-3);
- });
+ const origin=[w-37,h-34], m=bounds.mid, center=project(m);
+ const step=bounds.extent*.025, markerScale=18/(step*viewScale(w,h,c));
+ const directions=[
+  [[0,0,1],"H","#9fe9a8"],[[0,1,0],"P","#9accff"],
+  [[-1,0,0],"L","#ffb2bd"],[[1,0,0],"R","#ffb2bd"]
+ ];
+ ctx.font="bold 11px system-ui";ctx.textAlign="center";ctx.textBaseline="middle";
+ for(const [axis,label,color] of directions){
+  const end=project(axis.map((value,i)=>m[i]+step*value));
+  const dx=(end[0]-center[0])*markerScale,dy=(end[1]-center[1])*markerScale;
+  const length=Math.hypot(dx,dy);
+  if(length<5)continue;
+  stroke([origin,[origin[0]+dx,origin[1]+dy]],color,1.4);
+  ctx.fillStyle=color;
+  ctx.fillText(label,origin[0]+dx+7*dx/length,origin[1]+dy+7*dy/length);
+ }
+ ctx.textAlign="start";ctx.textBaseline="alphabetic";
  return result;
 }
 
@@ -343,11 +534,20 @@ function pickPlane(x,y){
   const signs=corners.map(([a,b],i)=>{const [cx,cy]=corners[(i+1)%4];return (cx-a)*(y-b)-(cy-b)*(x-a);});
   return signs.every(v=>v>=0)||signs.every(v=>v<=0);
  };
- const pick=[...picks].reverse().find(({box:[a,b]})=>x>=a&&x<=a+24&&y>=b&&y<=b+16)
+ const pick=picks.find(({box})=>box&&x>=box[0]&&x<=box[0]+24&&y>=box[1]&&y<=box[1]+16)
   || picks.filter(({corners})=>inQuad(corners)).sort((a,b)=>b.mid[2]-a.mid[2])[0];
  if(pick)choosePlane(pick.i);
 }
 function choosePlane(i){planeIndex=i;setSlice(true);planeDetails();drawScene();}
+function focusPlane(){
+ const plane=data.planes[planeIndex],canvas=$("scene");
+ if(!plane?.p)return;
+ const w=canvas.clientWidth,h=canvas.clientHeight;
+ Object.assign(sceneCamera,{zoom:2.35,x:0,y:0});
+ const [x,y]=projector(w,h,sceneCamera)(plane.p);
+ sceneCamera.x=w/2-x;sceneCamera.y=h/2-y;
+ drawScene();
+}
 function setSlice(show){$("sliceGroup").hidden=!show;$("toggleSlice").textContent=show?"Hide 2D":"Show 2D";$("toggleSlice").setAttribute("aria-expanded",show);}
 function setPhase(p){phase=p;scheduleReview();}
 function stop(){clearInterval(timer);timer=undefined;$("play").textContent="Play";$("play").setAttribute("aria-label","Play cardiac cycle");}
@@ -386,15 +586,136 @@ function drawSlice(){
  $("sliceUnit").textContent=(source?r.source:"Support only")+($("excluded").checked?" · Amber = excluded":"");
 }
 const waveX=(i,n)=>32+174*i/Math.max(1,n-1);
+const ruleNames={
+ shortest_ba_route:"Shortest BA route to the PCA entry",lowest_fh_endpoint:"Most inferior label endpoint",
+ highest_fh:"Most superior flow inlet",lowest_z:"Most inferior flow endpoint",
+ hf_longest:"Greatest FH span, then arc length",unique:"Unique eligible path",all:"Each distinct eligible entry",
+ ba_pca_shortest_entry:"First BA–PCA entry",ba_pca_path_boundary:"BA and PCA on one path",
+ ba_pca_shared_node:"PCA path entered at a shared BA node",flow_inlet_branch:"Flow inlet",
+ flow_outlet_branch:"Flow outlet",label_reference_branch:"Reference vessel connection",
+ portal_common_trunk:"Common PV route",portal_inlet:"Connection to PV",mpa_connected_trunk:"MPA at PA split",
+ mca_ica_exit:"ICA connection or MCA exit from a mixed junction",label_branch:"Label interval"};
+const ruleText=value=>ruleNames[value]||String(value||"").replaceAll("_"," ");
+function planeRule(placement){
+ const box=$("placementRule"), trace=placement?.rule_trace;
+ box.hidden=!trace;
+ if(!trace)return;
+ const choose=trace.path_selection,start=trace.start,position=trace.position,rows=[];
+ const pathTitle=pathName(choose.path_index)+" · label interval "+choose.label_interval_index;
+ rows.push(["Path selection",pathTitle+" · "+ruleText(choose.policy)]);
+ if(Number.isFinite(choose.selection_distance_mm))rows.push(["Route to entry",
+  fmt(choose.selection_distance_mm,2)+" mm from the inferior BA endpoint"+
+  (choose.reference_path_indices.length?" · Paths "+choose.reference_path_indices.join(", "):"")]);
+ const anchor=ruleText(start.connection||start.effective_anchor);
+ const anchorPoint=start.point_mm.map(n=>fmt(n,2)).join(", ");
+ rows.push(["Starting point",start.direction+" · "+anchor+(start.reference_labels.length?" · "+start.reference_labels.join(", "):"")
+  +" · Path "+start.path_index+" at "+fmt(start.path_arc_mm,2)+" mm · LR/AP/FH ("+anchorPoint+") mm"]);
+ if(start.condition)rows.push(["Case condition",start.condition.required.map((label,i)=>label+" "+(start.condition.available[i]?"present":"absent")).join(" · ")
+  +(start.condition.applied?" · connection rule":" · inlet rule")]);
+ if(start.fallback_reason)rows.push(["Fallback",ruleText(start.fallback_reason)]);
+ const length=fmt(position.interval_length_mm,2)+" mm";
+ let distance=fmt(position.distance_mm,2)+" mm";
+ if(Number.isFinite(position.fraction))distance=fmt(100*position.fraction,1)+"% of "+length+" = "+distance;
+ else if(position.midpoint_for_short_interval)distance+=" (midpoint of "+length+"; requested "+fmt(position.requested_offset_mm,2)+" mm)";
+ else distance+=" into "+length;
+ rows.push(["Position",distance+" · Path arc "+fmt(position.plane_path_arc_mm,2)+" mm"]);
+ $("placementFields").innerHTML=rows.map(([title,value])=>"<dt>"+escape(title)+"</dt><dd>"+escape(value)+"</dd>").join("");
+}
+function ruleOutcomes(){
+ const rules=data.planeRules||[],section=$("ruleOutcomes");
+ section.hidden=!rules.length;
+ $("ruleRows").innerHTML=rules.map(row=>{
+  const reasons=Object.entries(row.excluded||{}).map(([reason,count])=>ruleText(reason)+" ("+count+")").join(" · ")||ruleText(row.reason);
+  return "<details><summary>"+escape(row.label+" · "+row.placed+"/"+row.requested+" placed"+(reasons?" · "+reasons:""))+
+   "</summary><pre>"+escape(JSON.stringify({condition:row.condition,placements:row.placements,omitted:row.omitted},null,2))+"</pre></details>";
+ }).join("");
+}
+
+const placementReasons={
+ removed_by_group_component_filter:"Removed by the vessel-group connected-component filter",
+ removed_by_majority_vote:"Removed by temporal majority voting",
+ no_label_path:"No centerline through this vessel label",
+ no_branch_support:"The section has no support from the selected vessel branch",
+ no_label_section:"The section has no measurable area for this vessel label",
+ ambiguous_label_branch:"Multiple branches matched the placement rule",
+ fov_boundary_contact:"The section touches the field-of-view boundary beyond the allowed limit",
+ ba_pca_entry_unreachable:"No connected route from the BA to the PCA entry",
+ label_reference_not_found:"The reference vessel connection could not be found",
+ flow_inlet_branch_not_found:"No inlet branch matched the placement rule",
+ flow_direction_unavailable:"Flow direction could not be determined",
+ center_outside_label:"The proposed center lies outside this vessel label",
+ ambiguous_portal_confluence:"More than one portal confluence matched the rule",
+ duplicate_landmark_position:"The rule selected a position already used by another plane"
+};
+const placementReason=code=>placementReasons[code]||ruleText(code);
+function omittedPosition(row,item){
+ const trace=item.rule_trace||item.placement?.rule_trace;
+ const position=trace?.position;
+ const spec=row.placements?.find(placement=>placement.placement_index===item.placement_index)?.spec;
+ const anchor=ruleText(trace?.start?.effective_anchor||item.anchor||spec?.anchor);
+ const count=item.requested_plane_count;
+ let target="";
+ if(Number.isFinite(position?.fraction))target=fmt(100*position.fraction,1)+"% of vessel interval";
+ else if(Number.isFinite(position?.distance_mm))target=fmt(position.distance_mm,2)+" mm into vessel interval";
+ else if(spec?.fractions?.length)target=spec.fractions.map(n=>fmt(n*100,0)+"%").join(", ");
+ else if(Number.isFinite(spec?.offset_mm))target=fmt(spec.offset_mm,1)+" mm · "+ruleText(spec.position);
+ return [count>1?count+" positions":"",anchor,target].filter(Boolean).join(" · ");
+}
+function showMissingPlanes(){
+ const rules=data.planeRules||[],list=$("changes"),detail=$("changeDetail");
+ const missing=rules.filter(row=>row.requested>row.placed||["error","incomplete"].includes(row.status));
+ $("changeTitle").textContent="Missing planes";
+ $("changeCount").textContent=missing.length?missing.length+(missing.length===1?" vessel":" vessels"):"";
+ $("focusChange").hidden=true;
+ detail.hidden=!!missing.length;
+ detail.style.borderTop="0";detail.style.marginTop="0";detail.style.paddingTop="0";
+ detail.textContent=rules.length?"All expected planes were placed.":"No plane rule audit available.";
+ list.innerHTML=missing.map((row,i)=>{
+  const omitted=row.requested-row.placed;
+  return '<button type="button" class="change" aria-pressed="'+(i===0)+'"><span>'+escape(row.label)+
+   '</span><em>'+(omitted>0?omitted+" missing":"Count unavailable")+'</em></button>';
+ }).join("");
+ function show(row){
+  const known=row.requested>row.placed;
+  const count=known?row.placed+" of "+row.requested+" placed":row.placed+" placed · Expected count unavailable";
+  const configured=!known&&row.configured_per_path>0
+   ?'<p>Rule specifies '+row.configured_per_path+' per eligible path.</p>':"";
+  const omissions=(row.omitted||[]).filter(item=>item.reason);
+  const reasons=new Set(omissions.map(item=>item.reason));
+  const otherReasons=[...new Set([row.reason,...Object.keys(row.excluded||{}),...(row.failure_reasons||[])])]
+   .filter(reason=>reason&&!reasons.has(reason));
+  const entries=omissions.map(item=>[placementReason(item.reason),omittedPosition(row,item)]);
+  entries.push(...otherReasons.map(reason=>[placementReason(reason),""]));
+  if(!entries.length)entries.push(["No omission reason recorded",""]);
+  detail.innerHTML="<strong>"+escape(row.label)+" · "+escape(count)+"</strong>"+configured+
+   "<ul>"+entries.map(([reason,position])=>"<li>"+escape(reason)+
+    (position?"<br><small>"+escape(position)+"</small>":"")+"</li>").join("")+"</ul>";
+  detail.hidden=false;
+  detail.style.borderTop="";detail.style.marginTop="";detail.style.paddingTop="";
+ }
+ const buttons=[...list.querySelectorAll("button")];
+ buttons.forEach((button,i)=>button.onclick=()=>{
+  buttons.forEach((other,j)=>other.setAttribute("aria-pressed",j===i));
+  show(missing[i]);
+ });
+ if(missing.length)show(missing[0]);
+}
+
 function planeDetails(){
  $("phaseNumber").textContent=two(phase)+" / "+two(data.phaseCount-1);$("phase").value=phase;
  const p=data.planes[planeIndex];
  if(!p){$("planeInspector").hidden=true;$("toggleSlice").hidden=true;return;}
  const metrics=data.metrics,values=p.series.map(s=>s[phase]),metric=Math.max(0,$("measure").selectedIndex);
  $("planeTitle").textContent=p.name;
- $("planeName").textContent=p.pathId>=0?"Path "+p.pathId:"";
+ $("focusPlane").disabled=!p.p;
+ $("planeName").textContent=p.pathId>=0?pathName(p.pathId):"";
+ $("planeCoordinates").textContent=p.p?"LR / AP / FH · "+p.p.map(n=>fmt(n,1)).join(" / ")+" mm":"";
+ const sectionState=$("sectionState");
+ sectionState.hidden=!p.p;
+ sectionState.textContent=p.slices[phase]?.m?"Gold contour · measured lumen":"Measured contour unavailable at this phase";
+ planeRule(p.placement);
  const flagged=data.issues.find(q=>q.link.plane===p.index&&q.link.phase===phase);
- $("planeNote").hidden=!flagged&&p.validity==="Current";
+ $("planeNote").hidden=!flagged&&p.validity.startsWith("Current");
  $("planeNote").textContent=flagged?flagged.title:p.validity;
  document.querySelectorAll(".pick").forEach((button,k)=>button.setAttribute("aria-pressed",k===planeIndex));
  const card=i=>'<div><span class="small">'+metrics[i][0]+'</span><strong>'+fmt(values[i])+'</strong><span class="small">'+metrics[i][1]+'</span></div>';
@@ -413,7 +734,7 @@ function init(){
  surface=data.surface;
  data.planes.forEach(p=>{if(p.p&&p.normal)p.quad=projectPlane(p);});
  stages=[["Segment & BGC","Preprocessing"],["Mask cleanup","Preprocessing"],["Skeleton","Skeleton and graph"],
-  ...data.order.map(name=>[name,"Skeleton and graph"]),["Final centerlines","Centerlines and planes"],["Plane Placement","Centerlines and planes"]];
+  ...data.order.map(name=>[name,"Skeleton and graph"]),["Path extraction","Centerlines and planes"],["Final centerlines","Centerlines and planes"],["Plane Placement","Centerlines and planes"]];
 
  let last;
  stages.forEach(([name,section],i)=>{
@@ -439,8 +760,11 @@ function init(){
  let evidenceWasOpen;
  window.addEventListener("beforeprint",()=>{evidenceWasOpen=evidence.open;evidence.open=true;});
  window.addEventListener("afterprint",()=>{evidence.open=evidenceWasOpen;});
- issues();selectStage(0);planeDetails();
- bindView("before",()=>stageCamera,drawStage);bindView("after",()=>stageCamera,drawStage);bindView("scene",()=>sceneCamera,drawScene,pickPlane);
+ issues();ruleOutcomes();selectStage(0);planeDetails();
+ bindView("before",()=>stageCamera,drawStage,(x,y)=>pickStagePath(x,y,false));
+ bindView("after",()=>stageCamera,drawStage,(x,y)=>pickStagePath(x,y,true));
+ bindView("scene",()=>sceneCamera,drawScene,pickPlane);
+ $("decisionMode").onchange=e=>selectStage(stageIndex,0,e.target.value);
  $("resetSteps").onclick=()=>{stageCamera=camera();if(stages[stageIndex][0]==="Segment & BGC"){$("corrAxis").value="2";$("corrMode").value="slice";$("corrPhase").value="0";updateSlicePosition(true);}drawStage();};$("resetScene").onclick=()=>{sceneCamera=camera();drawScene();};
  $("focusChange").onclick=()=>{
   const points=stageRecords()[decisionIndex]?.points;if(!points?.length)return;
@@ -450,6 +774,8 @@ function init(){
   $("showChanges").checked=true;drawStage();
  };
  $("showChanges").onchange=drawStage;Object.values(layers).forEach(input=>input.onchange=drawScene);
+ $("focusPlane").onclick=focusPlane;
+ $("focusPlane").disabled=!data.planes[0]?.p;
  $("phase").max=data.phaseCount-1;$("phase").oninput=e=>setPhase(Number(e.target.value));
  $("play").onclick=()=>{
   if(timer){stop();return;}
@@ -472,6 +798,7 @@ function init(){
  };
  const resize=new ResizeObserver(()=>{if(current==="processing")scheduleStage();if(current==="review")scheduleScene();});
  ["before","after","scene"].forEach(id=>resize.observe($(id)));
+ if(window.location.hash==="#review")activePanel("review");
 }
 
 function meshArrays(row){
@@ -667,7 +994,8 @@ function drawScene(){
   absent.length?absent.join(", ")+" unavailable at this phase":"";
  if(loading.textContent!==status)loading.textContent=status;
  loading.hidden=!status;
- picks=paint($("scene"),sceneCamera,{mask:on("mask"),center:on("center"),planes:on("planes"),stream:on("streams"),
+ picks=paint($("scene"),sceneCamera,{mask:on("mask"),center:on("center"),planes:on("planes"),
+  stream:on("streams"),
   path:on("paths"),wss:on("wss"),tke:on("tke"),pick:true,empty:data.spatial?"":"Spatial evidence unavailable"});
  legendFor(selected);
 }
@@ -680,7 +1008,7 @@ const shaderVS=[
  "void main(){",
  " vec3 p=xyz-mid;",
  " float ca=rotation.x,sa=rotation.y,cb=rotation.z,sb=rotation.w;",
- " float u=p.y*ca+p.x*sa, t=p.x*ca-p.y*sa;",
+ " float u=p.x*ca+p.y*sa, t=p.y*ca-p.x*sa;",
  " float v=p.z*cb-t*sb, d=t*cb+p.z*sb, q=1.0-d/distance;",
  " gl_Position=vec4(view.x*u+view.z*q,view.y*v+view.w*q,-d/distance,q);",
  " gl_PointSize=pointSize; color=rgba;",
@@ -814,7 +1142,7 @@ function drawQuick(front,c,mode,w,h,dpi){
  gl.uniform3fv(u.mid,bounds.mid);
  gl.uniform1f(u.distance,bounds.distance);
  gl.uniform4f(u.rotation,Math.cos(c.yaw),Math.sin(c.yaw),Math.cos(c.pitch),Math.sin(c.pitch));
- const scale=Math.min(w/(bounds.extent*.91),h/(bounds.extent*1.10))*c.zoom;
+ const scale=viewScale(w,h,c);
  gl.uniform4f(u.view,2*scale/w,2*scale/h,2*c.x/w,-2*c.y/h);
  gl.uniform1f(u.pointSize,3.2*dpi);
  if(mode.mask){const geometry=mode.maskSurface||surface;glDraw(state,glMesh(state,geometry,()=>glMaskGeometry(geometry)),gl.TRIANGLES);}
@@ -850,7 +1178,17 @@ $("issueList").textContent="Loading case data…";$("issueList").classList.add("
 (async()=>{
  try{
   const stream=new Blob([bytes($("caseData").textContent.trim())]).stream().pipeThrough(new DecompressionStream("gzip"));
-  data=await new Response(stream).json();$("issueList").classList.remove("loading");init();
+  data=await new Response(stream).json();
+  const audit=$("processingAudit");
+  let recorded={};
+  if(audit){
+   try{
+    const auditStream=new Blob([bytes(audit.textContent.trim())]).stream().pipeThrough(new DecompressionStream("gzip"));
+    recorded=await new Response(auditStream).json();
+   }catch(error){console.warn("Path decision audit unavailable.",error);}
+  }
+  installPathAudit(recorded);
+  $("issueList").classList.remove("loading");init();
   document.body.dataset.autoflowReportReady="true";
  }catch(error){$("issueList").textContent="Case data could not be opened in this browser.";console.error(error);}
 })();

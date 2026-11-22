@@ -6,6 +6,8 @@ Pushes to `main` or `dev` publish the next patch version after Linux/Windows reg
 
 ## Unreleased
 
+The shared plane plan disables automatic measurements for LTS, RTS, SSS and StrS. Enable the labels in a custom plan to place their measurement planes.
+
 Automatic basic metrics use a square-root rule based on the number of plane-phase evaluations, with a serial threshold for small workloads. **Basic Metrics → Maximum processes** overrides the default limit of the available logical CPU count. Skeleton generation keeps each phase of the 1 mm group masks contiguous for component filtering.
 
 Skeleton generation uses separate passes for configured systemic branches. Older workspaces open normally, and rebuilding the skeleton and graph applies the current method. The **Contact surface** option has been removed from the GUI, CLI and API. Dynamic 1 mm label resampling writes each phase contiguously to reduce skeleton preparation time.
@@ -20,7 +22,7 @@ Planes use label-based names such as `AAO 1`. In the GUI, new planes use the lab
 
 The GUI's **Preprocessing** stage combines segmentation and background correction. **Segment & BGC** fills missing results with the Dataset7020 joint checkpoint. Its context menu opens segmentation editing, small-island cleanup and correction regeneration. For DV, set **Unwrap Phase** to Off, LV, HV or Both before reconstruction. See [GUI workflow](gui.md).
 
-LPCA planes use the anterior-most eligible local BA–LPCA transition. RPCA planes use the medial BA entry with a superior tie-breaker. If the BA entry cannot be resolved, each PCA uses its unique upstream flow-entry path. Placement uses 10% of the continuous PCA interval from the selected entry. MCA planes use a sustained outward MCA arm when the ICA connection leads into a mixed ACA/PCA junction.
+LPCA planes use the anterior-most eligible BA–LPCA transition on a physical fork arm. The entry must lie within eight working voxel lengths of the fork and the continuous LPCA interval must be at least two working voxel lengths long. RPCA planes use the medial BA entry with a superior tie-breaker. If the BA entry cannot be resolved, each PCA uses its unique upstream flow-entry path. Placement uses 10% of the continuous PCA interval from the selected entry. MCA planes use a sustained outward MCA arm when the ICA connection leads into a mixed ACA/PCA junction.
 
 Graph generation supports whole-path loop cleanup immediately after Flow-C. The default `skeleton.json` settings apply a strict C < 0.60 upper bound, allow direct label contacts to disappear, and exclude PCA, MCA, ACA and BA. See [Graph and paths](../features/graph-paths.md) for the run order and the configuration keys.
 

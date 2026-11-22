@@ -192,12 +192,15 @@ class SliceViewBox(pg.ViewBox):
     contourStrokeStarted = QtCore.Signal(str, float, float)
     contourStrokeMoved = QtCore.Signal(str, float, float)
     contourStrokeFinished = QtCore.Signal(str)
+    contourPointClicked = QtCore.Signal(float, float, bool)
+    contourAnchorDragged = QtCore.Signal(float, float, float, float, bool, bool)
 
     def __init__(self, plane: str):
         super().__init__(enableMenu=False)
         self.plane = str(plane)
         self.editable = False
         self.contour_editable = False
+        self.contour_mode = 'freehand'
         self.plane_rotation_enabled = False
         self.plane_translation_enabled = False
         self._translating_plane = False
@@ -238,8 +241,21 @@ class SliceViewBox(pg.ViewBox):
         )
         return h, v
 
+    def contour_point(self, scene_position):
+        point = self.mapSceneToView(scene_position)
+        coords = (np.asarray([point.x(), point.y()]) - self._sample_origin) / self.spacing
+        if np.all(coords >= -0.5) and np.all(coords < np.asarray(self._image_shape) - 0.5):
+            return point
+        return None
+
     def mouseClickEvent(self, event):
         if self.contour_editable and event.button() == QtCore.Qt.MouseButton.LeftButton:
+            if self.contour_mode != "freehand":
+                point = self.contour_point(event.scenePos())
+                if point is not None:
+                    self.contourPointClicked.emit(point.x(), point.y(), event.double())
+                event.accept()
+                return
             point = self.mapSceneToView(event.scenePos())
             self.contourStrokeStarted.emit(self.plane, float(point.x()), float(point.y()))
             self.contourStrokeFinished.emit(self.plane)
@@ -332,11 +348,20 @@ class SliceViewBox(pg.ViewBox):
             and event.button() == QtCore.Qt.MouseButton.LeftButton
             and not (event.modifiers() & QtCore.Qt.KeyboardModifier.ShiftModifier)
         ):
-            point = self.mapSceneToView(event.scenePos())
+            if self.contour_mode != "freehand":
+                if self.contour_mode == "spline":
+                    start = self.mapSceneToView(event.buttonDownScenePos())
+                    point = self.contour_point(event.scenePos())
+                    if point is not None:
+                        self.contourAnchorDragged.emit(start.x(), start.y(), point.x(), point.y(),
+                                                       event.isStart(), event.isFinish())
+                event.accept()
+                return
             if event.isStart():
-                self.contourStrokeStarted.emit(self.plane, float(point.x()), float(point.y()))
-            else:
-                self.contourStrokeMoved.emit(self.plane, float(point.x()), float(point.y()))
+                start = self.mapSceneToView(event.buttonDownScenePos())
+                self.contourStrokeStarted.emit(self.plane, float(start.x()), float(start.y()))
+            point = self.mapSceneToView(event.scenePos())
+            self.contourStrokeMoved.emit(self.plane, float(point.x()), float(point.y()))
             if event.isFinish():
                 self.contourStrokeFinished.emit(self.plane)
             event.accept()
@@ -413,11 +438,20 @@ class SliceViewBox(pg.ViewBox):
         event.accept()
 
     def mouseDoubleClickEvent(self, event):
+        if (self.contour_editable and self.contour_mode != "freehand"
+                and event.button() == QtCore.Qt.MouseButton.LeftButton):
+            point = self.contour_point(event.scenePos())
+            if point is not None:
+                self.contourPointClicked.emit(point.x(), point.y(), True)
+            event.accept()
+            return
         self.viewDoubleClicked.emit(self.plane)
         event.accept()
 
 
 class SliceView(QtWidgets.QFrame):
+    contourPointHovered = QtCore.Signal(float, float)
+    contourAnchorUndoRequested = QtCore.Signal()
     cursorRequested = QtCore.Signal(str, int, int)
     hoverMoved = QtCore.Signal(str, int, int)
     strokeStarted = QtCore.Signal(str, int, int, bool)
@@ -430,6 +464,8 @@ class SliceView(QtWidgets.QFrame):
     contourStrokeStarted = QtCore.Signal(str, float, float)
     contourStrokeMoved = QtCore.Signal(str, float, float)
     contourStrokeFinished = QtCore.Signal(str)
+    contourPointClicked = QtCore.Signal(float, float, bool)
+    contourAnchorDragged = QtCore.Signal(float, float, float, float, bool, bool)
 
     def __init__(self, plane: str, parent=None):
         super().__init__(parent)
@@ -473,6 +509,8 @@ class SliceView(QtWidgets.QFrame):
 
         self.view_box = SliceViewBox(self.spec.name)
         self.plot = pg.PlotWidget(viewBox=self.view_box, background="#050809")
+        self.plot.installEventFilter(self)
+        self.plot.viewport().installEventFilter(self)
         self.plot.setMenuEnabled(False)
         self.plot.hideAxis("left")
         self.plot.hideAxis("bottom")
@@ -503,13 +541,15 @@ class SliceView(QtWidgets.QFrame):
         self.segmentation_boundaries = []
         self.contour_items = []
         self.draft_stroke_item = pg.PlotCurveItem(pen=pg.mkPen("#ffd43b", width=2.0))
-        self.preview_contour_item = pg.PlotCurveItem(pen=pg.mkPen("#7CFC00", width=2.0))
         self.draft_stroke_item.setZValue(45)
-        self.preview_contour_item.setZValue(44)
         self.draft_stroke_item.hide()
-        self.preview_contour_item.hide()
-        self.view_box.addItem(self.draft_stroke_item)
-        self.view_box.addItem(self.preview_contour_item)
+        self.view_box.addItem(self.draft_stroke_item, ignoreBounds=True)
+        self.contour_anchor_item = pg.ScatterPlotItem(size=7, pen=pg.mkPen("#121820"), brush=pg.mkBrush("#ffd43b"))
+        self.contour_anchor_item.mouseClickEvent = lambda event: event.ignore()
+        self.contour_anchor_item.setAcceptedMouseButtons(QtCore.Qt.MouseButton.NoButton)
+        self.contour_anchor_item.setZValue(46)
+        self.contour_anchor_item.hide()
+        self.view_box.addItem(self.contour_anchor_item, ignoreBounds=True)
 
         self.vertical_line = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#ff5f5f", width=1.0))
         self.horizontal_line = pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen("#58d178", width=1.0))
@@ -566,6 +606,8 @@ class SliceView(QtWidgets.QFrame):
         self.view_box.contourStrokeStarted.connect(self.contourStrokeStarted)
         self.view_box.contourStrokeMoved.connect(self.contourStrokeMoved)
         self.view_box.contourStrokeFinished.connect(self.contourStrokeFinished)
+        self.view_box.contourPointClicked.connect(self.contourPointClicked)
+        self.view_box.contourAnchorDragged.connect(self.contourAnchorDragged)
         self.plot.scene().sigMouseMoved.connect(self._scene_mouse_moved)
         self.view_box.sigRangeChanged.connect(self._update_orientation_positions)
         self.view_box.sigResized.connect(self._update_orientation_positions)
@@ -741,32 +783,45 @@ class SliceView(QtWidgets.QFrame):
             self.view_box.addItem(item)
             self.contour_items.append(item)
 
-    def set_contour_editing(self, enabled):
+    def eventFilter(self, watched, event):
+        if (event.type() in (QtCore.QEvent.Type.ShortcutOverride, QtCore.QEvent.Type.KeyPress)
+                and self.view_box.contour_editable and self.view_box.contour_mode != "freehand"
+                and event.key() == QtCore.Qt.Key.Key_Backspace):
+            if event.type() == QtCore.QEvent.Type.KeyPress:
+                self.contourAnchorUndoRequested.emit()
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
+
+    def set_contour_editing(self, enabled, mode="freehand"):
         self.view_box.contour_editable = bool(enabled)
+        self.view_box.contour_mode = mode
         if not enabled:
             self.clear_contour_draft()
 
-    def set_contour_draft(self, stroke, preview=None):
+    def contour_image(self):
+        image = self.image_item.image
+        if image is None or image.ndim != 2 or min(image.shape) < 2:
+            return None
+        return image.T, self._sample_origin, self._spacing
+
+    def set_contour_anchors(self, anchors):
+        points = np.asarray(anchors, dtype=float).reshape(-1, 2)
+        self.contour_anchor_item.setData(points[:, 0], points[:, 1])
+        self.contour_anchor_item.setVisible(bool(len(points)))
+
+    def set_contour_draft(self, stroke):
         stroke = np.asarray(stroke, dtype=float).reshape(-1, 2)
         if len(stroke) >= 2:
             self.draft_stroke_item.setData(stroke[:, 0], stroke[:, 1])
             self.draft_stroke_item.show()
         else:
             self.draft_stroke_item.hide()
-        if preview is not None:
-            preview = np.asarray(preview, dtype=float).reshape(-1, 2)
-            if len(preview) >= 3:
-                closed = np.vstack((preview, preview[0]))
-                self.preview_contour_item.setData(closed[:, 0], closed[:, 1])
-                self.preview_contour_item.show()
-                return
-        self.preview_contour_item.hide()
 
     def clear_contour_draft(self):
         self.draft_stroke_item.clear()
-        self.preview_contour_item.clear()
         self.draft_stroke_item.hide()
-        self.preview_contour_item.hide()
+        self.contour_anchor_item.hide()
 
     def clear_contours(self):
         for item in self.contour_items:
@@ -849,6 +904,10 @@ class SliceView(QtWidgets.QFrame):
             return
         self._hover_voxel = voxel
         self.hoverMoved.emit(self.spec.name, voxel[0], voxel[1])
+        if self.view_box.contour_editable and self.view_box.contour_mode == "livewire":
+            point = self.view_box.contour_point(scene_position)
+            if point is not None:
+                self.contourPointHovered.emit(point.x(), point.y())
         if self.view_box.editable:
             self._brush_visible = True
             self._update_brush_item()

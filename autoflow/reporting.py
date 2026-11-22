@@ -30,16 +30,19 @@ def print_metrics_summary(table_rows):
     for row in table_rows:
         pidx = row.get("plane_index", "?")
         path = row.get("path_index", "?")
-        nf = row.get("netflow_mL_beat", 0.0)
-        pv_ = row.get("peakv_cm_s", 0.0)
+        nf = row.get("netflow_mL_beat")
+        pv_ = row.get("peakv_cm_s")
         if "meanv_signed_cm_s" in row:
             mv = row["meanv_signed_cm_s"]
         else:
-            mv = row.get("meanv_cm_s", 0.0)
-        refl = row.get("reflux_fraction", 0.0)
+            mv = row.get("meanv_cm_s")
+        refl = row.get("reflux_fraction")
         ic = row.get("path_ic", 1.0)
         ic_text = "undef" if ic is None else f"{float(ic):.3f}"
-        print(f"  {pidx:>6} {path:>5} {nf:>18.4f} " f"{pv_:>20.3f} {mv:>20.3f} {refl:>7.3f} {ic_text:>6}")
+        columns = [(nf, 18, 4), (pv_, 20, 3), (mv, 20, 3), (refl, 7, 3)]
+        metrics = " ".join(f"{value:>{width}.{digits}f}" if value is not None else f"{'undef':>{width}}"
+                           for value, width, digits in columns)
+        print(f"  {pidx:>6} {path:>5} {metrics} {ic_text:>6}")
 
 
 def _format_path_group(v):

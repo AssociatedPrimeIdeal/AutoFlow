@@ -1,6 +1,5 @@
-'''Portable, offline batch overview built from the canonical case results.'''
-from collections import Counter
-from datetime import datetime, timezone
+'''Portable, offline batch review built from the canonical case results.'''
+from hashlib import sha256
 from html import escape
 import math
 import os
@@ -8,109 +7,328 @@ from pathlib import Path
 import tempfile
 from urllib.parse import quote
 
-_STYLE = '''*{box-sizing:border-box}body{font:15px/1.5 system-ui,sans-serif;color:#243447;background:#f3f6f8;margin:0}main{max-width:1440px;margin:auto;padding:28px}h1{margin:0 0 8px;font-size:28px}p{margin:8px 0 18px}.muted{color:#5b6d7d}.cards{display:flex;gap:12px;flex-wrap:wrap;margin:22px 0}.card{background:white;padding:16px 24px;border-radius:8px;border:1px solid #d8e2e9}.card b{display:block;font-size:26px}.controls{display:flex;gap:18px;align-items:end;flex-wrap:wrap;margin:20px 0}label{display:flex;flex-direction:column;gap:5px}input,select{font:inherit;padding:8px;border:1px solid #98aabb;border-radius:5px}input{min-width:280px}button{font:inherit;border:0;background:none;color:inherit;cursor:pointer;text-align:left;padding:4px}button:focus-visible,a:focus-visible{outline:3px solid #147d96;outline-offset:3px}.table{overflow:auto;border-radius:8px;border:1px solid #d8e2e9}table{border-collapse:collapse;width:100%;background:white}th,td{padding:12px;border-bottom:1px solid #e2e9ee;text-align:left;vertical-align:top}th{background:#e9f0f5;white-space:nowrap}td.case{min-width:190px;overflow-wrap:anywhere}td.error{min-width:160px;max-width:420px;overflow-wrap:anywhere}.badge{display:inline-block;padding:3px 8px;border-radius:4px;background:#e9eef3;white-space:nowrap}.ok{color:#125d40;background:#def4e8}.partial{color:#855000;background:#fff0ce}.error,.failed,.timeout{color:#9b2432}.badge.error,.badge.failed,.badge.timeout{background:#ffe5e8}a{color:#076d87;text-underline-offset:3px}.links a{display:block;margin-bottom:5px}.small{font-size:13px}tr[hidden]{display:none}.notice{padding:12px 16px;border-left:4px solid #ad7800;background:#fff2d5}footer{margin:24px 0;color:#5b6d7d;font-size:13px}@media(max-width:700px){main{padding:16px}.controls,input{width:100%}}'''
-_SCRIPT = '''const body=document.querySelector('tbody');const rows=[...body.rows];const search=document.getElementById('search');const status=document.getElementById('status');function filter(){const query=search.value.trim().toLocaleLowerCase();let count=0;for(const row of rows){const match=(!status.value||row.dataset.status===status.value)&&row.textContent.toLocaleLowerCase().includes(query);row.hidden=!match;if(match)count++;}document.getElementById('visible').textContent=count+' / '+rows.length+' cases shown';}search.addEventListener('input',filter);status.addEventListener('change',filter);for(const button of document.querySelectorAll('th button')){button.addEventListener('click',()=>{const key=button.dataset.key;const ascending=button.dataset.direction!=='ascending';for(const peer of document.querySelectorAll('th button')){delete peer.dataset.direction;peer.parentElement.removeAttribute('aria-sort');}button.dataset.direction=ascending?'ascending':'descending';button.parentElement.setAttribute('aria-sort',button.dataset.direction);rows.sort((a,b)=>{let comparison;if(key==='seconds'){const x=Number(a.dataset.seconds),y=Number(b.dataset.seconds);if(!Number.isFinite(x))return Number.isFinite(y)?1:0;if(!Number.isFinite(y))return -1;comparison=x-y;}else comparison=(a.dataset[key]||'').localeCompare(b.dataset[key]||'',undefined,{numeric:true,sensitivity:'base'});return ascending?comparison:-comparison;});for(const row of rows)body.appendChild(row);});}filter();'''
+from .report_brand import penguin_uri
+
+
+_STYLE = ''':root{color-scheme:light;font:14px/1.45 system-ui,sans-serif;color:#192e41;background:#f4f7fa}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0}a{color:#145eab}button,input,select{font:inherit}
+:focus-visible{outline:2px solid #267dcc;outline-offset:2px}
+.layout{display:grid;grid-template-columns:minmax(235px,280px) minmax(0,1fr);min-height:100dvh}
+aside{display:flex;flex-direction:column;min-height:0;height:100dvh;position:sticky;top:0;background:#fff;border-right:1px solid #dce5ee}
+.sidebar-header{padding:18px 16px 12px;border-bottom:1px solid #e1e9f0}
+h1{font-size:21px;letter-spacing:-.025em;margin:0 0 12px;display:flex;align-items:center;gap:8px}.brand-icon{width:30px;height:30px;object-fit:contain}.filters{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+label{display:grid;gap:3px;min-width:0;color:#53687a;font-size:12px;font-weight:650}
+.search,.review-filter{grid-column:1/-1}input,select{min-width:0;width:100%;border:1px solid #bfcfdc;background:white;color:#192e41;border-radius:6px;padding:7px 8px}
+#visible{display:block;margin:9px 0 0;font-size:12px;color:#53687a}
+#cases{list-style:none;padding:6px;margin:0;overflow:auto;scrollbar-width:thin}
+#cases li{margin:1px 0;border-radius:7px;padding:0}
+#cases a.case,#cases button.case{display:block;width:100%;padding:9px 10px;border:1px solid transparent;border-radius:7px;background:white;text-align:left;text-decoration:none;color:#192e41;cursor:pointer}
+#cases .case:hover{background:#f1f6fb}#cases .case[aria-current=true]{background:#e7f2fe;border-color:#bdd9f5;color:#145895}
+.name{font-weight:650;overflow-wrap:anywhere;display:block}.meta{display:block;color:#53687a;font-size:12px;margin-top:3px}
+.review-badge,.plane-change-badge{display:inline-block;margin-top:4px;padding:0 6px;border-radius:4px;font-size:12px;font-weight:650}
+.plane-change-badge{margin-left:4px;background:#fff0d2;color:#6e4500}
+.review-badge[data-decision=pass],.review-actions button[data-decision=pass][aria-pressed=true]{background:#e4f4eb;color:#21603d;border-color:#a8d5bc}
+.review-badge[data-decision=fail],.review-actions button[data-decision=fail][aria-pressed=true]{background:#fbeae8;color:#942e31;border-color:#e7b4b0}
+.case-review{padding:7px 10px 10px;border:1px solid #dce5ee;border-top:0;border-radius:0 0 7px 7px}
+.review-actions{display:flex;gap:6px}.review-actions button{cursor:pointer;border:1px solid #cbd9e7;border-radius:5px;background:#fff;color:#192e41;padding:4px 9px;font-size:12px}
+#review-comment-label{margin-top:7px}#review-comment{width:100%;min-height:50px;resize:vertical;padding:6px;border:1px solid #bfcfdc;border-radius:5px;color:#192e41;font:inherit;font-size:13px}
+#review-storage-note{margin:6px 0 0;font-size:12px;color:#862b33}
+.side-foot{margin-top:auto;padding:9px 16px;border-top:1px solid #e1e9f0;font-size:12px}
+.viewer{min-width:0;display:flex;flex-direction:column;height:100dvh}
+.viewer-header{background:#fff;display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid #dce5ee}
+.viewer-header strong{overflow-wrap:anywhere}.viewer-header a{white-space:nowrap}
+.case-nav{display:flex;align-items:center;gap:6px}.case-nav button{border:1px solid #cbd9e7;border-radius:5px;background:white;color:#192e41;padding:2px 8px;cursor:pointer}.case-nav button:disabled{opacity:.4;cursor:default}iframe{border:0;display:block;width:100%;flex:1;min-height:0}
+#empty{padding:36px 24px;max-width:760px}#empty p{color:#53687a;overflow-wrap:anywhere;white-space:pre-wrap}
+@media(max-width:720px){.layout{grid-template-columns:1fr}aside{height:36dvh;position:static;border-right:0;border-bottom:1px solid #dce5ee}.sidebar-header{padding:10px 12px 7px}h1{margin-bottom:6px}.viewer{height:64dvh}.side-foot{display:none}}'''
+_SCRIPT = '''const cases=[...document.querySelectorAll('#cases li')];
+const search=document.getElementById('search'),anatomy=document.getElementById('anatomy'),center=document.getElementById('center');
+const reviewFilter=document.getElementById('review-filter');
+const frame=document.getElementById('report'),empty=document.getElementById('empty'),standalone=document.getElementById('standalone');
+const title=document.getElementById('selected-case'),links=document.getElementById('case-links');
+const previous=document.getElementById('previous-case'),next=document.getElementById('next-case');
+let selected=null;
+const reviewPanel=document.getElementById('case-review'),reviewActions=reviewPanel.querySelectorAll('[data-decision]');
+const commentLabel=document.getElementById('review-comment-label'),comment=document.getElementById('review-comment');
+const storageNote=document.getElementById('review-storage-note');
+const reviewPrefix='autoflow.batch-case-review.v1:'+location.pathname+':';
+let persistent=true;
+function storedReview(item){
+ if(persistent){
+  try{
+   const value=JSON.parse(localStorage.getItem(reviewPrefix+item.dataset.reviewKey));
+   return {
+    decision:['pass','fail'].includes(value?.decision)?value.decision:'',
+    comment:typeof value?.comment==='string'?value.comment:'',
+    planeRevision:typeof value?.planeRevision==='string'?value.planeRevision:''
+   };
+  }catch(error){
+   if(!(error instanceof SyntaxError))persistent=false;
+  }
+ }
+ return {decision:'',comment:'',planeRevision:''};
+}
+const reviews=new Map(cases.map(item=>[item,storedReview(item)]));
+function updateBadge(item){
+ const review=reviews.get(item),decision=review.decision,badge=item.querySelector('.review-badge');
+ const revision=item.dataset.planeRevision;
+ item.querySelector('.plane-change-badge').hidden=decision!=='pass'||!revision||review.planeRevision===revision;
+ badge.hidden=!decision;
+ badge.dataset.decision=decision;
+ badge.textContent=decision==='pass'?'Pass':decision==='fail'?'Not passed':'';
+}
+function showReview(item){
+ reviewPanel.hidden=!item;
+ if(!item)return;
+ if(reviewPanel.parentNode!==item)item.append(reviewPanel);
+ const review=reviews.get(item);
+ reviewActions.forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.decision===review.decision)));
+ commentLabel.hidden=review.decision!=='fail';
+ comment.value=review.comment;
+ storageNote.hidden=persistent;
+}
+function saveReview(item,review){
+ reviews.set(item,review);
+ if(persistent){
+  try{
+   localStorage.setItem(reviewPrefix+item.dataset.reviewKey,JSON.stringify(review));
+  }catch(error){
+   persistent=false;
+  }
+ }
+ storageNote.hidden=persistent;
+ updateBadge(item);
+}
+cases.forEach(updateBadge);
+reviewActions.forEach(button=>button.onclick=()=>{
+ if(!selected)return;
+ const review=reviews.get(selected),requested=button.dataset.decision;
+ const revision=selected.dataset.planeRevision;
+ const rechecking=requested==='pass'&&revision&&review.planeRevision!==revision;
+ const decision=review.decision===requested&&!rechecking?'':requested;
+ saveReview(selected,{...review,decision,planeRevision:decision==='pass'?revision:review.planeRevision});
+ showReview(selected);
+ filter();
+});
+comment.addEventListener('input',()=>{
+ if(selected)saveReview(selected,{...reviews.get(selected),comment:comment.value});
+});
+const visibleCases=()=>cases.filter(item=>!item.hidden);
+function adjacent(direction){
+ const visible=visibleCases(),index=visible.indexOf(selected);
+ return index<0?visible[direction>0?0:visible.length-1]:visible[index+direction];
+}
+function updateNavigation(){
+ previous.disabled=!adjacent(-1);
+ next.disabled=!adjacent(1);
+}
+function moveCase(direction){
+ const item=adjacent(direction);
+ if(!item)return;
+ selectCase(item);
+ item.querySelector('.case').focus({preventScroll:true});
+}
+function selectCase(item){
+ selected=item||null;
+ for(const row of cases)row.querySelector('.case').removeAttribute('aria-current');
+ if(item)item.querySelector('.case').setAttribute('aria-current','true');
+ title.textContent=item?.dataset.case||'Select a case';
+ const report=item?.querySelector('a.case');
+ frame.hidden=!report;
+ standalone.hidden=!report;
+ empty.hidden=!!report;
+ links.replaceChildren();
+ if(report){
+  const url=new URL(report.href);
+  url.hash='review';
+  if(frame.src!==url.href)frame.src=url.href;
+  frame.title=item.dataset.case+' QC report';
+  standalone.href=url.href;
+ }else{
+  frame.removeAttribute('src');
+  document.getElementById('empty-heading').textContent=item?'Case report unavailable':'Select a case';
+  document.getElementById('case-note').textContent=item?.dataset.detail||'';
+  for(const link of item?.querySelectorAll('.case-outputs a')||[])links.append(link.cloneNode(true),' ');
+ }
+ showReview(item);
+ if(item)item.scrollIntoView({block:'nearest'});
+ updateNavigation();
+}
+function filter(){
+ const tokens=search.value.toLocaleLowerCase().trim().split(/\\s+/).filter(Boolean);
+ let visible=0;
+ for(const item of cases){
+  const value=(item.dataset.case+' '+item.dataset.anatomy+' '+item.dataset.center+' '+item.dataset.detail).toLocaleLowerCase();
+  const noPass=reviews.get(item).decision!=='pass',pathChanged=item.dataset.planePathChanged==='true';
+  const reviewMatch={'':true,'no-pass':noPass,'path-changed':pathChanged,'either':noPass||pathChanged}[reviewFilter.value];
+  const match=reviewMatch&&(!anatomy.value||anatomy.value===item.dataset.anatomy)&&(!center.value||center.value===item.dataset.center)&&tokens.every(token=>value.includes(token));
+  item.hidden=!match;
+  if(match)visible++;
+ }
+ document.getElementById('visible').textContent=visible+' / '+cases.length+' cases';
+ if(!selected||selected.hidden){
+  const remaining=visibleCases(), previousIndex=cases.indexOf(selected);
+  selectCase(remaining.find(item=>cases.indexOf(item)>previousIndex)||remaining[0]);
+ }else updateNavigation();
+}
+search.addEventListener('input',filter);
+anatomy.addEventListener('change',filter);
+center.addEventListener('change',filter);
+reviewFilter.addEventListener('change',filter);
+for(const item of cases)item.querySelector('.case').addEventListener('click',event=>{
+ if(event.ctrlKey||event.metaKey||event.shiftKey||event.altKey)return;
+ event.preventDefault();
+ selectCase(item);
+});
+previous.onclick=()=>moveCase(-1);
+next.onclick=()=>moveCase(1);
+document.addEventListener('keydown',event=>{
+ if(event.defaultPrevented||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||
+    event.target.closest?.('input,select,textarea,[contenteditable=true]'))return;
+ if(event.key==='ArrowUp'||event.key==='ArrowDown'){
+  event.preventDefault();
+  moveCase(event.key==='ArrowUp'?-1:1);
+ }
+});
+window.addEventListener('message',event=>{
+ if(event.source!==frame.contentWindow||event.data?.type!=='autoflow-case-step')return;
+ const direction=event.data.direction;
+ if(direction===-1||direction===1)moveCase(direction);
+});
+selectCase(cases.find(item=>item.querySelector('a.case'))||cases[0]);
+filter();'''
 
 
 def _mapping(value):
     return value if isinstance(value, dict) else {}
 
 
-def _local_link(value, root, label):
+def _local_url(value, root):
     if not value:
         return ''
     path = Path(str(value))
-    # Canonical case summaries can contain either report-root-relative paths
-    # or the caller's relative output directory (for example results/case).
-    # Resolve both interpretations, but only link existing files inside root.
     candidates = [path] if path.is_absolute() else [root / path, Path.cwd() / path]
     for candidate in candidates:
         try:
             resolved = candidate.resolve()
             relative = resolved.relative_to(root)
-            if not resolved.is_file():
-                continue
+            if resolved.is_file():
+                return quote(relative.as_posix(), safe='/')
         except (ValueError, OSError, RuntimeError):
-            # A malformed path or symlink loop must not suppress other cases.
             continue
-        url = quote(relative.as_posix(), safe='/')
-        return '<a href="' + escape(url, quote=True) + '">' + escape(label) + '</a>'
     return ''
 
 
-def render_batch_report_html(results, output_dir):
-    '''Render every supplied case, keeping execution and QC status separate.
+def _local_link(value, root, label):
+    url = _local_url(value, root)
+    return f'<a href="{escape(url, quote=True)}">{escape(label)}</a>' if url else ''
 
-    Only existing files below the report directory are linked. Relative links,
-    inline CSS/JavaScript, and complete static rows work after moving the folder;
-    JavaScript is optional for reading, and used only for sorting/filtering.
-    '''
+
+def _case_details(row, summary):
+    qc = _mapping(summary.get('quality_report'))
+    status = str(row.get('status') or 'unknown')
+    counts = _mapping(qc.get('status_counts'))
+    qc_text = ', '.join(f'{counts[key]} {label}' for key, label in
+                        [('fail', 'error'), ('warn', 'warning'), ('not_run', 'not evaluated'), ('pass', 'pass')]
+                        if key in counts)
+    try:
+        seconds = float(summary.get('total_time_sec'))
+        elapsed = f'{seconds:.2f} s' if math.isfinite(seconds) and seconds >= 0 else 'Not recorded'
+    except (TypeError, ValueError, OverflowError):
+        elapsed = 'Not recorded'
+    lines = [f'Execution {status} · {elapsed}',
+             'QC ' + str(qc.get('overall_status') or 'not evaluated') + (f' · {qc_text}' if qc_text else '')]
+    lines.extend(str(value) for value in (row.get('error'), summary.get('analysis_report_error')) if value)
+    lines.extend(f'{key}: {value}' for key, value in _mapping(summary.get('video_errors')).items())
+    return '\n'.join(lines)
+
+
+def _case_item(row, root):
+    summary = _mapping(row.get('summary'))
+    file = Path(str(row.get('file') or 'Unknown case'))
+    name = str(row.get('case') or summary.get('input_display_name') or file.name)
+    parts = (file.stem if row.get('file') else name).split('_')
+    has_prefix = len(parts) > 1 and parts[1].lower().startswith('center') and parts[1][6:].isdigit()
+    anatomy = str(row.get('anatomy') or summary.get('anatomy') or (parts[0] if has_prefix else ''))
+    center = str(row.get('center') or summary.get('center') or (parts[1] if has_prefix else ''))
+    status = str(row.get('status') or 'unknown')
+    metas = [value for value in (anatomy, center) if value]
+    if summary.get('n_planes') is not None:
+        metas.append(f"{summary['n_planes']} planes")
+    if status != 'ok':
+        metas.append(status.capitalize())
+    content = f'<span class="name">{escape(name)}</span>'
+    if metas:
+        content += f'<span class="meta">{escape(" · ".join(metas))}</span>'
+    content += '<span class="review-badge" hidden></span><span class="plane-change-badge" hidden>Planes changed</span>'
+    path_change = _mapping(row.get('plane_path_change'))
+    path_changed = path_change.get('changed') is True
+    if path_changed:
+        labels = ", ".join(str(label) for label in path_change.get("labels", []))
+        tip = f' title="{escape(labels, quote=True)}"' if labels else ""
+        content += f'<span class="plane-change-badge"{tip}>Plane path changed</span>'
+    report = _local_url(summary.get('analysis_report_file'), root)
+    if report:
+        control = f'<a class="case" href="{escape(report, quote=True)}">{content}</a>'
+    else:
+        control = f'<button type="button" class="case">{content}</button>'
+    details = _case_details(row, summary)
+    review_key = sha256(f"{row.get('file') or ''}\n{name}".encode()).hexdigest()
+    attrs = {'case': name, 'anatomy': anatomy, 'center': center, 'status': status, 'detail': details,
+             'review-key': review_key, 'plane-revision': str(row.get('plane_revision') or ''),
+             'plane-path-changed': 'true' if path_changed else 'false'}
+    packed = ' '.join(f'data-{key}="{escape(value, quote=True)}"' for key, value in attrs.items())
+    links = _local_link(summary.get('quality_report_file'), root, 'QC data')
+    if summary.get('output_dir'):
+        links += _local_link(Path(str(summary['output_dir'])) / 'summary.json', root, 'Summary data')
+    return f'<li {packed}>{control}<span class="case-outputs" hidden>{links}</span></li>', anatomy, center
+
+
+def render_batch_report_html(results, output_dir):
+    """Display one case report at a time, with offline relative links."""
     root = Path(output_dir).resolve()
-    records = list(results)
-    counts = Counter(str(_mapping(row).get('status', 'unknown')) for row in records)
-    rows = []
-    for row in records:
-        row = _mapping(row)
-        summary = _mapping(row.get('summary'))
-        qc = _mapping(summary.get('quality_report'))
-        status = str(row.get('status', 'unknown'))
-        name = str(row.get('case') or summary.get('input_display_name') or Path(str(row.get('file', 'Unknown case'))).name)
-        output_status = str(summary.get('output_status') or 'not evaluated')
-        errors = [str(row['error'])] if row.get('error') else []
-        if summary.get('analysis_report_error'):
-            errors.append(str(summary['analysis_report_error']))
-        for key, value in _mapping(summary.get('video_errors')).items():
-            errors.append(str(key) + ': ' + str(value))
-        qc_status = str(qc.get('overall_status') or 'not evaluated')
-        qc_counts = _mapping(qc.get('status_counts'))
-        qc_text = ', '.join(str(qc_counts[key]) + ' ' + label for key, label in
-                            [('fail', 'error'), ('warn', 'warning'), ('not_run', 'not evaluated'), ('pass', 'pass')]
-                            if key in qc_counts)
-        try:
-            seconds = float(summary.get('total_time_sec'))
-            if not math.isfinite(seconds) or seconds < 0:
-                raise ValueError('Invalid duration')
-        except (TypeError, ValueError, OverflowError):
-            seconds = None
-        links = _local_link(summary.get('analysis_report_file'), root, 'Case report')
-        report_url = links.split('"')[1] if links else ''
-        selection = ('<input class="case-pick" type="checkbox" aria-label="Select case report" data-report="'+report_url+'"> ') if report_url else '' 
-        report_url = links.split('"')[1] if links else ''
-        selection = ('<input class="case-pick" type="checkbox" aria-label="Select case report" data-report="'+report_url+'"> ') if report_url else '' 
-        links += _local_link(summary.get('quality_report_file'), root, 'QC data')
-        case_dir = summary.get('output_dir')
-        if case_dir:
-            links += _local_link(Path(str(case_dir)) / 'summary.json', root, 'Summary data')
-        token = status if status in {'ok', 'partial', 'error', 'failed', 'timeout'} else 'other'
-        rows.append('<tr data-case="'+escape(name, quote=True)+'" data-status="'+escape(status, quote=True)+'" data-seconds="'+('NaN' if seconds is None else str(seconds))+'">'
-                    '<td class="case">'+selection+escape(name)+'</td><td><span class="badge '+token+'">'+escape(status)+'</span></td>'
-                    '<td>'+escape(output_status)+'</td><td>'+escape(qc_status)+'<div class="muted small">'+escape(qc_text)+'</div></td>'
-                    '<td>'+('Not recorded' if seconds is None else f'{seconds:.2f} s')+'</td><td class="links">'+(links or 'No report available')+'</td>'
-                    '<td class="error">'+('<br>'.join(escape(error) for error in errors) or '—')+'</td></tr>')
-    cards = '<div class="card"><b>'+str(len(records))+'</b>Total cases</div>'
-    for key in sorted(counts):
-        cards += '<div class="card"><b>'+str(counts[key])+'</b>'+escape(key)+'</div>'
-    options = '<option value="">All execution statuses</option>' + ''.join('<option value="'+escape(key, quote=True)+'">'+escape(key)+'</option>' for key in sorted(counts))
-    generated = datetime.now(timezone.utc).isoformat(timespec='seconds')
-    merge_script = """
-const picks=()=>[...document.querySelectorAll('.case-pick')];
-document.getElementById('select-visible').onclick=()=>{for(const box of picks())if(!box.closest('tr').hidden)box.checked=true;};
-document.getElementById('clear-selection').onclick=()=>picks().forEach(box=>box.checked=false);
-document.getElementById('merge-reports').onclick=()=>{const container=document.getElementById('merged-reports');container.replaceChildren();
-for(const box of picks().filter(x=>x.checked)){const details=document.createElement('details'),heading=document.createElement('summary');heading.textContent=box.closest('tr').dataset.case+' · case QC report';details.append(heading);
-details.addEventListener('toggle',()=>{if(details.open&&!details.querySelector('iframe')){const frame=document.createElement('iframe');frame.title=heading.textContent;frame.loading='lazy';frame.src=box.dataset.report;frame.style.cssText='width:100%;height:850px;border:1px solid #d8e2e9';details.append(frame);}});container.append(details);}
-if(!container.children.length)container.textContent='No case reports selected.';};
-""" 
-    return ('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<title>AutoFlow batch review</title><style>'+_STYLE+'.case-pick{min-width:0;width:auto;display:inline}.merge-controls button{padding:8px}#merged-reports details{margin:14px 0}#merged-reports summary{cursor:pointer;padding:8px;background:white}</style></head><body><main><h1>AutoFlow batch review</h1>'
-            '<p class="muted">All recorded cases, including failures and incomplete outputs. Open a case report for measurements and review evidence.</p>'
-            '<p class="notice">Execution success and QC findings are separate. An ok run may still require scientific review; missing QC is not a pass.</p>'
-            '<div class="cards">'+cards+'</div><div class="controls"><label>Search cases and errors<input id="search" type="search" placeholder="Case name or error text"></label>'
-            '<label>Execution status<select id="status">'+options+'</select></label><span id="visible" role="status" aria-live="polite"></span></div>'
-            '<div class="table"><table><thead><tr><th><button data-key="case">Case ↕</button></th><th><button data-key="status">Execution ↕</button></th>'
-            '<th>Outputs</th><th>QC findings</th><th><button data-key="seconds">Elapsed ↕</button></th><th>Results</th><th>Failure details</th></tr></thead><tbody>'
-            +''.join(rows)+'</tbody></table></div><p class="merge-controls"><button type="button" id="select-visible">Select visible reports</button> · <button type="button" id="clear-selection">Clear selection</button> · <button type="button" id="merge-reports">Merge selected reports</button></p><section id="merged-reports" aria-live="polite"></section><noscript><p>Filtering and sorting require JavaScript. All case rows remain visible above.</p></noscript>'
-            '<footer>Generated '+escape(generated)+' · '+_local_link(root/'batch_report.json',root,'Canonical batch JSON')+'</footer></main><script>'+_SCRIPT+merge_script+'</script></body></html>')
+    items = [_case_item(_mapping(row), root) for row in results]
+    filters = []
+    for index, field, title in ((1, 'anatomy', 'Anatomy'), (2, 'center', 'Center')):
+        values = sorted({item[index] for item in items if item[index]})
+        options = '<option value="">All</option>' + ''.join(
+            f'<option value="{escape(value, quote=True)}">{escape(value)}</option>' for value in values)
+        filters.append(f'<label>{title}<select id="{field}">{options}</select></label>')
+    rows = ''.join(item[0] for item in items)
+    controls = ''.join(filters)
+    canonical = _local_link(root / 'batch_report.json', root, 'Batch data')
+    icon = penguin_uri()
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f'<title>AutoFlow batch QC</title><link rel="icon" href="{icon}" type="image/png">'
+        f'<style>{_STYLE}</style></head><body><main class="layout">'
+        '<aside aria-label="Case browser"><div class="sidebar-header">'
+        f'<h1><img class="brand-icon" src="{icon}" alt="">Batch QC</h1><div class="filters">'
+        '<label class="search">Search<input type="search" id="search" placeholder="Case, anatomy, or center"></label>'
+        f'{controls}<label class="review-filter">Review<select id="review-filter"><option value="">All cases</option>'
+        '<option value="no-pass">No Pass</option><option value="path-changed">Plane path changed</option>'
+        '<option value="either">No Pass or plane path changed</option></select></label>'
+        '</div><span id="visible" role="status"></span></div>'
+        f'<ul id="cases">{rows}</ul>'
+        '<div id="case-review" class="case-review" hidden>'
+        '<div class="review-actions" role="group" aria-label="Manual case review">'
+        '<button type="button" data-decision="pass" aria-pressed="false">Pass</button>'
+        '<button type="button" data-decision="fail" aria-pressed="false">Not passed</button></div>'
+        '<label id="review-comment-label" hidden>Comment'
+        '<textarea id="review-comment" rows="3" placeholder="What needs attention?"></textarea></label>'
+        '<p id="review-storage-note" role="status" hidden>Browser storage is unavailable. Changes last until this page is closed.</p>'
+        '</div>'
+        f'<div class="side-foot">{canonical}</div></aside>'
+        '<section class="viewer" aria-label="Case QC report"><div class="viewer-header">'
+        '<strong id="selected-case">Select a case</strong><div class="case-nav">'
+        '<button type="button" id="previous-case" title="Previous case (↑)" aria-label="Previous case">↑</button>'
+        '<button type="button" id="next-case" title="Next case (↓)" aria-label="Next case">↓</button>'
+        '<a id="standalone" hidden target="_blank" rel="noopener">Open report ↗</a>'
+        '</div></div><iframe id="report" title="Case QC report" hidden></iframe>'
+        '<div id="empty"><h2 id="empty-heading">Select a case</h2><p id="case-note"></p><div id="case-links"></div></div>'
+        '<noscript><p>Enable JavaScript for filtering and the integrated viewer. Case report links remain visible.</p></noscript>'
+        f'</section></main><script>{_SCRIPT}</script></body></html>'
+    )
 
 
 def save_batch_report_html(results, html_path):

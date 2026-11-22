@@ -669,7 +669,8 @@ class GeometryEditingMixin:
         if self._edit_mode in {'skeleton', 'graph'}:
             self._cancel_geometry_action()
         elif self.ortho_viewer._roi_transaction is not None:
-            self.ortho_viewer._cancel_plane_roi()
+            if not self.ortho_viewer._discard_anchored_contour():
+                self.ortho_viewer._cancel_plane_roi()
         elif self._plane_edit_session is not None:
             if not self._cancel_plane_2d_gesture():
                 self._cancel_plane_edit()

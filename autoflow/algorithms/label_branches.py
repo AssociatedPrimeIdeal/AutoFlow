@@ -11,7 +11,7 @@ from .label_trunks import REFERENCE_LABELS
 
 
 BRANCH_ANCHORS = {'label_branch', 'label_reference_branch', 'flow_inlet_branch', 'flow_outlet_branch',
-                  'portal_branch', 'portal_common_trunk', 'portal_inlet', 'mca_ica_exit', 'mpa_connected_trunk'} | PCA_CONNECTION_ANCHORS
+                  'portal_branch', 'portal_common_trunk', 'portal_inlet', 'mca_ica_exit', 'mpa_connected_trunk', 'ba_pca_shortest_entry'} | PCA_CONNECTION_ANCHORS
 
 
 class LabelBranches:
@@ -113,14 +113,15 @@ class LabelBranches:
         outlet = spec['anchor'] == 'flow_outlet_branch'
         endpoint_selection = 'outlet_selection' if outlet else 'inlet_selection'
         mode = spec.get(endpoint_selection)
-        if mode in {'lowest_z', 'leftmost', 'rightmost', 'anterior'}:
+        if mode in {'lowest_z', 'highest_fh', 'leftmost', 'rightmost', 'anterior'}:
             point = 'branch_end_point_mm' if outlet else 'branch_start_point_mm'
             # The normalized geometry axes are LR, AP, FH.
-            axis = {'lowest_z': 2, 'anterior': 1}.get(mode, 0)
-            extreme = max if mode == 'rightmost' else min
+            axis = {'lowest_z': 2, 'highest_fh': 2, 'anterior': 1}.get(mode, 0)
+            extreme = max if mode in {'highest_fh', 'rightmost'} else min
             target = extreme(row[point][axis] for row in choices)
             choices = [row for row in choices if abs(row[point][axis] - target) <= 1e-6]
-            detail = {'lowest_z': 'minimum_z_mm', 'anterior': 'minimum_y_mm'}.get(mode, 'selected_x_mm')
+            detail = {'lowest_z': 'minimum_z_mm', 'highest_fh': 'maximum_fh_mm',
+                      'anterior': 'minimum_y_mm'}.get(mode, 'selected_x_mm')
             self.audit.append({endpoint_selection: mode, detail: target, 'candidate_count': len(choices)})
         policy = spec.get('path_selection','unique')
         if policy == 'hf_longest':
@@ -211,6 +212,9 @@ class LabelBranches:
         ctx, rows = self.context,self.rows(value)
         reference_labels = spec.get("reference_labels", REFERENCE_LABELS.get(name, ()))
         expected = {int(ctx.labels[token]) for token in reference_labels if token in ctx.labels}
+        graph_choices = self._arterial_junctions(name) if name in {"LMCA", "RMCA", "ACA"} else []
+        if graph_choices and spec["anchor"] == "mca_ica_exit":
+            return self.choose(graph_choices, spec, "mca_exit_not_found")
         by_id = {self.identity(row):row for row in rows}
         candidates, weak = [],0
         for source in ctx.observed_connections()[0]:
@@ -242,20 +246,31 @@ class LabelBranches:
                 row = by_id.get((span['path_index'],span['segment_index']))
                 if row:
                     candidates.append((row,reverse,event))
-        volume, volume_weak = self.volume_connections(rows,value,expected)
-        candidates.extend(volume);weak += volume_weak
+        if not spec.get("_topological_only") and (spec["anchor"] != "mca_ica_exit" or not candidates):
+            volume, volume_weak = self.volume_connections(rows, value, expected)
+            candidates.extend(volume)
+            weak += volume_weak
         unique = {}
         for row,reverse,event in candidates:
+            if name == "ACA" and self._enclosed_reference(row, reverse, value, expected):
+                continue
             key = self.identity(row)+(bool(reverse),)
             priority = (event['kind']=='junction_region',event['kind']!='label_volume_interface',len(event['labels']))
             if key not in unique or priority>unique[key][0]:
                 unique[key] = priority,self.selection(row,reverse=reverse,event=event)
         choices = [item[1] for item in unique.values()]
+        self.audit.append({"reference_candidates": [
+            {"path_index": c["branch_path_index"], "segment_index": c["branch_segment_index"],
+             "kind": c["connection_kind"], "labels": c["connected_labels"],
+             "connection_mm": c["anchor_nodes"][0]["point_mm"]}
+            for c in choices
+        ]})
         for selection in choices:
             selection['reference_labels'] = list(reference_labels)
         if name == 'ACA':
             by_path = defaultdict(list)
-            for candidate in choices:
+            known = {candidate["branch_path_index"] for candidate in graph_choices}
+            for candidate in graph_choices + [c for c in choices if c["branch_path_index"] not in known]:
                 by_path[candidate['branch_path_index']].append(candidate)
             choices = []
             ambiguous = 0
@@ -275,89 +290,65 @@ class LabelBranches:
         if spec["anchor"] == "mca_ica_exit":
             if not choices:
                 return [], 'label_reference_too_short' if weak else 'label_reference_not_found'
-            choices = self.mca_exits(value, choices)
             return self.choose(choices, spec, 'mca_exit_not_found')
         if spec.get('path_selection')=='all':
             return choices, '' if choices else 'label_reference_too_short' if weak else 'label_reference_not_found'
         return self.choose(choices,spec,'label_reference_too_short' if weak else 'label_reference_not_found')
 
-    def _mca_nearby_foreign_labels(self, node, source_index, value, limit):
-        """Look for ACA/PCA continuity along other arms of the local MCA junction."""
-        from .planes import _sample_path_labels
+    def _junction_options(self, roles, selected, kind):
+        from .anatomical_junctions import JunctionArms
 
-        ctx = self.context
-        foreign = {ctx.labels[n] for n in ("ACA", "LPCA", "RPCA") if n in ctx.labels}
-        pending = deque([(node, 0.)])
-        visited = {node: 0.}
-        connected = set()
-        while pending:
-            start, distance = pending.popleft()
-            for _, end, index in ctx.graph.edges(start, keys=True):
-                if index == source_index or start == end:
-                    continue
-                reverse = ctx.edges[index][1] == start
-                points, cumulative = ctx.paths[index], ctx.cums[index]
-                if reverse:
-                    points, cumulative = points[::-1], cumulative[-1] - cumulative[::-1]
-                count = np.searchsorted(cumulative, limit - distance, side="right")
-                labels = _sample_path_labels(points[:count], ctx.trunk_segmentation,
-                                             ctx.trunk_spacing, ctx.trunk_origin)
-                transition = next((int(v) for v in labels if v != value), None)
-                if transition in foreign:
-                    connected.add(transition)
-                next_distance = distance + cumulative[-1]
-                if transition is None and next_distance < min(limit, visited.get(end, np.inf)):
-                    visited[end] = next_distance
-                    pending.append((end, next_distance))
-        return connected
+        if "junction_arms" not in self.cache:
+            self.cache["junction_arms"] = JunctionArms(self)
+        junctions = self.cache["junction_arms"]
+        values = [{int(self.context.labels[name]) for name in names if name in self.context.labels}
+                  for names, _ in roles]
+        matches = junctions.match([(labels, outward) for labels, (_, outward) in zip(values, roles)])
+        options = []
+        for node, arms in matches:
+            choice = junctions.selection(node, arms, selected, kind)
+            choice["path_selection"] = "anatomical_junction"
+            self.audit.append(dict(junction=self.context.node_record(node), ports=[
+                dict(label=arm["label"], path_index=arm["first_edge"], outgoing=arm["outgoing"])
+                for arm in arms], selected_path=choice["branch_path_index"]))
+            options.append((choice, arms))
+        return options
 
-    def mca_exits(self, value, choices):
-        """Promote a short ICA-to-MCA stem to the durable outlet of a mixed junction."""
-        ctx = self.context
-        if ctx.trunk_segmentation is None:
-            return choices
-        # Search in units of the working grid, independent of centerline oversampling.
-        limit = 8 * float(ctx.trunk_spacing.min())
-        rows = self.rows(value)
-        by_id = {self.identity(row): row for row in rows}
-        selected = {}
-        for choice in choices:
-            key = (choice["branch_path_index"], choice["branch_segment_index"])
-            stem = by_id[key]
-            reverse = choice["chain"][0]["reverse"]
-            junction = stem["nodes"][int(not reverse)]
-            seed_index = stem["path_index"]
-            result = [choice]
-            if stem["length_mm"] < limit and junction in ctx.graph and ctx.graph.degree(junction) >= 3:
-                foreign = self._mca_nearby_foreign_labels(junction, seed_index, value, limit)
-                if foreign:
-                    result = []
-                    for row in rows:
-                        index = row["path_index"]
-                        if index == seed_index or junction not in row["nodes"] or row["closed"] or row["length_mm"] < limit:
-                            continue
-                        outward_reverse = row["nodes"][1] == junction
-                        if row["flow_sign"] in (-1, 1) and outward_reverse != (row["flow_sign"] == -1):
-                            continue
-                        endpoint = ctx.paths[index][-1 if outward_reverse else 0]
-                        event = dict(event_id=choice["connection_id"], kind="ica_mca_mixed_junction_exit",
-                            group_name=row["group_name"], point_mm=endpoint.tolist(),
-                            node_id=ctx.node_record(junction)["node_id"],
-                            labels=sorted(set(choice["connected_labels"]) | foreign),
-                            boundary_ports=[{"path_index": seed_index}, {"path_index": index}])
-                        outlet = self.selection(row, reverse=outward_reverse, event=event)
-                        outlet.update(reference_labels=choice["reference_labels"],
-                                      branch_ica_connection_path_index=seed_index,
-                                      branch_junction_search_mm=limit)
-                        result.append(outlet)
-                    self.audit.append(dict(mca_mixed_junction=ctx.node_record(junction),
-                        reference_path=seed_index, foreign_labels=sorted(foreign),
-                        exiting_paths=[c["branch_path_index"] for c in result]))
-            for item in result:
-                identity = (item["branch_path_index"], item["branch_segment_index"],item["chain"][0]["reverse"])
-                if identity not in selected or item["connection_kind"] == "ica_mca_mixed_junction_exit":
-                    selected[identity] = item
-        return list(selected.values())
+    def _arterial_junctions(self, name):
+        choices = []
+        for mca, pca in (("LMCA", "LPCA"), ("RMCA", "RPCA")):
+            if name not in (mca, "ACA"):
+                continue
+            carotid = REFERENCE_LABELS[mca]
+            third = (("ACA",), (pca,)) if name == mca else (("ACA",),)
+            for other in third:
+                options = self._junction_options(
+                    [(carotid, False), ((mca,), True), (other, True)],
+                    1 if name == mca else 2,
+                    "ica_mca_mixed_junction_exit" if name == mca else "ica_aca_junction_exit",
+                )
+                for choice, arms in options:
+                    choice.update(reference_labels=list(carotid),
+                                  branch_ica_connection_path_index=arms[0]["first_edge"])
+                    choices.append(choice)
+                # A PCA connection can branch from the ICA before its true MCA/ACA split.
+                if options:
+                    break
+        return list({(c["branch_path_index"], c["branch_segment_index"], c["chain"][0]["reverse"]): c
+                     for c in choices}.values())
+
+    def _enclosed_reference(self, row, reverse, value, reference):
+        """A label island on an arm is not an independent parent vessel."""
+        index = row["path_index"]
+        spans = [(span["sample_start"], span["sample_end"], label)
+                 for label, span in self.cache["junction_arms"].spans[index]]
+        target = row["span"]["sample_start"], row["span"]["sample_end"], value
+        for left, island, right in zip(spans, spans[1:], spans[2:]):
+            if island[2] in reference and left[2] == right[2] == value:
+                contiguous = left[1] + 1 == island[0] and island[1] + 1 == right[0]
+                if contiguous and (left if reverse else right) == target:
+                    return True
+        return False
 
     def pulmonary_trunk(self, value):
         """Follow the daughter-bearing graph arms back to the MPA trunk."""
@@ -572,6 +563,24 @@ class LabelBranches:
     def portal_routes(self, name, spec):
         from .portal_routes import PortalRoutes
 
+        names = ("SMV", "SV", "PV")
+        kind = "portal_common_trunk" if name == "PV" else "portal_inlet"
+        options = self._junction_options([((v,), v == "PV") for v in names], names.index(name), kind)
+        if len(options) == 1:
+            choice, arms = options[0]
+            next_node = arms[2]["end_node"]
+            inlet_labels = {self.context.labels.get(v) for v in names[:2]}
+            further_inlet = self.cache["junction_arms"].has_inlet(next_node, inlet_labels,
+                exclude=arms[2]["last_edge"])
+            terminal = self.context.graph.degree(next_node) < 3
+            fallback_enabled = spec.get("connection_fallback") == "flow_endpoint"
+            if not further_inlet and (name != "PV" or not terminal or fallback_enabled):
+                choice["branch_confluence_source"] = "skeleton_fork"
+                choice["branch_portal_root_count"] = 1
+                if name == "PV" and terminal:
+                    choice.update(connection_fallback=True, fallback_reason="pv_first_split_not_found",
+                                  requested_anchor=spec["anchor"], fallback_endpoint="downstream_terminal")
+                return [choice], ""
         if 'portal_routes' not in self.cache:
             self.cache['portal_routes'] = PortalRoutes(self)
         routes = self.cache['portal_routes']
@@ -603,7 +612,7 @@ class LabelBranches:
         return first == pv
 
     def flow_endpoint_fallback(self, name, value, spec, missing_reason):
-        inlet = name in {'PV', 'LPCA', 'RPCA'}
+        inlet = name not in {"SMV", "SV"}
         endpoint_name = 'flow_start' if inlet else 'flow_end'
         rows = self.rows(value)
         incoming, outgoing, uncertain = defaultdict(set), defaultdict(set), defaultdict(set)
@@ -626,6 +635,7 @@ class LabelBranches:
             selection = self.selection(row, reverse=reverse)
             effective = dict(spec)
             effective.pop('connection_fallback', None)
+            effective["path_selection"] = "unique"
             effective.update(anchor='flow_inlet_branch' if inlet else 'label_branch')
             if inlet:
                 if effective['position'] in {'fractions', 'random'}:
@@ -661,11 +671,13 @@ class LabelBranches:
             flow_sign=row['flow_sign']) for row in rows]))
         anchor = spec['anchor']
         if anchor == 'mpa_connected_trunk':
-            choices, reason = self.pulmonary_trunk(value)
-            if reason == 'mpa_daughter_connection_not_found':
+            options = self._junction_options([(("MPA",), False), (("LPA",), True), (("RPA",), True)],
+                                             0, "mpa_pa_split")
+            choices, reason = ([options[0][0]], "") if len(options) == 1 else self.pulmonary_trunk(value)
+            if reason == 'mpa_daughter_connection_not_found' and spec.get('connection_fallback', 'flow_endpoint') == 'flow_endpoint':
                 connection_audit = self.audit
                 effective = dict(spec, anchor='flow_outlet_branch', scope='label',
-                                 path_selection='longest', fraction_reference='flow_end')
+                                 path_selection='unique', fraction_reference='flow_end')
                 choices, outcome = self.resolve(name, effective)
                 self.audit = connection_audit + [dict(connection_fallback='flow_outlet_branch',
                     fallback_reason=reason, selected_count=len(choices))] + self.audit
@@ -673,6 +685,20 @@ class LabelBranches:
                     selection.update(placement_spec=effective, requested_anchor=anchor,
                         connection_fallback=True, fallback_reason=reason, fallback_endpoint='flow_end')
                 return choices, outcome
+        elif anchor == 'ba_pca_shortest_entry':
+            from .ba_pca import shortest_ba_pca_entry
+            choices, reason = shortest_ba_pca_entry(self, value)
+            if not choices and reason in {"ba_root_not_found", "ba_pca_entry_unreachable"} and spec.get("connection_fallback") == "flow_endpoint":
+                parents = ("LICA", "LCarotid") if name == "LPCA" else ("RICA",)
+                alternate, outcome = self.references(name, value, dict(spec, anchor="label_reference_branch",
+                    reference_labels=parents, _topological_only=True))
+                if alternate:
+                    for choice in alternate:
+                        choice.update(connection_fallback=True, fallback_reason=reason,
+                                      requested_anchor=anchor)
+                    choices, reason = alternate, ""
+                elif outcome == "ambiguous_label_branch":
+                    reason = outcome
         elif anchor in PCA_CONNECTION_ANCHORS:
             choices, reason = self.medial_ba_pca(name, value, rank_fork_entries=anchor == 'ba_pca_fork_entry',
                                                 anterior=anchor == 'ba_lpca_anterior_entry')
@@ -684,6 +710,22 @@ class LabelBranches:
             choices, reason = self.portal_routes(name, spec)
         elif anchor in {'label_reference_branch', 'mca_ica_exit'}:
             choices,reason = self.references(name,value,spec)
+        elif name == "BA" and spec.get("path_selection") == "hf_longest" and (options := self._junction_options(
+                [(("LVA",), False), (("RVA",), False), (("BA",), True)], 2, "vertebral_confluence")):
+            choices, reason = ([options[0][0]], "") if len(options) == 1 else ([], "ambiguous_label_branch")
+        elif spec.get('path_selection') == 'lowest_fh_endpoint':
+            endpoints = [(float(row['points'][end][2]), row, end)
+                         for row in rows if not row['closed'] for end in (0, -1)]
+            if endpoints:
+                lowest = min(fh for fh, _, _ in endpoints)
+                tied = [(row, end) for fh, row, end in endpoints if abs(fh - lowest) <= 1e-6]
+                self.audit.append(dict(minimum_fh_mm=lowest, tied_endpoints=[
+                    dict(path_index=row['path_index'], segment_index=row['span']['segment_index'], at_path_end=end == -1)
+                    for row, end in tied]))
+                choices = [self.selection(tied[0][0], reverse=tied[0][1] == -1)] if len(tied) == 1 else []
+                reason = '' if choices else 'ambiguous_label_branch'
+            else:
+                choices, reason = [], 'no_label_branch'
         else:
             fractions = np.asarray(spec.get('fractions',[.5]))
             outlet = anchor == 'flow_outlet_branch'
@@ -712,7 +754,7 @@ class LabelBranches:
                 endpoint = row['nodes'][1 - flow_start if outlet else flow_start]
                 if flow_endpoint and (continuations[endpoint] or uncertain[endpoint] - {index}):
                     continue
-                if (spec.get(endpoint_selection) in {'terminal', 'lowest_z', 'leftmost', 'rightmost', 'anterior'} or
+                if (spec.get(endpoint_selection) in {'terminal', 'lowest_z', 'highest_fh', 'leftmost', 'rightmost', 'anterior'} or
                         (name == 'ACA' and anchor == 'flow_inlet_branch')):
                     # Other labels at a junction do not extend this label.
                     if label_degree[endpoint] != 1:
@@ -750,13 +792,15 @@ class LabelBranches:
                 choices,reason = self.choose(choices,spec,missing)
         if (not choices and spec.get('connection_fallback') == 'flow_endpoint' and reason in {
                 'portal_confluence_not_found', 'pv_first_split_not_found',
-                'portal_inlet_not_found', 'label_reference_not_found'}):
+                'portal_inlet_not_found', 'label_reference_not_found', 'label_reference_too_short',
+                'mca_exit_not_found', 'ba_root_not_found', 'ba_pca_entry_unreachable'}):
             choices, reason = self.flow_endpoint_fallback(name, value, spec, reason)
         for selection in choices:
             for field in ('inlet_selection', 'outlet_selection'):
                 if field in spec:
                     selection[f'branch_{field}'] = spec[field]
-            selection.update(selection_source='single_label_branch' ,path_selection=spec.get('path_selection','unique'),
+            selection.update(selection_source='single_label_branch',
+                path_selection=selection.get('path_selection', spec.get('path_selection','unique')),
                 branch_selection_anchor=selection.get('branch_selection_anchor',anchor),selection_scope=spec.get('scope','label'),connection_fallback=bool(selection.get('connection_fallback')))
         self.audit.append(dict(reason=reason,selected_count=len(choices)))
         return choices,reason

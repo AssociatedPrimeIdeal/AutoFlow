@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.ndimage import gaussian_filter1d
+from matplotlib.path import Path
+from scipy.interpolate import CubicSpline
+from scipy.ndimage import gaussian_filter, gaussian_filter1d
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import dijkstra
 
 
 def _clean_points(points, minimum_distance=1e-6):
@@ -33,6 +37,113 @@ def _resample(points, spacing, *, closed=False, max_points=384):
         )
     )
     return _clean_points(out)
+
+
+def spline_contour(anchors, spacing, *, closed):
+    """Interpolate physical plane coordinates through the control points."""
+    points = _clean_points(anchors)
+    if closed and len(points) > 1 and np.linalg.norm(points[-1] - points[0]) <= 1e-6:
+        points = points[:-1]
+    if len(points) < 3:
+        return points
+    curve = np.vstack((points, points[0])) if closed else points
+    distance = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(curve, axis=0), axis=1))]
+    count = int(np.clip(np.ceil(distance[-1] / (0.5 * spacing)), 12, 384))
+    samples = np.linspace(0.0, distance[-1], count, endpoint=not closed)
+    # Include the knots so the displayed curve passes through each anchor.
+    knots = distance[:-1] if closed else distance
+    samples = np.union1d(samples, knots)
+    spline = CubicSpline(distance, curve, axis=0, bc_type="periodic" if closed else "natural")
+    return spline(samples)
+
+
+def finish_anchored_contour(points, spacing, *, livewire):
+    points = _clean_points(points)
+    crossing_message = "Contour crosses itself. Move or undo an anchor and try again."
+    if livewire and len(np.unique(points, axis=0)) != len(points):
+        return None, crossing_message
+    polygon = _resample(points, spacing * 0.5, closed=True) if livewire else points
+    if len(polygon) < 3 or _self_intersects(polygon):
+        return None, crossing_message
+    if abs(polygon_area(polygon)) < spacing**2 * 4.0:
+        return None, "Contour is too small. Move or undo an anchor and try again."
+    return polygon, "Contour replaced"
+
+
+class Livewire:
+    """A 2D image graph and a reusable shortest-path tree from one anchor."""
+
+    def __init__(self, image, origin, spacing, *, allowed=None, prior_cost=None):
+        self.origin = np.asarray(origin, dtype=float)
+        self.spacing = np.asarray(spacing, dtype=float)
+        image = np.asarray(image, dtype=np.float32)
+        self.shape = image.shape
+        finite = np.isfinite(image)
+        self.valid = finite if allowed is None else finite & np.asarray(allowed, dtype=bool)
+        fill = np.median(image[finite]) if finite.any() else 0.0
+        blurred = gaussian_filter(np.where(finite, image, fill), 0.85)
+        gx, gy = np.gradient(blurred, *self.spacing)
+        strength = self.gradient = np.hypot(gx, gy)
+        normal_x = np.divide(gx, strength, out=np.zeros_like(gx), where=strength > 0)
+        normal_y = np.divide(gy, strength, out=np.zeros_like(gy), where=strength > 0)
+        positive = strength[(strength > 0) & self.valid]
+        if len(positive):
+            strength = np.clip(strength / np.percentile(positive, 95), 0.0, 1.0)
+        self.edge_strength = strength
+
+        pixels = np.arange(image.size).reshape(image.shape)
+        edges_from, edges_to, weights = [], [], []
+        for du, dv in ((1, 0), (0, 1), (1, 1), (1, -1)):
+            start = tuple(slice(max(0, -step), n - max(0, step)) for n, step in zip(image.shape, (du, dv)))
+            end = tuple(slice(max(0, step), n - max(0, -step)) for n, step in zip(image.shape, (du, dv)))
+            valid = self.valid[start] & self.valid[end]
+            dx, dy = self.spacing * (du, dv)
+            length = np.hypot(dx, dy)
+            edge_strength = (strength[start] + strength[end]) * 0.5
+            # The edge normal is perpendicular to the desirable path direction.
+            crossing = np.abs(normal_x * dx + normal_y * dy) / length
+            direction_cost = (crossing[start] + crossing[end]) * 0.5
+            cost = 0.05 + 0.75 * (1.0 - edge_strength) + 0.2 * direction_cost
+            if prior_cost is not None:
+                cost += 0.5 * (prior_cost[start] + prior_cost[end])
+            cost *= length
+            edges_from.append(pixels[start][valid])
+            edges_to.append(pixels[end][valid])
+            weights.append(cost[valid])
+
+        row, col = np.concatenate(edges_from), np.concatenate(edges_to)
+        weight = np.concatenate(weights)
+        self.graph = coo_matrix((np.r_[weight, weight], (np.r_[row, col], np.r_[col, row])),
+                                shape=(image.size, image.size)).tocsr()
+        self.anchor = None
+        self.predecessors = None
+
+    def pixel(self, point):
+        ij = np.rint((np.asarray(point) - self.origin) / self.spacing).astype(int)
+        if np.any(ij < 0) or np.any(ij >= self.shape) or not self.valid[tuple(ij)]:
+            return None
+        return int(np.ravel_multi_index(tuple(ij), self.shape))
+
+    def set_anchor(self, point):
+        anchor = self.pixel(point)
+        if anchor is None:
+            return False
+        self.anchor = anchor
+        _, self.predecessors = dijkstra(self.graph, indices=anchor, return_predecessors=True)
+        return True
+
+    def path_to(self, point):
+        target = self.pixel(point)
+        if target is None or self.anchor is None:
+            return np.empty((0, 2))
+        path = [target]
+        while path[-1] != self.anchor:
+            previous = int(self.predecessors[path[-1]])
+            if previous < 0:
+                return np.empty((0, 2))
+            path.append(previous)
+        coords = np.column_stack(np.unravel_index(path[::-1], self.shape))
+        return self.origin + coords * self.spacing
 
 
 def _smooth(points, sigma, *, closed=False):
@@ -130,40 +241,6 @@ def _nearest_boundary_point(contour, point):
             best_point = projected
             best_index = index if fraction < 0.5 else (index + 1) % count
     return best_distance, np.asarray(best_point, dtype=float), int(best_index)
-
-
-def _nearest_boundary_point_excluding(contour, point, exclude_index, exclude_radius=2):
-    """Nearest boundary projection while avoiding a local attachment arc."""
-    data = np.asarray(contour, dtype=float).reshape(-1, 2)
-    count = len(data)
-    if count == 0:
-        return np.inf, np.zeros(2, dtype=float), 0
-    starts = data
-    ends = np.roll(data, -1, axis=0)
-    segment = ends - starts
-    denom = np.einsum("ij,ij->i", segment, segment)
-    fraction = np.divide(
-        np.einsum("ij,ij->i", np.asarray(point, dtype=float).reshape(1, 2) - starts, segment),
-        denom,
-        out=np.zeros(count, dtype=float),
-        where=denom > 1e-12,
-    )
-    fraction = np.clip(fraction, 0.0, 1.0)
-    projected = starts + fraction[:, None] * segment
-    distances = np.linalg.norm(projected - np.asarray(point, dtype=float).reshape(1, 2), axis=1)
-    radius = max(0, int(exclude_radius))
-    if 0 <= int(exclude_index) < count and radius:
-        indices = np.arange(count)
-        cyclic_distance = np.minimum(
-            np.abs(indices - int(exclude_index)),
-            count - np.abs(indices - int(exclude_index)),
-        )
-        distances[cyclic_distance <= radius] = np.inf
-    index = int(np.argmin(distances))
-    if not np.isfinite(distances[index]):
-        return _nearest_boundary_point(data, point)
-    boundary_index = index if fraction[index] < 0.5 else (index + 1) % count
-    return float(distances[index]), projected[index], int(boundary_index)
 
 
 def _stroke_intersections(stroke, contour, merge_distance):
@@ -271,42 +348,51 @@ def replace_contour_segment(contour, stroke, spacing, snap_distance, *, validate
 
     merge_distance = max(float(spacing) * 0.75, 1e-3)
     hits = _stroke_intersections(drawn, boundary, merge_distance)
+    close_distance = min(float(snap_distance), max(2.5 * float(spacing), 1.5))
+    if not hits and np.linalg.norm(drawn[-1] - drawn[0]) <= close_distance:
+        outer, _message = new_contour_from_stroke(stroke, spacing, validate=validate)
+        if outer is not None:
+            outer_path = Path(np.vstack((outer, outer[0])), closed=True)
+            original = _clean_points(contour)
+            original_path = Path(np.vstack((original, original[0])), closed=True)
+            if (outer_path.contains_point(original[0])
+                    and not outer_path.intersects_path(original_path, filled=False)):
+                return outer, "Enclosing contour replaced"
     if len(hits) > 2:
-        return None, "Contour was not changed: the stroke crosses the boundary more than twice"
+        # Apply successive cuts to a working polygon. The entire stroke is
+        # discarded if any segment revisits a boundary that it already removed.
+        updated = boundary
+        for first, second in zip(hits, hits[1:]):
+            segment = _trim_stroke(drawn, first[0], first[1], second[0], second[1])
+            start_snap = _nearest_boundary_point(updated, segment[0])
+            end_snap = _nearest_boundary_point(updated, segment[-1])
+            if max(start_snap[0], end_snap[0]) > min(snap_distance, 2 * spacing):
+                return None, "Contour was not changed: the stroke revisits an edited section"
+            start_join = (0.0, start_snap[1], start_snap[2])
+            end_join = (float(len(segment) - 1), end_snap[1], end_snap[2])
+            updated, message = _replace_between_joins(updated, segment, start_join, end_join, spacing, validate)
+            if updated is None:
+                return None, message
+        return updated, "Multiple boundary segments replaced"
 
-    start_snap = _nearest_boundary_point(boundary, drawn[0])
-    end_snap = _nearest_boundary_point(boundary, drawn[-1])
-    attachments = list(hits)
-    if len(attachments) == 0:
-        if start_snap[0] > snap_distance and end_snap[0] > snap_distance:
-            return None, "Contour was not changed: the stroke must meet or approach the boundary"
-        attachments = [
-            (0.0, start_snap[1], start_snap[2]),
-            (float(len(drawn) - 1), end_snap[1], end_snap[2]),
-        ]
-    elif len(attachments) == 1:
-        hit = attachments[0]
-        candidates = []
-        exclude_radius = max(2, int(np.ceil(float(snap_distance) / max(float(spacing), 1e-3))))
-        if hit[0] > 0.5:
-            # If the start is not close enough to count as a hit, project it
-            # to the nearest boundary point and use the straight segment from
-            # the drawn endpoint to that projection as the closing join.
-            start_attachment = start_snap if start_snap[0] <= snap_distance else _nearest_boundary_point_excluding(
-                boundary, drawn[0], hit[2], exclude_radius
-            )
-            candidates.append((0.0, start_attachment[1], start_attachment[2]))
-        if hit[0] < len(drawn) - 1.5:
-            end_attachment = end_snap if end_snap[0] <= snap_distance else _nearest_boundary_point_excluding(
-                boundary, drawn[-1], hit[2], exclude_radius
-            )
-            candidates.append((float(len(drawn) - 1), end_attachment[1], end_attachment[2]))
-        if len(candidates) != 1:
-            return None, "Contour was not changed: the stroke needs two unambiguous joins"
-        attachments.append(candidates[0])
-        attachments.sort(key=lambda item: item[0])
+    if len(hits) == 2:
+        first, second = hits
+    else:
+        start_snap = _nearest_boundary_point(boundary, drawn[0])
+        end_snap = _nearest_boundary_point(boundary, drawn[-1])
+        endpoint_joins = []
+        if start_snap[0] <= snap_distance and (not hits or hits[0][0] > 0.5):
+            endpoint_joins.append((0.0, start_snap[1], start_snap[2]))
+        if end_snap[0] <= snap_distance and (not hits or hits[0][0] < len(drawn) - 1.5):
+            endpoint_joins.append((float(len(drawn) - 1), end_snap[1], end_snap[2]))
+        attachments = hits + endpoint_joins
+        if len(attachments) != 2:
+            return None, "Contour was not changed: two clear joins are needed within the snap distance"
+        first, second = sorted(attachments, key=lambda item: item[0])
+    return _replace_between_joins(boundary, drawn, first, second, spacing, validate)
 
-    first, second = attachments[0], attachments[1]
+
+def _replace_between_joins(boundary, drawn, first, second, spacing, validate):
     if second[0] - first[0] < 1.0:
         return None, "Contour was not changed: the boundary joins are too close"
     replacement = _trim_stroke(drawn, first[0], first[1], second[0], second[1])
@@ -323,11 +409,18 @@ def replace_contour_segment(contour, stroke, spacing, snap_distance, *, validate
     if min(forward_length, backward_length) < 2.0 * float(spacing):
         return None, "Contour was not changed: the replaced boundary segment is too short"
 
-    # The shorter old arc is the local section being replaced. The other arc
-    # is retained verbatim apart from a few samples blended at each join.
-    keep_direction = 1 if forward_length <= backward_length else -1
-    kept = _arc(boundary, second_index, first_index, keep_direction)
-    candidate = _clean_points(np.vstack((replacement, kept[1:-1])))
+    # An exterior stroke yields the expanded ROI and the outside patch.
+    # An interior stroke splits the ROI into two pieces. The larger polygon
+    # preserves the lumen for exterior edits and removes the smaller piece
+    # for interior edits, regardless of the original arc lengths.
+    candidates = [
+        _clean_points(np.vstack((replacement, arc[-2:0:-1])))
+        for arc in (forward, backward)
+    ]
+    first_area, second_area = (abs(polygon_area(candidate)) for candidate in candidates)
+    if first_area == second_area:
+        return None, "Contour was not changed: the two regions have equal area"
+    candidate = candidates[0] if first_area > second_area else candidates[1]
     candidate = _smooth_junctions(candidate, (0, len(replacement) - 1))
     if len(candidate) < 8 or abs(polygon_area(candidate)) < max(float(spacing) ** 2 * 4.0, 1e-3):
         return None, "Contour was not changed: the result is too small"

@@ -57,7 +57,7 @@ LABEL_LAYOUT_DEFAULTS = {
 
 
 LANDMARK_ANCHORS = {
-    "label_branch", "label_reference_branch", "flow_inlet_branch", "flow_outlet_branch", "portal_branch", "portal_common_trunk", "portal_inlet", "medial_ba_pca", "ba_pca_fork_entry", "ba_lpca_anterior_entry", "mca_ica_exit", "mpa_connected_trunk",
+    "label_branch", "label_reference_branch", "flow_inlet_branch", "flow_outlet_branch", "portal_branch", "portal_common_trunk", "portal_inlet", "medial_ba_pca", "ba_pca_fork_entry", "ba_lpca_anterior_entry", "ba_pca_shortest_entry", "mca_ica_exit", "mpa_connected_trunk",
     "label_connections", "label_longest", "label_trunk", "label_reference", "straight_label_trunk",
     "label_level", "label_terminal", "pulmonary_split", "portal_confluence",
     "pv_first_split", "portal_trunk", "vertebral_confluence", "pca_split",
@@ -72,17 +72,20 @@ PCA_CONNECTION_ANCHORS = {"medial_ba_pca", "ba_pca_fork_entry", "ba_lpca_anterio
 def supports_connection_flow_fallback(name, anchor):
     return (name == "PV" and anchor in {"portal_branch", "portal_common_trunk"}
             or name in {"SMV", "SV"} and anchor in {"label_reference_branch", "portal_inlet"}
-            or name in {"LPCA", "RPCA"} and anchor in PCA_CONNECTION_ANCHORS)
+            or name in {"LPA", "RPA", "BCT", "LSA", "LRA", "RRA", "ACA"} and anchor == "label_reference_branch"
+            or name == "MPA" and anchor == "mpa_connected_trunk"
+            or name in {"LMCA", "RMCA"} and anchor == "mca_ica_exit"
+            or name in {"LPCA", "RPCA"} and anchor in PCA_CONNECTION_ANCHORS | {"ba_pca_shortest_entry"})
 
 
 def default_label_placements(name):
     """Positions on one graph branch, clipped to the target label."""
-    def branch(fractions, *, inlet=False):
+    def branch(fractions, *, inlet=None, selection="longest"):
         return [{"anchor":"flow_inlet_branch" if inlet else "label_branch", "scope":"label",
-                 "path_selection":"unique" if inlet else "longest",
-                 "position":"fractions", "fractions":fractions, **({"inlet_selection":"lowest_z"} if inlet else {})}]
-    def reference(*, fractions=None, offset=15., all_origins=False):
-        spec={"anchor":"label_reference_branch", "path_selection":"all" if all_origins else "longest",
+                 "path_selection":"unique" if inlet else selection,
+                 "position":"fractions", "fractions":fractions, **({"inlet_selection":inlet} if inlet else {})}]
+    def reference(*, fractions=None, offset=15., all_origins=False, selection="unique"):
+        spec={"anchor":"label_reference_branch", "path_selection":"all" if all_origins else selection,
               "position":"fractions" if fractions is not None else "near"}
         spec.update(fractions=fractions) if fractions is not None else spec.update(offset_mm=offset)
         return [spec]
@@ -90,32 +93,36 @@ def default_label_placements(name):
         return [{"anchor": "flow_outlet_branch", "scope": "label", "path_selection": "unique",
                  "position": "fractions", "fractions": [.2, .4], "fraction_reference": "flow_end",
                  "outlet_selection": "lowest_z"}]
-    if name=='AAO':return branch([.3,.5,.7])
-    if name=='DAO':return branch([.1,.3,.5])
-    if name in {'LICA','RICA','LCarotid'}:return branch([.2,.4],inlet=True)
-    if name in {'LVA','RVA'}:return branch([.3,.5],inlet=True)
+    if name=='AAO':return branch([.3,.5,.7], selection="lowest_fh_endpoint")
+    if name=='DAO':return branch([.1,.3,.5], inlet="highest_fh")
+    if name in {'LICA','RICA','LCarotid'}:return branch([.2,.4],inlet="lowest_z")
+    if name in {'LVA','RVA'}:return branch([.3,.5],inlet="lowest_z")
     if name == 'BA':
         return [{"anchor": "label_branch", "scope": "label", "path_selection": "hf_longest",
                  "position": "fractions", "fractions": [.5]}]
     if name in {'LIJV','RIJV'}:return branch([.2,.4])
-    if name in {'LRA','RRA'}:return reference(fractions=[.1,.3,.5],all_origins=True)
+    if name in {'LRA','RRA'}:return [dict(reference(fractions=[.1,.3,.5],all_origins=True)[0], connection_fallback="flow_endpoint")]
     if name=='PV':return [{"anchor":"portal_common_trunk", "connection_fallback":"flow_endpoint",
                           "position":"fractions","fractions":[.2,.5,.8]}]
     if name == 'MPA':
-        return [{'anchor': 'mpa_connected_trunk', 'position': 'fractions', 'fractions': [.3]}]
-    if name in {'LPA','RPA'}:return reference(fractions=[.3])
-    if name in {'LTS','RTS','SSS','StrS'}:return reference(fractions=[.1])
-    if name in {'RBCT','CCA','LBCT','BCT','LSA'}:return reference(offset=10.)
+        return [{'anchor': 'mpa_connected_trunk', 'connection_fallback': 'flow_endpoint',
+                 'position': 'fractions', 'fractions': [.3]}]
+    if name in {'LPA','RPA'}:
+        return [dict(reference(fractions=[.3])[0], connection_fallback='flow_endpoint')]
+    if name in {'LTS','RTS','SSS','StrS'}:return reference(fractions=[.1], selection="longest")
+    if name in {'BCT','LSA'}:return [dict(reference(offset=10.)[0], connection_fallback="flow_endpoint")]
+    if name in {'RBCT','CCA','LBCT'}:return reference(offset=10.)
     if name in {'SMV','SV'}:
         return [{"anchor":"portal_inlet","connection_fallback":"flow_endpoint","position":"near","offset_mm":10.}]
     if name == 'ACA':
-        return reference(fractions=[.1], all_origins=True)
+        return [dict(reference(fractions=[.1], all_origins=True)[0], connection_fallback="flow_endpoint")]
     if name in {'LPCA', 'RPCA'}:
-        anchor = "ba_lpca_anterior_entry" if name == "LPCA" else "ba_pca_fork_entry"
-        return [{"anchor": anchor, "connection_fallback": "flow_endpoint", "position": "fractions", "fractions": [.1]}]
+        return [{"anchor": "ba_pca_shortest_entry", "connection_fallback": "flow_endpoint",
+                 "position": "fractions", "fractions": [.1]}]
     if name in {'LMCA', 'RMCA'}:
-        return [{"anchor": "mca_ica_exit", "path_selection": "longest", "position": "fractions", "fractions": [.1]}]
-    return reference(offset=5.)
+        return [{"anchor": "mca_ica_exit", "connection_fallback": "flow_endpoint",
+                 "path_selection": "unique", "position": "fractions", "fractions": [.1]}]
+    return reference(offset=5., selection="longest")
 
 
 def default_label_plane_rules():
@@ -125,7 +132,7 @@ def default_label_plane_rules():
     rules = {}
     for name in names:
         placements = default_label_placements(name)
-        count = 0 if name in {"ARCH","HA","SMA"} else sum(
+        count = 0 if name in {"ARCH", "HA", "SMA", "LTS", "RTS", "SSS", "StrS"} else sum(
             len(spec["fractions"]) if spec["position"]=="fractions" else 1 for spec in placements)
         rules[name] = {**LABEL_LAYOUT_DEFAULTS, "plane_mode":"landmark", "plane_count":count,
                        "spacing_ratio":1/3 if count==2 else .3, "placements":placements}
@@ -134,7 +141,7 @@ def default_label_plane_rules():
         "plane_count": 1,
         "placements": [{
             "anchor": "label_reference_branch", "reference_labels": ["AAO", "ARCH"],
-            "path_selection": "longest", "position": "near", "offset_mm": 10.0,
+            "path_selection": "unique", "position": "near", "offset_mm": 10.0,
         }],
     }
     return rules
@@ -161,19 +168,21 @@ def _validate_placement(name, placement, *, allow_fallback=True):
             raise ValueError(f"{name}.reference_labels requires label_reference_branch")
         _validate_label_names(name, "reference_labels", placement["reference_labels"])
     choice=placement.get("path_selection","unique")
-    if not isinstance(choice,str) or choice not in {"unique","longest","hf_longest","all"}:
-        raise ValueError(f"{name} placement path_selection must be unique, longest, hf_longest or all")
+    if not isinstance(choice,str) or choice not in {"unique","longest","hf_longest","lowest_fh_endpoint","all"}:
+        raise ValueError(f"{name} has an unsupported placement path_selection")
+    if choice == "lowest_fh_endpoint" and anchor != "label_branch":
+        raise ValueError(f"{name}: lowest_fh_endpoint requires label_branch")
     if "path_selection" in placement and anchor not in {"label_level","label_terminal","label_trunk","label_reference","label_branch","label_reference_branch","mca_ica_exit","flow_inlet_branch","flow_outlet_branch","portal_branch"}:
         raise ValueError(f"{name} path_selection applies only to label-level/interval anchors")
     if choice == "hf_longest" and anchor not in {"label_branch", "label_reference_branch", "flow_inlet_branch", "flow_outlet_branch", "portal_branch"}:
         raise ValueError(f"{name}: hf_longest requires a single-label branch anchor")
     for field, required_anchor in (("inlet_selection", "flow_inlet_branch"), ("outlet_selection", "flow_outlet_branch")):
         if field in placement and (anchor != required_anchor or not isinstance(placement[field], str)
-                                   or placement[field] not in {"any", "terminal", "lowest_z", "leftmost", "rightmost", "anterior"}):
+                                   or placement[field] not in {"any", "terminal", "lowest_z", "highest_fh", "leftmost", "rightmost", "anterior"}):
             raise ValueError(f"{name}: {field} requires {required_anchor} and a supported endpoint selector")
     if "connection_fallback" in placement and (not isinstance(placement["connection_fallback"],str) or placement["connection_fallback"] not in {"none", "flow_endpoint"} or
             not supports_connection_flow_fallback(name, anchor)):
-        raise ValueError(f"{name}: connection_fallback requires a portal or BA–PCA connection anchor")
+        raise ValueError(f"{name}: connection_fallback is unavailable for this label and anchor")
     position=placement.get("position")
     if not isinstance(position,str) or position not in {"near","fractions","random","before_end","after_start"}:
         raise ValueError(f"{name} placement position must be near, fractions, random, before_end or after_start")
@@ -183,6 +192,8 @@ def _validate_placement(name, placement, *, allow_fallback=True):
         raise ValueError(f"{name}: portal_inlet requires SMV or SV and near or fractions positioning")
     if anchor == "ba_lpca_anterior_entry" and (name != "LPCA" or position not in {"fractions", "random"}):
         raise ValueError(f"{name}: ba_lpca_anterior_entry requires LPCA and fractions or random positioning")
+    if anchor == "ba_pca_shortest_entry" and (name not in {"LPCA", "RPCA"} or position not in {"fractions", "random"}):
+        raise ValueError(f"{name}: ba_pca_shortest_entry requires PCA and fractions or random positioning")
     if anchor == "mca_ica_exit" and (name not in {"LMCA", "RMCA"} or position not in {"fractions", "random"}):
         raise ValueError(f"{name}: mca_ica_exit requires LMCA or RMCA and fractions or random positioning")
     if anchor == "mpa_connected_trunk" and (name != "MPA" or position not in {"fractions", "random"}):

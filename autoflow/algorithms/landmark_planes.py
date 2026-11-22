@@ -417,6 +417,44 @@ class ConnectionGraph:
         return [{"chain": arms, "anchor_nodes": [], "boundary_path_indices": [], "route_path_indices": chain}], ""
 
 
+def _placement_trace(selection, requested, spec, condition, spans, arm, smooth_paths, nominal, target, total, short):
+    """Record the exact path, measuring endpoint and resulting arc position."""
+    from_end = spec["position"] == "before_end" or spec.get("fraction_reference") == "flow_end"
+    anchor_arm = spans[-1] if from_end else spans[0]
+    from_path_end = bool(anchor_arm["reverse"]) != from_end
+    anchor_arc = anchor_arm["end"] if from_path_end else anchor_arm["start"]
+    path = anchor_arm["path_index"]
+    point = [float(np.interp(anchor_arc, anchor_arm["cumulative"], smooth_paths[path][:, i]))
+             for i in range(3)]
+    by_flow = spec.get("fraction_reference") or spec["position"] == "after_start" or spec["anchor"] == "flow_inlet_branch"
+    direction = "B" if from_end else "A" if by_flow else "C"
+    distance = total - nominal if from_end else nominal
+    return {
+        "path_selection": {
+            "policy": ("shortest_ba_route" if requested["anchor"] == "ba_pca_shortest_entry"
+                       else selection.get("path_selection") or requested.get("path_selection", "unique")),
+            "path_index": arm["path_index"], "label_interval_index": arm["span"]["segment_index"],
+            "interval_path_arc_mm": [arm["start"], arm["end"]],
+            "measurement_path_indices": [part["path_index"] for part in spans],
+            "reference_path_indices": selection.get("branch_ba_route_path_indices", selection["boundary_path_indices"]),
+            "selection_distance_mm": selection.get("branch_ba_distance_mm"),
+            "selection_origin_mm": selection.get("branch_ba_root_point_mm"),
+        },
+        "start": {
+            "requested_anchor": requested["anchor"], "effective_anchor": spec["anchor"],
+            "connection": selection.get("connection_kind"), "reference_labels": selection.get("reference_labels", []),
+            "path_index": path, "path_arc_mm": float(anchor_arc), "point_mm": point, "direction": direction,
+            "condition": condition, "fallback_reason": selection.get("fallback_reason"),
+        },
+        "position": {
+            "method": spec["position"], "interval_length_mm": float(total), "distance_mm": float(distance),
+            "fraction": float(distance / total) if spec["position"] == "fractions" else None,
+            "requested_offset_mm": float(spec.get("offset_mm", 5.)) if spec["position"] != "fractions" else None,
+            "midpoint_for_short_interval": bool(short), "plane_path_arc_mm": float(target),
+        },
+    }
+
+
 def generate_landmark_label_planes(context, name, value, rule, smooth_paths, segmentation_labels, spacing,
                                    qc, path_qc, *, origin=(0, 0, 0), mask4d=None, branch_labels=None, filter_defaults=None,
                                    support_cache=None):
@@ -541,10 +579,12 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                 path_qc[index]["label_rules"].append({"label_name": name, "segmentation_label": value,
                     "main_path_index": main_index, "placement_index": placement_index, "anchor": spec["anchor"]})
                 step = .5 * float(np.min(spacing))
+                target = arm["end"] - local if arm["reverse"] else arm["start"] + local
+                trace = _placement_trace(selection, requested_spec, spec, qc.get("label_presence_condition"),
+                                         spans, arm, smooth_paths, nominal, target, total, short)
                 trials = [local]
                 accepted, failure = None, "center_outside_label"
                 for distance in trials:
-                    target = arm["end"] - distance if arm["reverse"] else arm["start"] + distance
                     plane = _build_plane(smooth_paths[index], arm["cumulative"], target, index)
                     if int(_sample_path_labels(np.asarray([plane.center]), segmentation_labels, spacing, origin)[0]) != value:
                         continue
@@ -578,7 +618,7 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                         break
                     seen.add(signature)
                     plane.placement = {"schema": "autoflow.landmark_placement.v1", "anchor": spec["anchor"],
-                        "placement_index": placement_index, "position": spec["position"],
+                        "placement_index": placement_index, "position": spec["position"], "rule_trace": trace,
                         "anchor_nodes": selection["anchor_nodes"], "boundary_path_indices": selection["boundary_path_indices"],
                         "matched_arms": selection.get("matched_arms", {}), "route_path_indices": selection.get("route_path_indices", []),
                         "label_interval_mm": [float(arm["start"]), float(arm["end"])],
@@ -631,7 +671,7 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                     break
                 if accepted is None:
                     qc.setdefault("omitted_positions", []).append({"reason": failure, "placement_index": placement_index,
-                        "path_index": index, "main_path_index": main_index, "anchor": spec["anchor"]})
+                        "path_index": index, "main_path_index": main_index, "anchor": spec["anchor"], "rule_trace": trace})
                 else:
                     output.append(accepted)
                     record["actual_plane_count"] = 1

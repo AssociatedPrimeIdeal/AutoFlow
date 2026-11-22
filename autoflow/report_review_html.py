@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import struct
 
+from .report_brand import penguin_uri
 from .report_review_evidence import encode_json
 
 
@@ -157,12 +158,12 @@ def _plane(plane, metric_keys):
     label_name = re.sub(r" \[ID \d+\]$", "", plane["labelName"])
     name = plane["name"] or label_name
     return {"id": plane["id"], "index": plane["index"], "name": name,
-            "p": plane["center"], "normal": plane["normal"], "pathId": plane["pathId"], "r": 10,
+            "p": plane["center"], "normal": plane["normal"], "pathId": plane["pathId"],
             "series": [series.get(key, []) for key in metric_keys], "slices": slices,
             "summary": [plane["summary"]["cycleVolume"], metric.get("netflow_forward_mL_beat"),
                         metric.get("netflow_reverse_mL_beat")],
             "signedCycleVolume": plane["summary"]["cycleVolumeSigned"],
-            "validity": plane["stateLabel"]}
+            "validity": plane["stateLabel"], "placement": plane["placement"]}
 
 
 def _pattern_script(identifier, content, mime="application/octet-stream"):
@@ -195,6 +196,8 @@ def render_review_document(snapshot, model, sections, evidence):
     packed = {"phaseCount": max(1, model["phaseCount"]), "rr": model["rrMs"], "planes": planes,
               "bounds": bounds or [[0, 0, 0], [1, 1, 1]],
               "paths": spatial["paths"] if spatial_on else [],
+              "extractedPaths": snapshot.get("extracted_paths", []) if spatial_on else [],
+              "planeRules": snapshot.get("plane_rule_outcomes", []) if "qc" in sections else [],
               "surface": _surface(spatial) if spatial_on else [[], [], []],
               "boundary": spatial["segmentation"]["points"] if spatial_on else [],
               "skeleton": spatial["skeleton"] if spatial_on else [],
@@ -209,12 +212,16 @@ def render_review_document(snapshot, model, sections, evidence):
         "{{CASE_TITLE}}": escape(model["title"]),
         "{{CASE_META}}": escape(f'{model["phaseCount"]} acquired phases · {len(planes)} planes'),
         "{{SOURCE_EVIDENCE}}": evidence,
+        "{{PENGUIN_URI}}": penguin_uri(),
     }
-    template = re.sub(r"\{\{(?:CASE_TITLE|CASE_META|SOURCE_EVIDENCE)\}\}", lambda match: values[match[0]], template)
+    template = re.sub(r"\{\{(?:CASE_TITLE|CASE_META|SOURCE_EVIDENCE|PENGUIN_URI)\}\}", lambda match: values[match[0]], template)
     resources = assets.get("resources", {})
     script = [_pattern_script("caseData", encode_json(packed)),
               _pattern_script("resources", json.dumps(meta).replace("<", "\\u003c"),
                               "application/json")]
+    audit = snapshot.get("processing_audit") if {"qc", "images"} <= set(sections) else None
+    if audit:
+        script.append(_pattern_script("processingAudit", encode_json(audit)))
     for key, value in resources.items():
         if re.fullmatch(r"(?:wss|stream|path|tke|corr)Frame\d+|maskFrames", key):
             script.append(_pattern_script(key, value))

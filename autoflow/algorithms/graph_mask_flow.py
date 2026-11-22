@@ -188,8 +188,9 @@ def _sample_labels(labels, mask, indices, count):
     return np.broadcast_to(values, (len(indices), count))
 
 
-def weighted_flow_direction(points, flow, labels, mask, spacing, origin=(0, 0, 0)):
-    """Integrate signed tangent alignment using one native voxel per midpoint."""
+def weighted_flow_direction(points, flow, labels, mask, spacing, origin=(0, 0, 0), *,
+                            include_phase_score=False):
+    """Integrate signed tangent alignment and optionally score each phase separately."""
     spacing = np.broadcast_to(np.asarray(spacing, float), (3,))
     if np.any(~np.isfinite(spacing)) or np.any(spacing <= 0):
         raise ValueError("Velocity spacing must be finite and positive")
@@ -198,6 +199,8 @@ def weighted_flow_direction(points, flow, labels, mask, spacing, origin=(0, 0, 0
                   flow_direction_status="flow_unavailable", sampling="native_centerline_nearest",
                   weighting="none", min_spacing_mm=min_spacing, numerator=0., denominator=0.,
                   valid_segment_phase_pairs=0, midpoint_count=0, possible_segment_phase_pairs=0)
+    if include_phase_score:
+        result.update(phase_projection_numerator=0., phase_flow_confidence=None)
     if flow is None:
         return result
     field = np.asarray(flow)
@@ -206,6 +209,7 @@ def weighted_flow_direction(points, flow, labels, mask, spacing, origin=(0, 0, 0
     if field.ndim != 5 or field.shape[-1] != 3:
         raise ValueError("Expected native vector field with shape X,Y,Z,T,3")
     nt = field.shape[3]
+    phase_projection = np.zeros(nt, dtype=float) if include_phase_score else None
     for array in (labels, mask):
         if array is not None and (array.shape[:3] != field.shape[:3] or array.ndim not in (3, 4)
                                   or (array.ndim == 4 and array.shape[3] not in (1, nt))):
@@ -228,6 +232,8 @@ def weighted_flow_direction(points, flow, labels, mask, spacing, origin=(0, 0, 0
         projected = np.einsum("ntd,nd->nt", vectors, steps)
         speed_length = np.linalg.norm(vectors, axis=-1) * np.linalg.norm(steps, axis=1)[:, None]
         result["numerator"] += float(projected.sum())
+        if phase_projection is not None:
+            phase_projection += projected.sum(axis=0)
         result["denominator"] += float(speed_length.sum())
         result["valid_segment_phase_pairs"] += int(valid.sum())
     if result["denominator"] > 1e-12:
@@ -235,4 +241,8 @@ def weighted_flow_direction(points, flow, labels, mask, spacing, origin=(0, 0, 0
         result.update(flow_sign=-1 if alignment < 0 else 1, flow_alignment=alignment,
                       flow_confidence=abs(alignment), flow_signal_available=True,
                       flow_direction_status="reliable" if abs(alignment) >= .05 else "flow_direction_unreliable")
+        if phase_projection is not None:
+            numerator = float(np.abs(phase_projection).sum())
+            result.update(phase_projection_numerator=numerator,
+                          phase_flow_confidence=float(np.clip(numerator / result["denominator"], 0., 1.)))
     return result

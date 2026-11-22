@@ -727,7 +727,7 @@ def build_quality_report(workspace, source_path="", run_context=None):
             reason = record.get("reason")
             if reason not in {"preserve_component", "preserve_positive_label_coverage"}:
                 continue
-            score, cutoff = record.get("direction_confidence"), record.get("flow_threshold")
+            score, cutoff = record.get("flow_C", record.get("direction_confidence")), record.get("flow_threshold")
             if score is None or cutoff is None or not np.isfinite(score) or not score < cutoff:
                 continue
             points = record.get("points_mm", [])

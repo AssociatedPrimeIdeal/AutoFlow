@@ -164,7 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--junction-cluster-min-cycle-rank", type=int, default=None,
         help="Minimum independent-cycle count for a junction-cluster candidate (default: 2).")
     parser.add_argument("--cycle-flow-threshold", type=float, default=None,
-                        help="Delete positive-label paths, including cross-label paths, with Flow C strictly below this value in [0, 1] (default: 0.25); zero disables deletions.")
+                        help="Delete positive-label paths, including cross-label paths, with per-phase Flow C strictly below this value in [0, 1] (default: 0.25); zero disables deletions.")
     cycle_guard = parser.add_mutually_exclusive_group()
     cycle_guard.add_argument("--cycle-preserve-connectivity", dest="cycle_preserve_connectivity", action="store_true",
                              help="Keep each surviving component connected and retain positive-label coverage. Terminals and whole components may be removed (default).")

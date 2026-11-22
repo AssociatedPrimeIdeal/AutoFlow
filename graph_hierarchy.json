@@ -129,12 +129,13 @@
       "undirected_cycle_rank": 0,
       "graph_connectivity": 26,
       "cycle_cleanup": {
-        "schema": "autoflow.flow_cycle_cleanup.v6",
+        "schema": "autoflow.flow_cycle_cleanup.v7",
         "connectivity_scope": "full_physical_graph",
         "status": "unchanged",
         "algorithm": "flow_alignment_filter",
         "sampling": "native_centerline_nearest",
         "flow_threshold": 0.25,
+        "score_aggregation": "sum_abs_per_phase",
         "preserve_connectivity": true,
         "stage": "before_terminal_pruning",
         "policy": "all_positive_labels",
@@ -447,6 +448,7 @@
             "length_mm": 44.0,
             "direction_status": "reliable",
             "direction_confidence": 1.0,
+            "flow_C": 1.0,
             "flow_alignment": 1.0,
             "flow_threshold": 0.25,
             "flow_evidence": {
@@ -462,7 +464,9 @@
               "denominator": 2640.0,
               "valid_segment_phase_pairs": 88,
               "midpoint_count": 44,
-              "possible_segment_phase_pairs": 88
+              "possible_segment_phase_pairs": 88,
+              "phase_projection_numerator": 2640.0,
+              "phase_flow_confidence": 1.0
             },
             "decision": "retained",
             "evaluation_pass": 1,

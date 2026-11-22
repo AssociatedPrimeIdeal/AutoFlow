@@ -43,9 +43,10 @@ def _cleanup_evidence(workspace):
             curve = np.asarray(record.get('points_mm', []), dtype=float).reshape(-1, 3)
             identifier = str(record.get('audit_id') or hashlib.sha256(
                 json.dumps((group, record.get('reason'), sorted(map(tuple, curve.tolist())))).encode()).hexdigest()[:16])
+            score = record.get('flow_C', record.get('direction_confidence'))
             item = dict(unit_id=identifier, group_name=group, label_id=record.get('label'),
                 node_labels=record.get('node_labels'),
-                C=None if record.get('reason') == 'flow_signal_unavailable' else record.get('direction_confidence'),
+                C=None if record.get('reason') == 'flow_signal_unavailable' else score,
                 raw_C=record.get('direction_confidence') if record.get('reason') == 'flow_signal_unavailable' else None,
                 signed_alignment=record.get('flow_alignment'),
                 threshold=record.get('flow_threshold', report.get('flow_threshold')),

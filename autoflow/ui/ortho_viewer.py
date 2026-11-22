@@ -19,7 +19,10 @@ from skimage.measure import find_contours
 
 from ..algorithms.metrics import _build_plane_slice_region, _resolve_plane_roi_frame, _target_label_for_plane
 from ..algorithms.surfaces import _build_branch_grid, _extract_surface
-from .contour_edit import new_contour_from_stroke, polygon_area, replace_contour_segment
+from .contour_edit import (
+    Livewire, finish_anchored_contour, new_contour_from_stroke, polygon_area,
+    replace_contour_segment, spline_contour,
+)
 from .slice_view import PLANE_SPECS, SliceView, make_colormap, make_label_overlay, plane_orientation_labels, anatomical_plane_title
 from ..algorithms.slice_streamlines import trace_planar_streamlines, project_streamline_slab, limit_polyline_length
 from ..algorithms.streamlines import generate_streamlines_at_t
@@ -206,7 +209,10 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self._streamline_cache = {}
         self._plane_region_surface_cache = {}
         self._contour_stroke = []
-        self._contour_preview = None
+        self._contour_anchors = []
+        self._livewire_segments = []
+        self._livewire = None
+        self._spline_drag_index = None
         self._edit_boundary = None
         self._edit_boundary_ready = False
         self._contour_display_override = None
@@ -326,6 +332,14 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self.btn_edit_contour.setCheckable(True)
         self.btn_edit_contour.setEnabled(False)
         self.btn_edit_contour.toggled.connect(self._toggle_plane_roi_editor)
+        self.combo_contour_tool = QtWidgets.QComboBox()
+        self.combo_contour_tool.setAccessibleName("Contour tool")
+        for mode in ("Freehand", "Spline", "Livewire"):
+            self.combo_contour_tool.addItem(mode, mode.lower())
+        self.combo_contour_tool.setToolTip(
+            "Freehand: drag. Spline and Livewire: click to set anchors, then click the first anchor to close."
+        )
+        self.combo_contour_tool.currentIndexChanged.connect(self._contour_tool_changed)
         self.check_roi_all_frames = QtWidgets.QCheckBox("All phases")
         self.check_roi_all_frames.setChecked(True)
         self.check_roi_all_frames.setToolTip(
@@ -344,6 +358,10 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self.btn_reset_plane_roi.setText("Reset contour")
         self.btn_reset_plane_roi.setToolTip("Remove contour edits in the selected scope")
         self.btn_reset_plane_roi.clicked.connect(self._reset_plane_roi)
+        self.btn_track_plane_roi = QtWidgets.QToolButton()
+        self.btn_track_plane_roi.setText("Track phases")
+        self.btn_track_plane_roi.setToolTip("Follow the current ROI through the cardiac cycle using magnitude images.")
+        self.btn_track_plane_roi.clicked.connect(self._request_track_plane_roi)
         self.btn_apply_plane_roi = semantic_button(QtWidgets.QToolButton(), "apply")
         self.btn_apply_plane_roi.setText("Apply ROI")
         self.btn_apply_plane_roi.clicked.connect(self._apply_plane_roi)
@@ -402,9 +420,12 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         contour_ctrl.addWidget(self.btn_undo_plane_roi, 0, 0)
         contour_ctrl.addWidget(self.btn_redo_plane_roi, 0, 1)
         contour_ctrl.addWidget(self.btn_reset_plane_roi, 0, 2)
-        contour_ctrl.addWidget(self.check_roi_all_frames, 1, 0, 1, 3)
+        contour_ctrl.addWidget(self.combo_contour_tool, 1, 0, 1, 2)
+        contour_ctrl.addWidget(self.check_roi_all_frames, 1, 2)
         contour_ctrl.addWidget(self.btn_apply_plane_roi, 2, 0, 1, 2)
         contour_ctrl.addWidget(self.btn_cancel_plane_roi, 2, 2)
+        contour_ctrl.addWidget(self.btn_track_plane_roi, 3, 0, 1, 3)
+        self.btn_track_plane_roi.hide()
         self.btn_apply_plane_roi.hide()
         self.btn_cancel_plane_roi.hide()
         contour_layout.addWidget(self.roi_edit_tools)
@@ -482,6 +503,12 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             view.contourStrokeStarted.connect(self._on_contour_stroke_started)
             view.contourStrokeMoved.connect(self._on_contour_stroke_moved)
             view.contourStrokeFinished.connect(self._on_contour_stroke_finished)
+
+        plane_slice = self.slice_views["axial"]
+        plane_slice.contourPointClicked.connect(self._on_contour_point_clicked)
+        plane_slice.contourPointHovered.connect(self._on_livewire_cursor)
+        plane_slice.contourAnchorDragged.connect(self._on_spline_anchor_dragged)
+        plane_slice.contourAnchorUndoRequested.connect(self._undo_contour_anchor)
 
         self._reset_shortcut = QtGui.QShortcut(QtGui.QKeySequence("R"), self)
         self._reset_shortcut.setContext(QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -1129,6 +1156,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self.refresh()
 
     def _on_content_changed(self, _):
+        self._discard_anchored_contour()
         cfg = self.display_state()["image"]
         self._manual_levels = (cfg["low"], cfg["high"]) if cfg["range_mode"] == "manual" else None
         self.refresh(update_plane=False)
@@ -1150,7 +1178,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
                 self._cancel_plane_roi()
         self.roi_edit_tools.hide()
         self._contour_stroke = []
-        self._contour_preview = None
+        self._discard_anchored_contour()
         self._edit_boundary = None
         self._edit_boundary_ready = False
         for view in self.slice_views.values():
@@ -1198,8 +1226,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             self.btn_cancel_plane_roi.show()
 
         self.roi_edit_tools.show()
-        for name, view in self.slice_views.items():
-            view.set_contour_editing(name == "axial")
+        self._contour_tool_changed()
         self._edit_boundary = self._current_edit_boundary()
         self._edit_boundary_ready = True
         self._prewarm_contour_support_mesh(plane_idx, self._edit_boundary)
@@ -1266,17 +1293,156 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self._roi_edit_frame = int(self.workspace.current_t)
         self._roi_scope_base = copy.deepcopy(plane.roi_edit_operations)
         self._contour_stroke = []
-        self._contour_preview = self._contour_display_override = self._edit_boundary = None
+        self._discard_anchored_contour()
+        self._contour_display_override = self._edit_boundary = None
         self._edit_boundary_ready = False
         for view in self.slice_views.values():
             view.clear_contour_draft()
+
+    def _contour_tool_changed(self, *_args):
+        self._contour_stroke = []
+        self._discard_anchored_contour()
+        active = self._roi_transaction is not None
+        mode = self.combo_contour_tool.currentData()
+        self.slice_views["axial"].clear_contour_draft()
+        self.slice_views["axial"].set_contour_editing(active, mode)
+        if active and mode != "freehand":
+            self._show_contour_message("Click to place anchors. Click the first anchor or double-click to close.")
+
+    def _show_contour_message(self, message):
+        status_bar = getattr(self.window(), "statusBar", None)
+        if status_bar is not None:
+            status_bar().showMessage(message, 4500)
+
+    def _discard_anchored_contour(self):
+        if not self._contour_anchors:
+            return False
+        self._contour_anchors.clear()
+        self._livewire_segments.clear()
+        self._livewire = None
+        self._spline_drag_index = None
+        self.slice_views["axial"].clear_contour_draft()
+        return True
+
+    def _nearest_contour_anchor(self, point):
+        pixel_size = self.slice_views["axial"].view_box.viewPixelSize()
+        delta = (np.asarray(self._contour_anchors) - point) / np.maximum(np.abs(pixel_size), 1e-8)
+        distances = np.linalg.norm(delta, axis=1)
+        nearest = int(np.argmin(distances))
+        return nearest if distances[nearest] <= 7.0 else None
+
+    def _livewire_polyline(self, tail=()):
+        segments = list(self._livewire_segments)
+        if len(tail) > 1:
+            segments.append(tail)
+        if not segments:
+            return self._contour_anchors
+        return np.vstack([segments[0], *(segment[1:] for segment in segments[1:])])
+
+    def _render_contour_anchors(self):
+        view = self.slice_views["axial"]
+        view.set_contour_anchors(self._contour_anchors)
+        if self._livewire is None:
+            points = spline_contour(self._contour_anchors, self._contour_spacing(), closed=False)
+        else:
+            points = self._livewire_polyline()
+        view.set_contour_draft(points)
+
+    def _on_contour_point_clicked(self, u, v, finish=False):
+        self._sync_roi_edit_phase()
+        mode = self.combo_contour_tool.currentData()
+        if self._roi_transaction is None or mode == "freehand":
+            return
+        point = (float(u), float(v))
+        anchors = self._contour_anchors
+        if anchors:
+            nearest = self._nearest_contour_anchor(point)
+            if nearest is not None:
+                if finish or (nearest == 0 and len(anchors) >= 3):
+                    self._finish_anchored_contour()
+                return
+        elif finish:
+            return
+
+        if mode == "livewire":
+            if not anchors:
+                inputs = self.slice_views["axial"].contour_image()
+                if inputs is None:
+                    self._show_contour_message("Livewire needs a scalar image on the measurement slice.")
+                    return
+                self._livewire = Livewire(*inputs)
+                if not self._livewire.set_anchor(point):
+                    self._livewire = None
+                    self._show_contour_message("Place an anchor inside the image.")
+                    return
+            else:
+                path = self._livewire.path_to(point)
+                if len(path) < 2:
+                    self._show_contour_message("Choose a distinct anchor connected to the last one.")
+                    return
+                self._livewire_segments.append(path)
+                self._livewire.set_anchor(point)
+        anchors.append(point)
+        self.slice_views["axial"].plot.setFocus(QtCore.Qt.FocusReason.MouseFocusReason)
+        self._render_contour_anchors()
+        if finish:
+            self._finish_anchored_contour()
+
+    def _on_livewire_cursor(self, u, v):
+        if self._livewire is not None:
+            path = self._livewire.path_to((u, v))
+            self.slice_views["axial"].set_contour_draft(self._livewire_polyline(path))
+
+    def _on_spline_anchor_dragged(self, start_u, start_v, u, v, start, finish):
+        if not self._contour_anchors:
+            return
+        if start:
+            self._spline_drag_index = self._nearest_contour_anchor((start_u, start_v))
+        if self._spline_drag_index is not None:
+            self._contour_anchors[self._spline_drag_index] = (u, v)
+            self._render_contour_anchors()
+        if finish:
+            self._spline_drag_index = None
+
+    def _undo_contour_anchor(self):
+        if len(self._contour_anchors) <= 1:
+            self._discard_anchored_contour()
+            return
+        self._contour_anchors.pop()
+        if self._livewire is not None:
+            self._livewire_segments.pop()
+            self._livewire.set_anchor(self._contour_anchors[-1])
+        self._render_contour_anchors()
+
+    def _finish_anchored_contour(self):
+        if not self._contour_anchors:
+            return True
+        if len(self._contour_anchors) < 3:
+            self._show_contour_message("Place at least three anchors to close the contour.")
+            return False
+        spacing = self._contour_spacing()
+        livewire = self._livewire is not None
+        if livewire:
+            closing = self._livewire.path_to(self._contour_anchors[0])
+            if len(closing) < 2:
+                self._show_contour_message("Livewire could not close the contour.")
+                return False
+            points = self._livewire_polyline(closing)[:-1]
+        else:
+            points = spline_contour(self._contour_anchors, spacing, closed=True)
+        contour, message = finish_anchored_contour(points, spacing, livewire=livewire)
+        if contour is None:
+            self._show_contour_message(message)
+            return False
+        self._discard_anchored_contour()
+        self._commit_contour(contour, message)
+        return True
 
     def _on_contour_stroke_started(self, plane_name, u, v):
         self._sync_roi_edit_phase()
         if plane_name != "axial" or self._selected_plane_idx is None:
             return
         self._contour_stroke = [(float(u), float(v))]
-        self._contour_preview = None
         self.slice_views["axial"].set_contour_draft(self._contour_stroke)
 
     def _on_contour_stroke_moved(self, plane_name, u, v):
@@ -1286,13 +1452,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         if np.linalg.norm(point - np.asarray(self._contour_stroke[-1])) < self._contour_spacing() * 0.25:
             return
         self._contour_stroke.append((float(u), float(v)))
-        # Keep drag-time feedback lightweight. Show the live stroke as the
-        # green preview; exact boundary intersection, smoothing, and
-        # validation run once when the stroke is released.
-        self.slice_views["axial"].set_contour_draft(
-            self._contour_stroke,
-            self._contour_stroke if len(self._contour_stroke) >= 3 else None,
-        )
+        self.slice_views["axial"].set_contour_draft(self._contour_stroke)
 
     def _on_contour_stroke_finished(self, plane_name):
         if plane_name != "axial" or not self._contour_stroke:
@@ -1304,10 +1464,25 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         if contour is None:
             self._edit_boundary = None
             self._edit_boundary_ready = False
+            if len(stroke) >= 2:
+                self._show_contour_message(message)
             return
         self._commit_contour(contour, message)
-        self._edit_boundary = None
-        self._edit_boundary_ready = False
+
+    def _request_track_plane_roi(self):
+        parent = self._unified_plane_session()
+        if parent is None:
+            return
+        if self._contour_anchors:
+            self._show_contour_message("Close the current contour before tracking phases.")
+            return
+        boundary = self._current_edit_boundary()
+        if boundary is None:
+            self._show_contour_message("Draw a closed reference contour before tracking phases.")
+            return
+        index = self._selected_plane_idx
+        polygon = self._contour_basis_points(boundary, self.workspace.planes[index], to_display=False)
+        parent._track_plane_roi(index, polygon)
 
     def _current_edit_boundary(self):
         plane_idx = self._selected_plane_idx
@@ -1391,6 +1566,8 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         else:
             operations[frame_key] = [{"mode": "replace", "polygon": canonical_contour.tolist()}]
         plane.roi_edit_operations = operations
+        self._edit_boundary = None
+        self._edit_boundary_ready = False
         self._cache.pop("plane_region", None)
         self._cache.pop("plane_content", None)
         self._cache.pop("plane_contours", None)
@@ -2364,6 +2541,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
                 display_contours = override[2]
                 polygon = np.asarray(override[3], dtype=float).reshape(-1, 2)
                 if display_contours is not None and len(polygon) >= 3:
+                    polygon = np.vstack((polygon, polygon[0]))
                     updated = list(display_contours)
                     cyan = [i for i, item in enumerate(updated) if item[1] == "#00f5d4"]
                     if cyan:

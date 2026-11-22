@@ -17,6 +17,7 @@ from .core.plane_state import metric_validity, selected_metric, workspace_signat
 from .quality import _json_value, build_quality_report
 from .qc_locations import iter_issues
 from .plane_io import plane_names
+from .report_processing import build_processing_audit
 
 
 def _report_json_value(value):
@@ -44,13 +45,15 @@ def _processing_steps(workspace):
         flow_step = ("Flow-C filtering", flow.get("removed_paths"), "low flow agreement")
         loop_paths = flow.get("loop_path_cleanup")
         loop_steps = (("Loop path cleanup", loop_paths["removed_paths"], "lowest Flow-C on loop"),) if loop_paths else ()
+        clip_step = ("Mask clipping", clip.get("records"), "outside mask")
+        ring_step = ("Terminal ring removal", junction.get("terminal_rings"), "single attachment")
+        clip_before_ring = flow.get("schema") == "autoflow.flow_cycle_cleanup.v7"
         # Saved graphs from the earlier pipeline evaluated Flow-C first.
         ordered = (area_step, flow_step) if opening.get("schema") == "autoflow.lumen_cycle_opening.v2" else (flow_step, area_step)
         for name, rows, reason in (
             ("Triangle contraction", junction.get("triangle_records"), "contracted triangle"),
             ("Junction routing", junction.get("removed_edges"), "outside required junction routes"),
-            ("Terminal ring removal", junction.get("terminal_rings"), "single attachment"),
-            ("Mask clipping", clip.get("records"), "outside mask"),
+            *((clip_step, ring_step) if clip_before_ring else (ring_step, clip_step)),
             *ordered,
             *loop_steps,
             ("Terminal pruning", flow.get("terminal_records"), "short terminal"),
@@ -72,6 +75,40 @@ def _processing_steps(workspace):
                     "action": record.get("decision", "removed"),
                     "reason": str(record.get("reason", reason)).replace("_", " "), "points": points})
     return list(steps.values())
+
+
+def _plane_rule_outcomes(plane_qc):
+    qc = plane_qc.get("plane_layout", plane_qc)
+    rejected = [row for row in qc.get("planes", []) if not row.get("valid", True)]
+    errors = {row["label_name"]: row.get("reasons", {}) for row in qc.get("errors", [])}
+    return [
+        {
+            "label": row["label_name"], "status": row["status"],
+            "requested": row["requested_plane_count"], "placed": row["actual_plane_count"],
+            "reason": row.get("reason"), "excluded": row.get("excluded_plane_counts", {}),
+            "placements": row.get("placements", []), "condition": row.get("label_presence_condition"),
+            "configured_per_path": row.get("plane_count_per_main_path"),
+            "failure_reasons": list(errors.get(row["label_name"]) or row.get("selection_warnings", [])),
+            "omitted": list(row.get("omitted_positions", [])) + [
+                item for item in rejected if item.get("segmentation_label") == row["segmentation_label"]
+            ],
+        }
+        for row in qc.get("labels", [])
+        if row.get("status") not in {"disabled", "not_configured"}
+        and (row.get("status") != "label_absent" or row["label_name"] in errors)
+    ]
+
+
+def _extracted_paths(workspace):
+    rows = []
+    for index, raw in enumerate(workspace.centerline_paths[:400]):
+        points = np.asarray(raw)
+        if len(points) < 2 or not np.isfinite(points).all():
+            continue
+        indices = np.linspace(0, len(points) - 1, min(256, len(points)), dtype=int)
+        group = workspace.path_info[index].get("group_name", "") if index < len(workspace.path_info) else ""
+        rows.append({"id": index, "group": group, "points": points[indices].tolist()})
+    return rows
 
 
 def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, quality_report=None,
@@ -120,10 +157,18 @@ def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, qual
                        "normal": np.asarray(plane.normal).tolist(), "path_index": plane.path_index,
                        "segmentation_label": int(getattr(plane, "segmentation_label", 0) or 0),
                        "group": plane.group_name, "validity": state, "metrics": metric, "review_slices": slices,
-                       "roi_operations": copy.deepcopy(plane.roi_edit_operations)})
+                       "roi_operations": copy.deepcopy(plane.roi_edit_operations),
+                       "placement": copy.deepcopy(plane.placement)})
+    audit_groups = []
+    if include_spatial:
+        audit_groups = (workspace.graph_hierarchy or {}).get("groups") or [
+            {"group_name": group, "cycle_cleanup": state.get("cycle_cleanup")}
+            for group, state in workspace.multilabel_groups.items()
+        ]
     payload = {"schema": "autoflow.report.v1", "template_version": 3,
         "created_at": datetime.now(timezone.utc).isoformat(), "dependency_signature": signature,
-        "analysis_revision": workspace.analysis_revision, "source": str(workspace.paths.flow_path),
+        "analysis_revision": workspace.analysis_revision, "source": str(
+            workspace.input_state.metadata.get("autoflow_source_path") or workspace.paths.flow_path),
         "source_metadata": copy.deepcopy(workspace.input_state.metadata),
         "segmentation_source": workspace.segmentation.active_source,
         "segmentation_provenance": workspace.get_active_segmentation_provenance(),
@@ -134,6 +179,9 @@ def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, qual
         "rr_ms": float(workspace.rr), "phase_count": workspace.time_count(),
         "artifact_signatures": dict(workspace.derived.artifact_signatures),
         "processing_steps": _processing_steps(workspace) if include_spatial else [],
+        "processing_audit": build_processing_audit(audit_groups),
+        "extracted_paths": _extracted_paths(workspace) if include_spatial else [],
+        "plane_rule_outcomes": _plane_rule_outcomes(workspace.derived.plane_qc or {}),
         "graph_review_outputs": {group: state.get("graph_review_outputs", {})
                                  for group, state in workspace.multilabel_groups.items()} if include_spatial else {},
         "planes": planes, "quality": quality, "pwv": copy.deepcopy(workspace.derived.pwv_results),

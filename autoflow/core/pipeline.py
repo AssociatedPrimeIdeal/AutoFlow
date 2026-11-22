@@ -1773,10 +1773,6 @@ class PipelineEngine:
                 review_stages["Junction routing"] = local_graph
                 junction_cleanup["triangle_records"] = triangle_records
                 group_state["junction_cluster_cleanup"] = junction_cleanup
-                from ..algorithms.graph import remove_terminal_rings
-                local_graph, terminal_rings = remove_terminal_rings(local_graph)
-                junction_cleanup["terminal_rings"] = terminal_rings
-                review_stages["Terminal ring removal"] = local_graph
                 from ..algorithms.graph_mask_flow import clip_graph_to_working_mask
                 working_mask = group_state.get("skeleton_geometry_mask")
                 if working_mask is None:
@@ -1784,6 +1780,17 @@ class PipelineEngine:
                 local_graph, mask_clip = clip_graph_to_working_mask(local_graph, working_mask, geometry_spacing)
                 native_group = group_state.get("segmask_binary")
                 review_stages["Mask clipping"] = local_graph
+                from ..algorithms.graph import remove_terminal_rings
+                local_graph, terminal_rings = remove_terminal_rings(local_graph)
+                junction_cleanup["terminal_rings"] = terminal_rings
+                review_stages["Terminal ring removal"] = local_graph
+                boundary_nodes = mask_clip.get("boundary_nodes", ())
+                if boundary_nodes and terminal_rings:
+                    # Ring cleanup compacts graph nodes before Flow-C samples these endpoints.
+                    removed = {node for ring in terminal_rings for node in ring["input_node_indices"][1:-1]}
+                    removed_sorted = sorted(removed)
+                    boundary_nodes = [node - int(np.searchsorted(removed_sorted, node))
+                                      for node in boundary_nodes if node not in removed]
                 from ..algorithms.cycle_opening import open_redundant_cycles
                 local_graph, opening = open_redundant_cycles(local_graph,
                     group_state.get("skeleton_geometry_mask", group_state.get("geometry_mask_3d")), geometry_spacing)
@@ -1791,7 +1798,7 @@ class PipelineEngine:
                 local_graph, cycle_cleanup = remove_intralabel_cycles(local_graph, geometry_labels,
                     geometry_spacing, flow_spacing=ws.resolution, support_mask=group_state.get("skeleton_geometry_mask"), flow=ws.flow_raw,
                     temporal_mask=native_group, native_labels=ws.segmask_labels,
-                    boundary_nodes=mask_clip.get("boundary_nodes", ()), flow_threshold=group_params.cycle_flow_threshold,
+                    boundary_nodes=boundary_nodes, flow_threshold=group_params.cycle_flow_threshold,
                     preserve_connectivity=group_params.cycle_preserve_connectivity)
                 review_stages["Flow-C filtering"] = local_graph
                 if group_params.loop_path_cleanup_enabled:
@@ -2584,7 +2591,8 @@ class PipelineEngine:
                         if by_label:
                             source_plane = original_planes[original_index]
                             record.update(main_path_index=source_plane._main_path_index,
-                                          main_path_fraction=source_plane._main_path_fraction)
+                                          main_path_fraction=source_plane._main_path_fraction,
+                                          rule_trace=source_plane.placement.get("rule_trace"))
                         support_records[original_index] = record
                         if record["valid"]:
                             kept_indices.append(original_index)

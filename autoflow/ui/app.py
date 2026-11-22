@@ -4339,8 +4339,16 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             self.spin_next_plane_offset.setValue(self._next_plane_offset())
             del blocker
 
-        self.ortho_viewer.show_plane_metric_summary = editing
-        self.ortho_viewer.label_plane_metric.setVisible(editing and self.ortho_viewer.display_state()["guides"]["values"])
+        viewer = self.ortho_viewer
+        contour_available = selected and not geometry_editing
+        viewer.btn_edit_contour.setEnabled(contour_available)
+        viewer.contour_controls.setVisible(contour_available)
+        viewer.show_plane_metric_summary = editing
+        viewer.label_plane_metric.setVisible(editing and viewer.display_state()["guides"]["values"])
+        can_track = editing and viewer._roi_transaction is not None and self.workspace.time_count() > 1
+        viewer.btn_track_plane_roi.setVisible(can_track)
+        plane_id = self.workspace.planes[int(self._selected_plane_index)].plane_id if can_track else None
+        viewer.btn_track_plane_roi.setEnabled(can_track and not self._plane_jobs.is_tracking(plane_id))
         self._queue_detail_refresh()
         self._sync_image_preset()
 

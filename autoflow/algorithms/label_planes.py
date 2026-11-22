@@ -278,11 +278,12 @@ def generate_label_planes(paths, segmentation_labels, label_map, rules, *,
         condition_applied = None
         if condition and rule["plane_count"] > 0 and value in present:
             required = [(label_map or {}).get(label) for label in condition["labels"]]
-            condition_applied = all(label is not None and (
+            required_presence = [bool(label is not None and (
                 int(label) in present or (
                     source_segmentation is not None and np.any(source_segmentation == int(label))
                 )
-            ) for label in required)
+            )) for label in required]
+            condition_applied = all(required_presence)
             if condition_applied:
                 rule = dict(rule, plane_count=condition["plane_count"], placements=condition["placements"])
         placement_paths = smooth_paths
@@ -311,6 +312,8 @@ def generate_label_planes(paths, segmentation_labels, label_map, rules, *,
               "status": "label_absent"}
         if condition_applied is not None:
             qc["label_presence_condition_applied"] = condition_applied
+            qc["label_presence_condition"] = {"required": condition["labels"],
+                                              "available": required_presence, "applied": condition_applied}
         labels_qc.append(qc)
         if rule["plane_count"] == 0:
             qc.update(status="disabled", reason="disabled_by_plane_config")

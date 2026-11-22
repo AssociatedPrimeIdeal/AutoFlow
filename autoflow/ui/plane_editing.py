@@ -149,13 +149,17 @@ class PlaneEditingMixin:
         if self._plane_edit_session is None or self._plane_edit_session['index'] != int(index):
             return
         self.ortho_viewer.refresh_plane_contours()
-        self._queue_draft_plane_flow()
+        self._queue_draft_plane_flow(immediate=True)
         self._refresh_plane_edit_controls()
 
     def _toggle_plane_contour_tool(self, checked):
         viewer = self.ortho_viewer
         index = viewer._selected_plane_idx
         if not checked:
+            if index is not None and 0 <= int(index) < len(self.workspace.planes):
+                plane_id = self.workspace.planes[int(index)].plane_id
+                if self._plane_jobs.is_tracking(plane_id):
+                    self._plane_jobs.cancel_plane(plane_id)
             viewer._roi_transaction = None
             viewer._stop_plane_roi_editor()
             viewer.set_plane_rotation_enabled(self._plane_edit_enabled)
@@ -184,8 +188,7 @@ class PlaneEditingMixin:
         viewer.roi_edit_tools.layout().addWidget(viewer.btn_reset_plane_roi, 0, 0, 1, 3)
         viewer.btn_apply_plane_roi.hide()
         viewer.btn_cancel_plane_roi.hide()
-        for name, view in viewer.slice_views.items():
-            view.set_contour_editing(name == 'axial')
+        viewer._contour_tool_changed()
         viewer._edit_boundary = viewer._current_edit_boundary()
         viewer._edit_boundary_ready = True
         self._refresh_plane_edit_controls()
@@ -920,6 +923,9 @@ class PlaneEditingMixin:
         if session is None:
             return self._legacy_finalize_plane_drag(plane_idx)
         plane = self.workspace.planes[session["index"]]
+        if self._plane_jobs.is_tracking(plane.plane_id):
+            self.statusBar().showMessage("Tracking phases. Wait for the result or cancel the calculation.", 5000)
+            return
         if not np.all(np.isfinite(plane.center)) or not np.all(np.isfinite(plane.normal)) or np.linalg.norm(plane.normal) <= 1e-12:
             self.log("Enter finite coordinates and a non-zero plane normal before Done.")
             return
@@ -931,6 +937,8 @@ class PlaneEditingMixin:
             if np.any(plane.center < 0) or np.any(plane.center > bounds):
                 self.log("Plane center is outside the loaded physical field of view. Move it inside before Done.")
                 return
+        if not self.ortho_viewer._finish_anchored_contour():
+            return
         # ROI strokes are stored in the canonical plane basis even while the
         # display uses continuously transported axes. Do not overwrite new
         # strokes with the contours from the start of this edit.
@@ -1089,6 +1097,7 @@ class PlaneEditingMixin:
         source = self._plane_draft_redo if redo else self._plane_draft_undo
         target = self._plane_draft_undo if redo else self._plane_draft_redo
         if source:
+            self.ortho_viewer._discard_anchored_contour()
             index = self._plane_edit_session["index"]
             target.append({"plane": copy.deepcopy(self.workspace.planes[index]), "u": copy.deepcopy(self._plane_axis_u), "v": copy.deepcopy(self._plane_axis_v)})
             state = source.pop()
@@ -1178,6 +1187,60 @@ class PlaneEditingMixin:
         self._plane_jobs.submit(payload)
         self.statusBar().showMessage(f"Updating plane {index} {'flow preview' if preview else 'measurements'}…")
 
+    def _track_plane_roi(self, index, polygon):
+        ws = self.workspace
+        mag = ws.mag_raw
+        nt = ws.time_count()
+        if mag is None or mag.ndim != 4 or mag.shape[3] != nt or nt < 2:
+            self.statusBar().showMessage("Tracking requires a magnitude image for each cardiac phase.", 5000)
+            return
+        plane = ws.planes[index]
+        self._plane_flow_timer.stop()
+        self._plane_edit_session.pop("tracking_note", None)
+        self._plane_jobs.submit({
+            "plane": copy.deepcopy(plane),
+            "signature": plane_signature(plane),
+            "input_signature": workspace_signature(ws, include_analysis=False),
+            "data": {},
+            "track_roi": {
+                "mag": mag,
+                "spacing": np.asarray(ws.resolution, dtype=float).copy(),
+                "basis": np.asarray(self.ortho_viewer._canonical_plane_axes(plane.normal)),
+                "reference_frame": int(ws.current_t),
+                "polygon": polygon.copy(),
+            },
+        })
+        self._refresh_plane_edit_controls()
+        self.statusBar().showMessage(f"Tracking plane {index} through {nt} cardiac phases…")
+
+    def _tracked_plane_roi_ready(self, index, result):
+        ws = self.workspace
+        viewer = self.ortho_viewer
+        session = self._plane_edit_session
+        if (session is None or session["index"] != index or viewer._roi_transaction is None
+                or result["request"]["track_roi"]["mag"] is not ws.mag_raw):
+            return
+        note = result["tracking_note"]
+        self.log(note)
+        updates = result["tracked_operations"]
+        if updates:
+            self._record_plane_roi_draft()
+            plane = ws.planes[index]
+            plane.roi_edit_operations.update(updates)
+            # Editing a single frame after tracking should preserve other frames.
+            blocker = QtCore.QSignalBlocker(viewer.check_roi_all_frames)
+            viewer.check_roi_all_frames.setChecked(False)
+            del blocker
+            viewer._roi_scope_base = copy.deepcopy(plane.roi_edit_operations)
+            viewer._edit_boundary = viewer._contour_display_override = None
+            viewer._edit_boundary_ready = False
+            for group in ("plane_region", "plane_content", "plane_contours", "plane_roi_history"):
+                viewer._cache.pop(group, None)
+            session["auto_contour_initialized"] = True
+            session["tracking_note"] = note
+            self._plane_roi_preview_changed(index)
+        self.statusBar().showMessage(note, 10000)
+
     @QtCore.Slot(object)
     def _plane_result_ready(self, result):
         request = result["request"]
@@ -1186,6 +1249,9 @@ class PlaneEditingMixin:
             return
         index = next((i for i, p in enumerate(ws.planes) if p.plane_id == request["plane"].plane_id), None)
         if index is None or plane_signature(ws.planes[index]) != request["signature"]:
+            return
+        if request.get("track_roi") is not None:
+            self._tracked_plane_roi_ready(index, result)
             return
         is_preview = bool(request.get('preview'))
         if is_preview:
@@ -1219,7 +1285,8 @@ class PlaneEditingMixin:
             self._refresh_plane_curve_metric_options()
             self._refresh_analysis_panel()
             self.ortho_viewer._update_plane_metric_label()
-            contour_note = result.get('contour_note')
+            tracking_note = self._plane_edit_session.pop("tracking_note", None)
+            contour_note = result.get('contour_note') or tracking_note
             self.statusBar().showMessage(contour_note or f"Plane {index} flow preview updated.",
                                          8000 if contour_note else 3000)
             return

@@ -31,6 +31,7 @@ from .core.models import Workspace, validate_graph_connectivity, validate_cycle_
 from .plane_io import resolve_reuse_plane_file
 from .processing import collect_input_items, process_single
 from .batch_status import case_status, checkpoint_batch, record_batch_result
+from .report_plane_path_changes import add_plane_path_comparison, read_plane_paths
 from .task_control import TaskCancelled
 
 
@@ -668,9 +669,11 @@ def run_batch(config: AutoFlowConfig) -> Tuple[List[Dict[str, Any]], str]:
                 streamline_show_scalar_bar=config.streamline_show_scalar_bar,
                 streamline_bar_cfg=dict(config.streamline_bar_cfg),
             )
+            before_paths = read_plane_paths(os.path.join(case_out, "analysis_report.html"))
             summary = run_case(case, output_dir=case_out, config=case_cfg, workspace=base_ws)
             status = case_status(summary)
             result = {"file": case.input_path, "case": case.display_name, "status": status, "summary": summary}
+            add_plane_path_comparison(result, before_paths)
             last_case_out = case_out
         except TaskCancelled:
             raise

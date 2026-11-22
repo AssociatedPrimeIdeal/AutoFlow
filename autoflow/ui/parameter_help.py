@@ -47,7 +47,7 @@ SHARED_HELP = {
     'velocity_threshold': 'Additional local rejection also requires the normalized-speed percentile to exceed this value. Default 0.1. This is not a standalone blood/noise classifier.',
     'dual_venc_ratio1': 'DV reconstruction only. The +2 LV shift accepts HV-LV between LV*(1-ratio1) and LV*(3+ratio1); negative differences use symmetric limits. Zero uses those nominal limits.',
     'dual_venc_ratio2': 'DV reconstruction only. The +4 LV shift accepts HV-LV between LV*(3-ratio2) and LV*(5+ratio2); negative differences use symmetric limits. This branch takes priority in overlapping ranges.',
-    'min_edge_points': 'Minimum retained terminal-branch length in graph edges, not millimetres or a point-deletion quota. Default 9 removes arms with 1 to 8 edges and retains 9-edge arms; junction-to-junction links stay. Set 0 or 1 to disable. Regenerate Graph and Planes after changing this value.',
+    'min_edge_points': 'Minimum retained terminal-branch length in graph edges, not millimetres or a point-deletion quota. Default 9 removes arms with 1–8 edges and retains 9-edge arms; junction-to-junction links stay. Set 0 or 1 to disable. Regenerate Graph and Planes after changing this value.',
     'cmap': 'Colormap used to map the displayed scalar quantity to colour. It changes appearance only.',
     'opacity': 'Display opacity: 0 is transparent and 1 is fully opaque.',
     'range_mode': 'Choose automatic colour limits or a manually specified lower and upper limit. This changes the mapping to colours, not the data.',

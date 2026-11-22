@@ -164,8 +164,8 @@ def remove_terminal_rings(graph):
     records = []
     for chain, external_count in rings:
         keep[chain[1:-1]] = False
-        records.append(dict(points_mm=graph.points[chain].tolist(), decision="removed",
-                            reason="single_attachment_terminal_ring", external_edges=external_count))
+        records.append(dict(points_mm=graph.points[chain].tolist(), input_node_indices=list(map(int, chain)),
+                            decision="removed", reason="single_attachment_terminal_ring", external_edges=external_count))
     keep_edges = keep[graph.edges].all(axis=1)
     remap = np.cumsum(keep) - 1
     return GraphData(points=graph.points[keep], edges=remap[graph.edges[keep_edges]]), records

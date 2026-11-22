@@ -17,6 +17,16 @@ _worker_geometry = threading.local()
 
 
 def calculate_plane(payload, *, reuse_geometry=False):
+    if payload.get("track_roi") is not None:
+        from .contour_tracking import track_roi_operations
+
+        track = payload["track_roi"]
+        updates, missed, note = track_roi_operations(
+            payload["plane"], track["mag"], track["spacing"], track["basis"],
+            track["reference_frame"], track["polygon"],
+        )
+        return {"request": payload, "tracked_operations": updates, "tracking_missed": missed, "tracking_note": note}
+
     from ..algorithms.metrics.planes import compute_plane_metrics
     from ..algorithms.metrics.plane_derived import summarize_plane_derived_metrics, _prepare_plane_tke
     from ..algorithms.metrics.sampling import PlaneSamplingContext
@@ -209,6 +219,13 @@ class PlaneCalculationQueue(QtCore.QObject):
     @property
     def is_running(self):
         return self.worker is not None or bool(self.pending)
+
+    def is_tracking(self, plane_id):
+        pending = self.pending.get(plane_id)
+        if pending is not None and pending.get("track_roi") is not None:
+            return True
+        return (self.active_id == plane_id and self.worker is not None
+                and not self.token.cancelled and self.worker.payload.get("track_roi") is not None)
 
     def submit(self, payload):
         key = payload.get("job_id") or payload["plane"].plane_id

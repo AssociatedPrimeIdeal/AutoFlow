@@ -148,6 +148,7 @@ def load_h5_data(
 
         meta = {
             "source_group": group_name,
+            "autoflow_source_path": str(handle.attrs.get("autoflow_source_path", "")),
             "source_has_segmentation": source_has_segmentation,
             "phase_is_corrected": phase_is_corrected,
             "origin_convention_raw": origin_convention,

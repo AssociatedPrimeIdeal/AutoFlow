@@ -61,3 +61,5 @@ planes.json
 !/data/scripts/
 /data/scripts/*
 !/data/scripts/generate_analytic_phantoms.py
+
+/testdata/
