@@ -591,6 +591,7 @@ class StreamlineParams:
     integration_step_mm: Optional[float] = None
     integration_backend: str = "auto"
     display_style: str = "lines"
+    tube_diameter_voxels: float = .10
     display_min_speed_cm_s: float = 0.0
     line_width: float = 1.0
 
@@ -604,19 +605,24 @@ class StreamlineParams:
     pathline_rng_seed: int = 0
     pathline_tube_radius: float = 0.25
     pathline_color: str = "deepskyblue"
-    pathline_color_mode: str = "random_per_plane"
+    pathline_color_mode: str = "uniform"
     pathline_temporal_cache_mb: float = 512.0
     pathline_seed_region: str = "segmentation"
     pathline_seed_distribution: str = "uniform"
-    pathline_grid_spacing_mm: float = 1.0
+    pathline_grid_spacing_mm: float = .8
     pathline_integration_step_mm: Optional[float] = None
     pathline_display_style: str = "trails"
     pathline_display_min_speed_cm_s: float = 0.0
-    pathline_trail_duration_ms: float = 50.0
-    pathline_trail_length_mm: float = 16.0
-    pathline_visible_seed_fraction: float = .05
+    pathline_trail_duration_ms: float = 100.0
+    pathline_trail_length_mm: float = 0.0
+    pathline_visible_seed_fraction: float = .10
     pathline_head_style: str = 'dot'
     pathline_arrow_length_mm: float = 3.0
+
+    def render_tube_radius(self, spacing):
+        if self.display_style == "voxel_tubes":
+            return .5 * self.tube_diameter_voxels * min(spacing)
+        return self.tube_radius
 
     def to_dict(self):
         return {
@@ -634,6 +640,7 @@ class StreamlineParams:
             "integration_step_mm": self.integration_step_mm,
             "integration_backend": self.integration_backend,
             "display_style": self.display_style,
+            "tube_diameter_voxels": float(self.tube_diameter_voxels),
             "display_min_speed_cm_s": float(self.display_min_speed_cm_s),
             "line_width": float(self.line_width),
             "pathline_seed_ratio": self.pathline_seed_ratio,
@@ -681,6 +688,7 @@ class StreamlineParams:
             integration_step_mm=optional_step("integration_step_mm"),
             integration_backend=str(d.get("integration_backend", "auto")),
             display_style=str(d.get("display_style", "lines")),
+            tube_diameter_voxels=max(.001, float(d.get("tube_diameter_voxels", .10))),
             display_min_speed_cm_s=max(0., float(d.get("display_min_speed_cm_s", 0.0))),
             line_width=max(.25, float(d.get("line_width", 1.0))),
             pathline_seed_ratio=float(d.get("pathline_seed_ratio", d.get("seed_ratio", 0.2))),
@@ -693,17 +701,17 @@ class StreamlineParams:
             pathline_rng_seed=int(d.get("pathline_rng_seed", d.get("rng_seed", 0))),
             pathline_tube_radius=float(d.get("pathline_tube_radius", d.get("tube_radius", 0.25))),
             pathline_color=str(d.get("pathline_color", d.get("plane_pathline_color", "deepskyblue")) or "deepskyblue"),
-            pathline_color_mode=(str(d.get("pathline_color_mode", "random_per_plane") or "random_per_plane").strip().lower() if str(d.get("pathline_color_mode", "random_per_plane") or "random_per_plane").strip().lower() in {"uniform", "per_plane", "random_per_plane", "per_group", "velocity", "age"} else "random_per_plane"),
+            pathline_color_mode=(str(d.get("pathline_color_mode", "uniform") or "uniform").strip().lower() if str(d.get("pathline_color_mode", "uniform") or "uniform").strip().lower() in {"uniform", "per_plane", "random_per_plane", "per_group", "velocity", "age", "lifetime", "direction"} else "uniform"),
             pathline_temporal_cache_mb=max(0.0, float(d.get("pathline_temporal_cache_mb", 512.0))),
             pathline_seed_region=str(d.get("pathline_seed_region", "segmentation")),
             pathline_seed_distribution=str(d.get("pathline_seed_distribution", "random")),
-            pathline_grid_spacing_mm=float(d.get("pathline_grid_spacing_mm", 1.0)),
+            pathline_grid_spacing_mm=float(d.get("pathline_grid_spacing_mm", .8)),
             pathline_integration_step_mm=optional_step("pathline_integration_step_mm"),
             pathline_display_style=str(d.get("pathline_display_style", "history")),
             pathline_display_min_speed_cm_s=max(0., float(d.get("pathline_display_min_speed_cm_s", 0.0))),
             pathline_trail_duration_ms=max(.001, float(d.get("pathline_trail_duration_ms", 100.0))),
-            pathline_trail_length_mm=max(0., float(d.get('pathline_trail_length_mm', 16.0))),
-            pathline_visible_seed_fraction=min(1., max(.001, float(d.get('pathline_visible_seed_fraction', .05)))),
+            pathline_trail_length_mm=max(0., float(d.get('pathline_trail_length_mm', 0.0))),
+            pathline_visible_seed_fraction=min(1., max(.001, float(d.get('pathline_visible_seed_fraction', .10)))),
             pathline_head_style='arrow' if d.get('pathline_head_style') == 'arrow' else 'dot',
             pathline_arrow_length_mm=max(.01, float(d.get('pathline_arrow_length_mm', 3.0))),
         )
@@ -777,7 +785,7 @@ class DerivedMetricsParams:
             pressure_method = "ppe"
         elif pressure_method in {"ste", "stokes", "stokes_estimator", "stokes-estimator"}:
             pressure_method = "ste"
-        else:
+        elif pressure_method != "wls":
             pressure_method = "ppe"
         return DerivedMetricsParams(
             selected_families=list(dict.fromkeys(selected)),
@@ -1303,6 +1311,7 @@ class SegmentationState:
     cleanup_4d_mode: str = "absolute"
     cleanup_4d_min_volume_mm3: float = 50.0
     surface_grid_3d: str = "native"
+    joint_inference_engine: str = "tensorrt-fp16"
 
     @staticmethod
     def _coerce_threshold_value(value):
@@ -1359,6 +1368,7 @@ class SegmentationState:
             "auto_checkpoint": self.auto_checkpoint,
             "auto_folds": str(self.auto_folds),
             "auto_device": self.auto_device,
+            "joint_inference_engine": self.joint_inference_engine,
             "auto_prediction_mode": self.auto_prediction_mode,
             "auto_gpu_memory_limit_gb": float(self.auto_gpu_memory_limit_gb),
             "auto_ram_memory_limit_gb": float(self.auto_ram_memory_limit_gb),
@@ -1413,6 +1423,7 @@ class SegmentationState:
             auto_checkpoint='auto' if retired_static_model else str(payload.get("auto_checkpoint", "auto")),
             auto_folds=str(payload.get("auto_folds", "single") or "single"),
             auto_device=str(payload.get("auto_device", "auto")),
+            joint_inference_engine=str(payload.get("joint_inference_engine", "tensorrt-fp16")),
             auto_prediction_mode=str(payload.get('auto_prediction_mode', 'all')),
             auto_gpu_memory_limit_gb=float(payload.get("auto_gpu_memory_limit_gb", 24.0)),
             auto_ram_memory_limit_gb=float(payload.get("auto_ram_memory_limit_gb", 64.0)),
@@ -2305,6 +2316,8 @@ class Workspace:
             },
         )
         self.render_settings = copy.deepcopy(d.get("render_settings", {}))
+        from ..config import migrate_plane_material
+        migrate_plane_material(self.render_settings.get("plane_render_cfg") or {})
         self.scene_objects = {}
         for it in d.get("scene_objects", []):
             key = str(it.get("data_key", ""))

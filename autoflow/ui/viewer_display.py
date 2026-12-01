@@ -76,6 +76,7 @@ class OrthoDisplayMixin:
 
     def apply_display_settings(self, state):
         previous = self.display_state()
+        previous_settings = self.workspace.render_settings.get("viewer_display", {})
         old_zoom = {name: view._default_view_fraction for name, view in self.slice_views.items()}
         state = merge_display(saved_display_defaults(), state)
         self.workspace.render_settings["viewer_display"] = state
@@ -95,6 +96,11 @@ class OrthoDisplayMixin:
                 view.reset_view()
         self._manual_levels = (cfg["image"]["low"], cfg["image"]["high"]) if cfg["image"]["range_mode"] == "manual" else None
         self.refresh(update_plane=False)
+        self._sync_display_panel()
+        if (previous["contours"].get("smoothing", .8) != cfg["contours"].get("smoothing", .8)
+                or previous_settings.get("images") != state["images"]
+                or previous_settings.get("image", {}).get("cmap") != state["image"]["cmap"]):
+            self.sharedImageStyleChanged.emit(previous_settings)
 
     def _sync_display_legacy_controls(self):
         cfg = self.display_state()
@@ -138,8 +144,9 @@ class OrthoDisplayMixin:
         cmap = self.display_state(scope)["image"]["cmap"]
         return self._current_cmap if cmap == "auto" else cmap
 
-    def _set_slice_image_style(self, **changes):
-        content = self.combo_content.currentData()
+    def _set_slice_image_style(self, *, content=None, **changes):
+        if content is None:
+            content = self.combo_content.currentData()
         if content is None:
             return
         state = copy.deepcopy(self.workspace.render_settings["viewer_display"])
@@ -298,7 +305,10 @@ class OrthoDisplayMixin:
             self._display_axis_font = QtGui.QFont(QtWidgets.QApplication.font())
             self._display_axis_font.setPointSize(font_size)
             self._style_colorbar_axis(self.colorbar_item.axis)
+        editing = self._roi_transaction is not None
         for name, view in self.slice_views.items():
+            if editing and name != "axial":
+                continue
             state = self.display_state(name)
             if not state["colorbars"]["velocity"]:
                 continue
@@ -310,29 +320,37 @@ class OrthoDisplayMixin:
                     spec = (style["quantity"], style["cmap"], tuple(clim))
                     if spec not in specs:
                         specs.append(spec)
+        if editing:
+            specs = specs[:1]
         old = getattr(self, "_velocity_bar_specs", None)
-        bar_style = (cfg["colorbars"]["width"], font_size, cfg["view"]["background"])
+        bar_style = (cfg["colorbars"]["width"], font_size, cfg["view"]["background"], editing)
         if getattr(self, "_velocity_bar_style", None) != bar_style:
             old = None
             self._velocity_bar_style = bar_style
         if old != specs:
             for widget in self._velocity_bars:
+                widget.hide()
                 self._velocity_colorbar_layout.removeWidget(widget)
                 widget.deleteLater()
             self._velocity_bars.clear()
             for index, (quantity, cmap, clim) in enumerate(specs):
                 widget = pg.GraphicsLayoutWidget()
-                widget.setFixedHeight(cfg["colorbars"]["width"] + font_size * 2 + 28)
+                widget.setFixedHeight(cfg["colorbars"]["width"] + font_size * 2 + 24)
                 widget.setBackground(cfg["view"]["background"])
                 bar = pg.ColorBarItem(values=clim, width=cfg["colorbars"]["width"], colorMap=make_colormap(cmap),
                                      interactive=False, orientation="horizontal")
                 bar.axis.setLabel("Total speed (cm/s)" if quantity == "total" else "In-plane speed (cm/s)")
                 self._style_colorbar_axis(bar.axis)
                 widget.addItem(bar)
-                self._velocity_colorbar_layout.addWidget(widget, index // 2, index % 2)
+                if editing:
+                    widget.setMinimumWidth(self.colorbar_widget.minimumWidth())
+                    widget.setMaximumWidth(self.colorbar_widget.maximumWidth())
+                    self._velocity_colorbar_layout.addWidget(widget, 0, 0, 1, 2, QtCore.Qt.AlignHCenter)
+                else:
+                    self._velocity_colorbar_layout.addWidget(widget, 1 + index // 2, index % 2)
                 self._velocity_bars.append(widget)
             self._velocity_bar_specs = specs
-        self.colorbar_widget.setVisible(cfg["colorbars"]["background"] and self._current_volume is not None and self._maximized_view is None)
+        self.colorbar_widget.setVisible(not (editing and specs) and cfg["colorbars"]["background"] and self._current_volume is not None and self._maximized_view is None)
         layout_key = (cfg["colorbars"]["width"], font_size, cfg["guides"]["values"])
         if getattr(self, "_colorbar_layout_key", None) != layout_key:
             self._colorbar_layout_key = layout_key

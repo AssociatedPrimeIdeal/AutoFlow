@@ -592,6 +592,7 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                     hierarchy = context.infos[index].get("hierarchy", {}) if index < len(context.infos) else {}
                     if hierarchy.get("flow_sign") == -1:
                         plane.normal = -plane.normal
+                    fov = None
                     if mask4d is not None:
                         from .metrics.sampling import filter_planes_by_branch_support
                         enabled = rule.get("fov_boundary_filter")
@@ -608,6 +609,7 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                         if not kept or (check and reports[0].get("max_cell_count", 1) == 0):
                             failure = reports[0].get("reason") or "no_label_section"
                             continue
+                        fov = reports[0].get("fov_boundary")
                     signature = (index, round(float(target), 6))
                     duplicate = signature in seen
                     if requested_spec["anchor"] == "label_connections":
@@ -663,6 +665,8 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                     if random_range is not None:
                         plane.placement.update(position="random", fraction_range=random_range,
                                                fraction=sampled_fraction)
+                    if fov and fov["status"] == "warning":
+                        plane.placement["fov_boundary"] = fov
                     plane.placement["warnings"] = placement_warning_codes(plane.placement)
                     qc["placement_warnings"].extend(plane.placement["warnings"])
                     plane._label_plane_rule, plane._main_path_index = rule, main_index

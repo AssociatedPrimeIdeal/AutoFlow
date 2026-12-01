@@ -4,6 +4,7 @@ from html import escape
 import math
 import os
 from pathlib import Path
+import re
 import tempfile
 from urllib.parse import quote
 
@@ -50,7 +51,8 @@ let selected=null;
 const reviewPanel=document.getElementById('case-review'),reviewActions=reviewPanel.querySelectorAll('[data-decision]');
 const commentLabel=document.getElementById('review-comment-label'),comment=document.getElementById('review-comment');
 const storageNote=document.getElementById('review-storage-note');
-const reviewPrefix='autoflow.batch-case-review.v1:'+location.pathname+':';
+const reviewSession=document.body.dataset.reviewSession;
+const reviewPrefix='autoflow.batch-case-review.v1:'+location.pathname+':'+(reviewSession?encodeURIComponent(reviewSession)+':':'');
 let persistent=true;
 function storedReview(item){
  if(persistent){
@@ -99,16 +101,16 @@ function saveReview(item,review){
  updateBadge(item);
 }
 cases.forEach(updateBadge);
-reviewActions.forEach(button=>button.onclick=()=>{
+function decideCase(requested,toggle=false){
  if(!selected)return;
- const review=reviews.get(selected),requested=button.dataset.decision;
- const revision=selected.dataset.planeRevision;
+ const review=reviews.get(selected),revision=selected.dataset.planeRevision;
  const rechecking=requested==='pass'&&revision&&review.planeRevision!==revision;
- const decision=review.decision===requested&&!rechecking?'':requested;
+ const decision=toggle&&review.decision===requested&&!rechecking?'':requested;
  saveReview(selected,{...review,decision,planeRevision:decision==='pass'?revision:review.planeRevision});
  showReview(selected);
- filter();
-});
+ filter({advance:decision==='pass'});
+}
+reviewActions.forEach(button=>button.onclick=()=>decideCase(button.dataset.decision,true));
 comment.addEventListener('input',()=>{
  if(selected)saveReview(selected,{...reviews.get(selected),comment:comment.value});
 });
@@ -121,11 +123,13 @@ function updateNavigation(){
  previous.disabled=!adjacent(-1);
  next.disabled=!adjacent(1);
 }
-function moveCase(direction){
- const item=adjacent(direction);
- if(!item)return;
+function focusCase(item){
  selectCase(item);
  item.querySelector('.case').focus({preventScroll:true});
+}
+function moveCase(direction){
+ const item=adjacent(direction);
+ if(item)focusCase(item);
 }
 function selectCase(item){
  selected=item||null;
@@ -153,7 +157,7 @@ function selectCase(item){
  if(item)item.scrollIntoView({block:'nearest'});
  updateNavigation();
 }
-function filter(){
+function filter({advance=false}={}){
  const tokens=search.value.toLocaleLowerCase().trim().split(/\\s+/).filter(Boolean);
  let visible=0;
  for(const item of cases){
@@ -165,9 +169,14 @@ function filter(){
   if(match)visible++;
  }
  document.getElementById('visible').textContent=visible+' / '+cases.length+' cases';
- if(!selected||selected.hidden){
-  const remaining=visibleCases(), previousIndex=cases.indexOf(selected);
-  selectCase(remaining.find(item=>cases.indexOf(item)>previousIndex)||remaining[0]);
+ if(advance||!selected||selected.hidden){
+  const index=cases.indexOf(selected);
+  const following=cases.slice(index+1).find(item=>!item.hidden);
+  if(advance){
+   if(following)focusCase(following);
+   else if(selected.hidden)selectCase();
+   else updateNavigation();
+  }else selectCase(following||visibleCases()[0]);
  }else updateNavigation();
 }
 search.addEventListener('input',filter);
@@ -182,17 +191,25 @@ for(const item of cases)item.querySelector('.case').addEventListener('click',eve
 previous.onclick=()=>moveCase(-1);
 next.onclick=()=>moveCase(1);
 document.addEventListener('keydown',event=>{
- if(event.defaultPrevented||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||
-    event.target.closest?.('input,select,textarea,[contenteditable=true]'))return;
+ if(event.defaultPrevented||event.isComposing||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||
+    event.target.isContentEditable||event.target.closest?.('input,select,textarea'))return;
  if(event.key==='ArrowUp'||event.key==='ArrowDown'){
   event.preventDefault();
   moveCase(event.key==='ArrowUp'?-1:1);
+ }else if(!event.repeat&&(event.key==='1'||event.key==='2')){
+  event.preventDefault();
+  decideCase(event.key==='1'?'pass':'fail');
  }
 });
 window.addEventListener('message',event=>{
- if(event.source!==frame.contentWindow||event.data?.type!=='autoflow-case-step')return;
- const direction=event.data.direction;
- if(direction===-1||direction===1)moveCase(direction);
+ if(event.source!==frame.contentWindow||frame.hidden)return;
+ const message=event.data;
+ if(message?.type==='autoflow-case-step'&&(message.direction===-1||message.direction===1)){
+  moveCase(message.direction);
+ }else if(message?.type==='autoflow-case-decision'&&message.href===frame.src&&
+           (message.decision==='pass'||message.decision==='fail')){
+  decideCase(message.decision);
+ }
 });
 selectCase(cases.find(item=>item.querySelector('a.case'))||cases[0]);
 filter();'''
@@ -262,10 +279,6 @@ def _case_item(row, root):
     content += '<span class="review-badge" hidden></span><span class="plane-change-badge" hidden>Planes changed</span>'
     path_change = _mapping(row.get('plane_path_change'))
     path_changed = path_change.get('changed') is True
-    if path_changed:
-        labels = ", ".join(str(label) for label in path_change.get("labels", []))
-        tip = f' title="{escape(labels, quote=True)}"' if labels else ""
-        content += f'<span class="plane-change-badge"{tip}>Plane path changed</span>'
     report = _local_url(summary.get('analysis_report_file'), root)
     if report:
         control = f'<a class="case" href="{escape(report, quote=True)}">{content}</a>'
@@ -283,7 +296,7 @@ def _case_item(row, root):
     return f'<li {packed}>{control}<span class="case-outputs" hidden>{links}</span></li>', anatomy, center
 
 
-def render_batch_report_html(results, output_dir):
+def render_batch_report_html(results, output_dir, *, review_session=''):
     """Display one case report at a time, with offline relative links."""
     root = Path(output_dir).resolve()
     items = [_case_item(_mapping(row), root) for row in results]
@@ -301,7 +314,7 @@ def render_batch_report_html(results, output_dir):
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f'<title>AutoFlow batch QC</title><link rel="icon" href="{icon}" type="image/png">'
-        f'<style>{_STYLE}</style></head><body><main class="layout">'
+        f'<style>{_STYLE}</style></head><body data-review-session="{escape(review_session, quote=True)}"><main class="layout">'
         '<aside aria-label="Case browser"><div class="sidebar-header">'
         f'<h1><img class="brand-icon" src="{icon}" alt="">Batch QC</h1><div class="filters">'
         '<label class="search">Search<input type="search" id="search" placeholder="Case, anatomy, or center"></label>'
@@ -312,8 +325,8 @@ def render_batch_report_html(results, output_dir):
         f'<ul id="cases">{rows}</ul>'
         '<div id="case-review" class="case-review" hidden>'
         '<div class="review-actions" role="group" aria-label="Manual case review">'
-        '<button type="button" data-decision="pass" aria-pressed="false">Pass</button>'
-        '<button type="button" data-decision="fail" aria-pressed="false">Not passed</button></div>'
+        '<button type="button" data-decision="pass" aria-pressed="false" aria-keyshortcuts="1" title="Pass and next (1)">Pass</button>'
+        '<button type="button" data-decision="fail" aria-pressed="false" aria-keyshortcuts="2" title="Not passed (2)">Not passed</button></div>'
         '<label id="review-comment-label" hidden>Comment'
         '<textarea id="review-comment" rows="3" placeholder="What needs attention?"></textarea></label>'
         '<p id="review-storage-note" role="status" hidden>Browser storage is unavailable. Changes last until this page is closed.</p>'
@@ -331,11 +344,20 @@ def render_batch_report_html(results, output_dir):
     )
 
 
-def save_batch_report_html(results, html_path):
+def save_batch_report_html(results, html_path, *, review_session=None):
     '''Atomically replace the overview; the caller owns canonical JSON writes.'''
     target = Path(html_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    text = render_batch_report_html(results, target.parent)
+    if review_session is None:
+        try:
+            with target.open(encoding='utf-8') as previous:
+                marker = re.search(r'<body data-review-session="([0-9a-zA-Z._-]*)">', previous.read(16384))
+        except FileNotFoundError:
+            marker = None
+        review_session = marker[1] if marker else ''
+    if not re.fullmatch(r'[0-9a-zA-Z._-]*', review_session):
+        raise ValueError('Review session must use letters, digits, dots, underscores or hyphens')
+    text = render_batch_report_html(results, target.parent, review_session=review_session)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=target.parent,

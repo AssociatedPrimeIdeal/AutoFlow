@@ -12,6 +12,7 @@ const layers=Object.fromEntries(Array.from(document.querySelectorAll("[data-laye
 const ink={graph:"#91caff",removed:"#ff7786",retained:"#ffcb76",mask:"#5f9fce",planes:"#ff8b9f"};
 let data,stages,stageIndex=0,decisionIndex=0,decisionView="changes",current="overview",phase=0,planeIndex=0;
 let stageCamera=camera(),sceneCamera=camera(),timer,picks=[],bounds,surface,planeSlices=new Map();
+let selectedCenterline=null;
 function activePanel(name,focus=false){
  current=name;
  tabNames.forEach(tab=>{const b=$("tab-"+tab),active=tab===name;b.setAttribute("aria-selected",active);b.tabIndex=active?0:-1;$(tab).hidden=!active;});
@@ -29,11 +30,14 @@ tabNames.forEach((name,i)=>{
  };
 });
 if(window.parent!==window)document.addEventListener("keydown",event=>{
- if(event.defaultPrevented||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||
-    event.target.closest?.("input,select,textarea,[contenteditable=true]"))return;
+ if(event.defaultPrevented||event.isComposing||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||
+    event.target.isContentEditable||event.target.closest?.("input,select,textarea"))return;
  if(event.key==="ArrowUp"||event.key==="ArrowDown"){
   event.preventDefault();
   window.parent.postMessage({type:"autoflow-case-step",direction:event.key==="ArrowUp"?-1:1},"*");
+ }else if(!event.repeat&&(event.key==="1"||event.key==="2")){
+  event.preventDefault();
+  window.parent.postMessage({type:"autoflow-case-decision",decision:event.key==="1"?"pass":"fail",href:location.href},"*");
  }
 });
 function issues(){
@@ -50,6 +54,7 @@ function issues(){
  $("issueList").querySelectorAll("button").forEach(button=>button.onclick=()=>{
   const {link}=data.issues[Number(button.dataset.issue)];
   if(link.plane!==undefined){
+   selectedCenterline=null;
    planeIndex=data.planes.findIndex(p=>p.index===link.plane);
    phase=Math.min(data.phaseCount-1,Math.max(0,link.phase));setSlice(true);activePanel("review",true);return;
   }
@@ -172,29 +177,31 @@ function auditFacts(r,name){
  if(r.auditId)facts.push(["Audit ID",r.auditId]);
  return facts.length?'<dl class="volumes facts">'+facts.map(([label,value])=>"<dt>"+escape(label)+"</dt><dd>"+escape(value)+"</dd>").join("")+"</dl>":"";
 }
+function nearestPath(rows,project,x,y){
+ let best=null;
+ for(const row of rows){
+  let last=null;
+  for(const point of row.points){
+   const p=project(point),a=last||p;
+   const dx=p[0]-a[0],dy=p[1]-a[1],length=dx*dx+dy*dy;
+   const t=length?Math.max(0,Math.min(1,((x-a[0])*dx+(y-a[1])*dy)/length)):0;
+   const distance=Math.hypot(x-a[0]-t*dx,y-a[1]-t*dy),depth=a[2]+t*(p[2]-a[2]);
+   if(distance<=8&&(!best||distance<best.distance-.25||Math.abs(distance-best.distance)<=.25&&depth>best.depth)){
+    best={row,distance,depth};
+   }
+   last=p;
+  }
+ }
+ return best?.row;
+}
 function pickStagePath(x,y,after){
  const name=stages[stageIndex][0];
  if(!data.order.includes(name))return;
  const canvas=$(after?"after":"before"),project=projector(canvas.clientWidth,canvas.clientHeight,stageCamera);
  const views=after?["retained"]:decisionView==="resegmented"?["resegmented"]:["changes","retained"];
- let best=null;
- for(const view of views){
-  const rows=stageRecords(stageIndex,view);
-  rows.forEach((row,index)=>{
-   let last=null;
-   for(const point of row.points){
-    const p=project(point),a=last||p;
-    const dx=p[0]-a[0],dy=p[1]-a[1],length=dx*dx+dy*dy;
-    const t=length?Math.max(0,Math.min(1,((x-a[0])*dx+(y-a[1])*dy)/length)):0;
-    const distance=Math.hypot(x-a[0]-t*dx,y-a[1]-t*dy),depth=a[2]+t*(p[2]-a[2]);
-    if(distance<=8&&(!best||distance<best.distance-.25||Math.abs(distance-best.distance)<=.25&&depth>best.depth)){
-     best={view,index,distance,depth};
-    }
-    last=p;
-   }
-  });
- }
- if(best)selectStage(stageIndex,best.index,best.view);
+ const paths=views.flatMap(view=>stageRecords(stageIndex,view).map(({points},index)=>({points,index,view})));
+ const match=nearestPath(paths,project,x,y);
+ if(match)selectStage(stageIndex,match.index,match.view);
 }
 const groupColor=key=>data.groups.find(g=>g.key===key)?.color||ink.graph;
 const graphAt=(g,name,before=false)=>{
@@ -307,8 +314,9 @@ function updateSlicePosition(reset=false){
  const axis=Number($("corrAxis").value),slider=$("corrSlice"),mip=$("corrMode").value==="mip";
  slider.max=a.shape[axis]-1;if(reset)slider.value=Math.floor(a.shape[axis]/2);
  $("slicePosition").hidden=mip;
- const i=Number(slider.value);
- $("corrPosition").textContent=String(i)+" / "+slider.max;
+ const slice=Number(slider.value)*(a.strides?.[axis]??1)+1;
+ const total=(a.nativeShape||a.shape)[axis];
+ $("corrPosition").textContent=slice+" / "+total;
 }
 function paintCorr(canvas,side){
  const a=loaded.prep.pcmra,axis=Number($("corrAxis").value),slice=Number($("corrSlice").value),frame=Number($("corrPhase").value);
@@ -432,7 +440,7 @@ function paint(canvas,c,mode){
   ctx.strokeStyle=g.color||ink.graph;ctx.lineWidth=1.15;ctx.stroke();
  }
  if(mode.center){
-  const selectedPath=mode.pick?data.planes[planeIndex]?.pathId:null;
+  const selectedPath=mode.pick?(selectedCenterline??data.planes[planeIndex]?.pathId):null;
   ctx.globalAlpha=Number.isInteger(selectedPath)&&selectedPath>=0 ? .82 : 1;
   data.paths.forEach(p=>{if(p.id!==selectedPath)stroke(p.points.map(project),groupColor(p.group),2);});
   ctx.globalAlpha=1;
@@ -453,7 +461,7 @@ function paint(canvas,c,mode){
  const result=[];
  if(mode.planes)data.planes.forEach((p,i)=>{
   if(!p.quad)return;
-  const active=mode.pick&&i===planeIndex;
+  const active=mode.pick&&selectedCenterline===null&&i===planeIndex;
   result.push({i,mid:project(p.p),active,corners:p.quad.map(project)});
  });
  // The projection's depth increases toward the camera. Draw far planes first.
@@ -529,22 +537,57 @@ function bindView(id,getCamera,draw,onPick){
  canvas.addEventListener("wheel",e=>{e.preventDefault();const c=getCamera();c.zoom=Math.max(.42,Math.min(4,c.zoom*Math.exp(-e.deltaY*.0015)));schedule();},{passive:false});
  canvas.onkeydown=e=>{const d={ArrowLeft:[-.12,0],ArrowRight:[.12,0],ArrowUp:[0,-.12],ArrowDown:[0,.12]}[e.key];if(!d)return;e.preventDefault();const c=getCamera();c.yaw+=d[0];c.pitch+=d[1];draw();};
 }
-function pickPlane(x,y){
+function pickScene(x,y){
+ const number=picks.find(({box})=>box&&x>=box[0]&&x<=box[0]+24&&y>=box[1]&&y<=box[1]+16);
+ if(number){choosePlane(number.i);return;}
+ if(layers.center.checked){
+  const canvas=$("scene"),project=projector(canvas.clientWidth,canvas.clientHeight,sceneCamera);
+  const hit=nearestPath(data.paths,project,x,y);
+  if(hit){chooseCenterline(hit.id);return;}
+ }
  const inQuad=corners=>{
   const signs=corners.map(([a,b],i)=>{const [cx,cy]=corners[(i+1)%4];return (cx-a)*(y-b)-(cy-b)*(x-a);});
   return signs.every(v=>v>=0)||signs.every(v=>v<=0);
  };
- const pick=picks.find(({box})=>box&&x>=box[0]&&x<=box[0]+24&&y>=box[1]&&y<=box[1]+16)
-  || picks.filter(({corners})=>inQuad(corners)).sort((a,b)=>b.mid[2]-a.mid[2])[0];
- if(pick)choosePlane(pick.i);
+ const plane=picks.findLast(({corners})=>inQuad(corners));
+ if(plane)choosePlane(plane.i);
 }
-function choosePlane(i){planeIndex=i;setSlice(true);planeDetails();drawScene();}
+function choosePlane(i){selectedCenterline=null;planeIndex=i;setSlice(true);planeDetails();drawScene();}
+function chooseCenterline(id){
+ const segments=data.paths.filter(path=>path.id===id);
+ if(!segments.length)return;
+ selectedCenterline=id;
+ layers.center.checked=true;
+ const group=data.groups.find(item=>item.key===segments[0].group);
+ $("pathGroup").textContent=group?.name||"";
+ $("pathGroup").hidden=!group;
+ const length=segments.reduce((total,row)=>total+row.points.reduce((arc,p,i)=>{
+  const before=row.points[i-1];
+  return before?arc+Math.hypot(p[0]-before[0],p[1]-before[1],p[2]-before[2]):arc;
+ },0),0);
+ $("pathLength").textContent=fmt(length)+" mm";
+ const linked=data.planes.filter(plane=>plane.pathId===id);
+ const list=$("pathPlanes");
+ list.replaceChildren();
+ for(const plane of linked){
+  const button=document.createElement("button");
+  button.type="button";
+  button.className="action";
+  button.textContent=plane.name;
+  button.onclick=()=>choosePlane(data.planes.indexOf(plane));
+  list.append(button);
+ }
+ $("pathPlanesEmpty").hidden=linked.length>0;
+ planeDetails();
+ drawScene();
+}
 function focusPlane(){
- const plane=data.planes[planeIndex],canvas=$("scene");
- if(!plane?.p)return;
+ const canvas=$("scene"),path=data.paths.find(row=>row.id===selectedCenterline);
+ const anchor=path?path.points[Math.floor(path.points.length/2)]:data.planes[planeIndex]?.p;
+ if(!anchor)return;
  const w=canvas.clientWidth,h=canvas.clientHeight;
  Object.assign(sceneCamera,{zoom:2.35,x:0,y:0});
- const [x,y]=projector(w,h,sceneCamera)(plane.p);
+ const [x,y]=projector(w,h,sceneCamera)(anchor);
  sceneCamera.x=w/2-x;sceneCamera.y=h/2-y;
  drawScene();
 }
@@ -554,7 +597,9 @@ function stop(){clearInterval(timer);timer=undefined;$("play").textContent="Play
 function drawSlice(){
  if($("sliceGroup").hidden)return;
  const p=data.planes[planeIndex],canvas=$("slice"),ctx=canvas.getContext("2d"),r=p?.slices[phase],w=260;
- canvas.width=canvas.height=w;
+ if(canvas.width!==w||canvas.height!==w){canvas.width=canvas.height=w;}
+ ctx.clearRect(0,0,w,w);
+ ctx.imageSmoothingEnabled=true;
  if(!r){ctx.fillStyle="#dbe6ed";ctx.font="12px system-ui";ctx.fillText("Slice unavailable",18,24);$("sliceUnit").textContent="";return;}
  const key=p.index+"-"+phase;
  if(!planeSlices.has(key)){
@@ -573,7 +618,9 @@ function drawSlice(){
     if(!val(x+dx,y+dy)){edge.moveTo(x+ax,y+ay);edge.lineTo(x+bx,y+by);}
    }
   }
-  maskCtx.putImageData(drop,0,0);planeSlices.set(key,{image,pixels,edge});
+  maskCtx.putImageData(drop,0,0);
+  if(planeSlices.size>=64)planeSlices.delete(planeSlices.keys().next().value);
+  planeSlices.set(key,{image,pixels,edge});
  }
  const {image,pixels,edge}=planeSlices.get(key),source=$("imageMode").value==="image";
  $("imageMode").options[0].textContent=r.source;
@@ -638,7 +685,7 @@ const placementReasons={
  no_branch_support:"The section has no support from the selected vessel branch",
  no_label_section:"The section has no measurable area for this vessel label",
  ambiguous_label_branch:"Multiple branches matched the placement rule",
- fov_boundary_contact:"The section touches the field-of-view boundary beyond the allowed limit",
+ fov_boundary_contact:"The section reached the FOV contact threshold used by this report",
  ba_pca_entry_unreachable:"No connected route from the BA to the PCA entry",
  label_reference_not_found:"The reference vessel connection could not be found",
  flow_inlet_branch_not_found:"No inlet branch matched the placement rule",
@@ -703,11 +750,17 @@ function showMissingPlanes(){
 
 function planeDetails(){
  $("phaseNumber").textContent=two(phase)+" / "+two(data.phaseCount-1);$("phase").value=phase;
- const p=data.planes[planeIndex];
- if(!p){$("planeInspector").hidden=true;$("toggleSlice").hidden=true;return;}
+ const p=data.planes[planeIndex],showPath=selectedCenterline!==null;
+ $("pathInspector").hidden=!showPath;
+ $("planeInspector").hidden=showPath||!p;
+ $("toggleSlice").hidden=showPath||!p;
+ $("focusPlane").textContent=showPath?"Focus path":"Focus plane";
+ $("focusPlane").disabled=!showPath&&!p?.p;
+ $("centerlinePath").value=showPath?String(selectedCenterline):"";
+ $("planeTitle").textContent=showPath?pathName(selectedCenterline):p?.name||"Measurement planes";
+ document.querySelectorAll("#planeBrowser .pick").forEach((button,k)=>button.setAttribute("aria-pressed",!showPath&&k===planeIndex));
+ if(showPath||!p)return;
  const metrics=data.metrics,values=p.series.map(s=>s[phase]),metric=Math.max(0,$("measure").selectedIndex);
- $("planeTitle").textContent=p.name;
- $("focusPlane").disabled=!p.p;
  $("planeName").textContent=p.pathId>=0?pathName(p.pathId):"";
  $("planeCoordinates").textContent=p.p?"LR / AP / FH · "+p.p.map(n=>fmt(n,1)).join(" / ")+" mm":"";
  const sectionState=$("sectionState");
@@ -715,9 +768,11 @@ function planeDetails(){
  sectionState.textContent=p.slices[phase]?.m?"Gold contour · measured lumen":"Measured contour unavailable at this phase";
  planeRule(p.placement);
  const flagged=data.issues.find(q=>q.link.plane===p.index&&q.link.phase===phase);
- $("planeNote").hidden=!flagged&&p.validity.startsWith("Current");
- $("planeNote").textContent=flagged?flagged.title:p.validity;
- document.querySelectorAll(".pick").forEach((button,k)=>button.setAttribute("aria-pressed",k===planeIndex));
+ const fov=p.placement?.fov_boundary;
+ const fovNote=fov?.status==="warning"?"FOV boundary contact "+fmt(100*fov.contact_fraction)+"% at placement. Measurements use the visible ROI.":"";
+ const note=[fovNote,flagged?.title||(p.validity.startsWith("Current")?"":p.validity)].filter(Boolean).join(" ");
+ $("planeNote").hidden=!note;
+ $("planeNote").textContent=note;
  const card=i=>'<div><span class="small">'+metrics[i][0]+'</span><strong>'+fmt(values[i])+'</strong><span class="small">'+metrics[i][1]+'</span></div>';
  $("readings").innerHTML=data.includeMetrics?card(0)+card(metric===0?1:metric):"";
  $("volumes").innerHTML=data.includeMetrics?"<dt>"+(p.signedCycleVolume?"Net / beat":"Cycle volume")
@@ -744,6 +799,14 @@ function init(){
   button.onclick=()=>selectStage(i);$("stageList").append(button);
  });
  initCorr();
+ const pathSelect=$("centerlinePath");
+ const ids=[...new Set(data.paths.map(path=>path.id))];
+ pathSelect.parentElement.hidden=!ids.length;
+ for(const id of ids)pathSelect.add(new Option(pathName(id),String(id)));
+ pathSelect.onchange=()=>{
+  if(pathSelect.value!=="")chooseCenterline(Number(pathSelect.value));
+  else{selectedCenterline=null;planeDetails();drawScene();}
+ };
  data.planes.forEach((p,i)=>{const button=document.createElement("button");button.className="pick";button.innerHTML="<span>"+two(p.index)+"</span> "+escape(p.name);button.onclick=()=>choosePlane(i);$("planeBrowser").append(button);});
  for(const [input,key] of uiLayerPairs){
   if(loaded[key].available.length)continue;
@@ -763,7 +826,7 @@ function init(){
  issues();ruleOutcomes();selectStage(0);planeDetails();
  bindView("before",()=>stageCamera,drawStage,(x,y)=>pickStagePath(x,y,false));
  bindView("after",()=>stageCamera,drawStage,(x,y)=>pickStagePath(x,y,true));
- bindView("scene",()=>sceneCamera,drawScene,pickPlane);
+ bindView("scene",()=>sceneCamera,drawScene,pickScene);
  $("decisionMode").onchange=e=>selectStage(stageIndex,0,e.target.value);
  $("resetSteps").onclick=()=>{stageCamera=camera();if(stages[stageIndex][0]==="Segment & BGC"){$("corrAxis").value="2";$("corrMode").value="slice";$("corrPhase").value="0";updateSlicePosition(true);}drawStage();};$("resetScene").onclick=()=>{sceneCamera=camera();drawScene();};
  $("focusChange").onclick=()=>{

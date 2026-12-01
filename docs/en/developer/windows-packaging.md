@@ -1,5 +1,7 @@
 # Windows portable builds
 
+New portable builds include the CUDA 13 TensorRT runtime and ONNX for complex-H5 joint inference. TensorRT FP16 is the default. FP32 and PyTorch are available in the Segment & BGC settings. Each TensorRT precision builds a local engine on first use.
+
 ## Architecture
 
 The full Windows distribution uses one small x64 C# launcher with an application-local CPython 3.11 runtime. `AutoFlow.exe` launches the complete GUI through `pythonw.exe` without a console window. The launcher requires the .NET Framework supplied with Windows 10/11. It forwards GUI arguments with Windows-compatible quoting and returns the child exit status. The distribution exposes only this GUI entry point; the internal Python interpreter remains necessary for segmentation, Labeler, rendering, multiprocessing, and build diagnostics.

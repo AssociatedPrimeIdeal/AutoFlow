@@ -510,7 +510,10 @@ class WorkspaceLayoutMixin(BrowserStateMixin):
         swatch = QtGui.QPixmap(12, 12)
         swatch.fill(color if color.isValid() else QtCore.Qt.transparent)
         self.layer_color.setIcon(QtGui.QIcon(swatch))
-        self.plane_display_controls.setVisible(any(item.kind == ObjectKind.PLANE for item in objects))
+        planes_selected = any(item.kind == ObjectKind.PLANE for item in objects)
+        self.plane_display_controls.setVisible(planes_selected)
+        if planes_selected:
+            self._sync_plane_display_controls()
         self._size_layer_appearance()
 
     def _size_layer_appearance(self):
@@ -526,6 +529,15 @@ class WorkspaceLayoutMixin(BrowserStateMixin):
                 self.scene.update_content_render(obj.uid, cmap=value)
             elif obj.scalars or obj.data_key == 'pcmra_volume':
                 obj.cmap = value
+                if obj.data_key == "streamlines_live":
+                    from copy import deepcopy
+                    from ..rendering.style import render_style_settings
+                    styles = deepcopy(render_style_settings(self.workspace))
+                    styles["metrics"].setdefault("streamlines", {})["cmap"] = value
+                    self.workspace.render_settings["render_style_cfg"] = styles
+                if obj.data_key.startswith("pathline_"):
+                    index = int(obj.data_key.rsplit("_", 1)[-1])
+                    self.workspace.render_settings.setdefault("pathline_cmaps", {})[self.workspace.planes[index].plane_id] = value
                 self.scene.readd_object(obj, refresh_scalar_bar=False)
         self.scene.render_all()
         self._refresh_content_render_controls()

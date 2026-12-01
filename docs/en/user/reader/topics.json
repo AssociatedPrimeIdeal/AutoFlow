@@ -1,0 +1,484 @@
+{
+ "groups": [
+  [
+   "输入与工作区",
+   "Inputs and workspace"
+  ],
+  [
+   "速度场与分割",
+   "Velocity and segmentation"
+  ],
+  [
+   "血管几何",
+   "Vessel geometry"
+  ],
+  [
+   "血流动力学",
+   "Haemodynamics"
+  ],
+  [
+   "显示与追踪",
+   "Visualization and tracing"
+  ],
+  [
+   "复核、导出与自动化",
+   "Review, export and automation"
+  ]
+ ],
+ "topics": [
+  [
+   "input",
+   0,
+   "输入与标定",
+   "Input and calibration",
+   [],
+   [
+    "启动、选择病例与结果目录",
+    "校准方向或数值有误时怎么改",
+    "演示病例的采集与分割",
+    "输入、背景校正和双 VENC · loader.json"
+   ],
+   "把 H5 文件或 DICOM 采集目录载入统一坐标系。空间轴、速度轴与符号分别映射到 LR、AP、FH。体素间距决定距离和截面积，VENC 用于相位到速度的换算，RR 决定期相之间的时间标尺。",
+   "Load H5 or a DICOM acquisition into a common coordinate system. Spatial axes, velocity channels and signs are mapped separately to LR, AP and FH. Spacing sets the physical scale for lengths and areas, VENC converts phase to velocity, and RR sets the cardiac time scale.",
+   "DICOM 先预览序列再转换，双 VENC H5 可选 LV、HV 或 DV。保存标定草稿后要 Apply and reload。若截面位置正确而流量符号反向，分别检查速度通道映射及切面法向。",
+   "Preview DICOM series before conversion. For dual-VENC H5 choose LV, HV or DV. Apply and reload after editing calibration. If a plane looks correctly positioned but flow has the wrong sign, inspect both velocity-channel mapping and the plane normal."
+  ],
+  [
+   "dicom",
+   0,
+   "DICOM 导入与转换",
+   "DICOM import and conversion",
+   [
+    "input"
+   ],
+   [
+    "启动、选择病例与结果目录",
+    "校准方向或数值有误时怎么改",
+    "输入、背景校正和双 VENC · loader.json"
+   ],
+   "选择采集目录后，先预览序列，再选择 H5 保存位置。转换器把幅度、各方向速度或相位序列按空间位置和心动期组装，处理厂商标定及速度符号，交给与 H5 相同的工作区。",
+   "Select the acquisition directory, review the series, then choose the H5 destination. The converter assembles magnitude and directional velocity or phase by spatial position and cardiac phase, applies supported vendor scaling and signs, and loads the result into the common workspace.",
+   "同源转换可直接重开。进入预处理前核对通道顺序、速度单位、期相数和 VENC。可在载入后导入 3D/4D 掩膜。仅提供 mag + flow 的病例可做切面分析，TKE 另需信号离散度信息或已有的能量场。",
+   "Reopen a matching conversion when available. Before preprocessing, check channel order, velocity units, phases and VENC. Import a 3D or 4D mask after loading. A magnitude-and-velocity case supports plane measurements. TKE additionally needs dispersion information or a supplied energy field."
+  ],
+  [
+   "workspace",
+   0,
+   "阶段计划与重算",
+   "Stage plans and recomputation",
+   [
+    "input"
+   ],
+   [
+    "工作区通用按钮与任务状态",
+    "批处理与基本测量 · batch.json"
+   ],
+   "三个阶段按钮按依赖顺序运行。每项依据输入可用性、已有结果及上游改变被标为 Run、Reuse 或 Skip。检查箭头里的原因，再决定是否重跑。",
+   "The three stage buttons run work in dependency order. Inputs, existing outputs and upstream changes determine whether each item is Run, Reuse or Skip. Read the reason in the plan before rerunning.",
+   "编辑草稿先提交或取消。修改几何会使相关切面测量过期。Prepare Case 分别复用有效分割和校正场；要替换现有背景校正，请显式选 Regenerate BGC…。",
+   "Commit or cancel an edit draft first. Geometry changes can make plane measurements stale. Prepare Case reuses valid segmentation and correction independently. Explicitly choose Regenerate BGC… to replace a valid correction."
+  ],
+  [
+   "segment",
+   1,
+   "联合预处理与分割",
+   "Joint preprocessing and segmentation",
+   [
+    "input",
+    "workspace"
+   ],
+   [
+    "Segment & BGC、重新校正与分割编辑",
+    "分割与模型 · segmentation.json",
+    "标签与分组 · labels.json",
+    "标签编号",
+    "标签分组"
+   ],
+   "复数 H5 的联合模型可预测缺失的多标签解剖分割与背景场。嵌入掩膜、外部掩膜和模型输出都可成为活动分割。静态 3D 掩膜沿时间共享；4D 掩膜保留各期边界。标签 ID 与名称的对应关系决定后续血管分组。",
+   "For complex H5 the joint model can supply missing multi-label segmentation and background correction. Embedded labels, an imported mask or a model prediction can become the active segmentation. A static 3D mask is shared across phases. A 4D mask preserves phase-specific boundaries. Label IDs map to anatomical names for grouping.",
+   "先查边界与分支，再考虑清理。按帧清理在每一帧独立判断连通性，跨期模式用时空连通分量的单期最大体积作阈值判断。预览会波及的标签，提交后复查细小分支。",
+   "Inspect the boundary and branches before cleanup. Per-frame cleanup tests connectivity separately at each phase. Cardiac-cycle cleanup tests the largest single-phase volume of each spatiotemporal component. Preview affected labels and recheck small branches."
+  ],
+  [
+   "bgc",
+   1,
+   "背景相位校正",
+   "Background phase correction",
+   [
+    "input"
+   ],
+   [
+    "输入、背景校正和双 VENC · loader.json",
+    "Segment & BGC、重新校正与分割编辑"
+   ],
+   "静止组织也可能带有平滑的相位偏移。每个编码方向拟合一个随空间变化的背景场，再从工作相位中扣除。WRLS + ARTO 从中央区域初始化，用加权正则化拟合和混合模型排除异常组织后反复重拟合。MSAC 通过稳健随机采样寻找静态组织内点，再拟合指定阶数的多项式。",
+   "Stationary tissue can carry a smooth phase offset. A spatial background field is estimated for each encoding direction and subtracted from the working phase. WRLS + ARTO starts in a central region, fits a weighted regularized model and rejects outliers with a mixture model before refitting. MSAC uses robust random sampling to find static-tissue inliers for a polynomial fit.",
+   "双 VENC 的高低编码分别校正。拟合阶数过高或静态组织覆盖不足时应查看校正场及校正后速度。Regenerate BGC… 可选择现有掩膜排除血管。",
+   "Correct the high and low encodings separately. Inspect the fitted field and corrected velocities, especially with a higher-order polynomial or limited static tissue. Regenerate BGC… can exclude the current vessel mask."
+  ],
+  [
+   "unwrap",
+   1,
+   "相位解缠与双 VENC",
+   "Phase unwrapping and dual VENC",
+   [
+    "input",
+    "bgc"
+   ],
+   [
+    "Unwrap Phase 与 Dual-VENC Reconstruction",
+    "相位解缠 · phase_unwrapping.json",
+    "学习型解缠后端"
+   ],
+   "解缠从包裹相位估计整数圈数 k，使恢复相位为 φ + 2πk。gc3D 利用三维图模型，lap4D 联合空间和时间的拉普拉斯信息，NPRS 使用其重采样与恢复流程。PUDIP-Flow、GUST-Flow 是需要相应后端的可选方法。用圈数与差图定位真正发生改动的体素。",
+   "Unwrapping estimates an integer wrap count k so the recovered phase is φ + 2πk. gc3D uses a spatial graph model, lap4D uses spatial and temporal Laplacian information, and NPRS uses a resampling and recovery procedure. PUDIP-Flow and GUST-Flow require their optional backends. Inspect wrap counts and difference images to locate changed voxels.",
+   "DV 重建以 LV 为基础，根据 HV − LV 落入哪个阈值区间，为 LV 加上 0、±2 或 ±4 倍低 VENC。Ratio 1 和 Ratio 2 调整相应判定窗口。两侧解缠目标可以独立选择；融合后的速度将用于下游测量。",
+   "Dual-VENC reconstruction retains LV as the base velocity. The HV − LV difference selects an offset of 0, ±2 or ±4 times low VENC. Ratio 1 and Ratio 2 adjust the decision windows. Choose the unwrap targets before combining the encodings. Measurements then use the reconstructed velocity."
+  ],
+  [
+   "noise",
+   1,
+   "去噪与 PC-MRA",
+   "Noise screening and PC-MRA",
+   [
+    "input",
+    "bgc"
+   ],
+   [
+    "Noise Removal 与 Generate PC-MRA",
+    "显示去噪 · noise_removal.json",
+    "测量去噪 · measurement_noise.json"
+   ],
+   "PC-MRA 每期取幅度乘速度模长 M(t)‖v(t)‖。显示掩膜决定哪些体素进入血管对比显示。magnitude_temporal 用时间平均幅度与速度标准差筛选，magnitude_local_velocity 结合全局幅度下限、局部高斯参考幅度与归一化速度百分位判断。",
+   "PC-MRA multiplies magnitude by speed at each phase, M(t)‖v(t)‖. The rendering mask selects voxels for angiographic display. magnitude_temporal screens temporal mean magnitude and speed variation. magnitude_local_velocity uses a global magnitude floor, a Gaussian local magnitude reference and a VENC-normalized speed percentile.",
+   "Measurements 标签单独决定定量保留的采样点。开启后同时核对解剖 ROI 面积与有效面积。修改测量门限后重算 Basic Metrics。",
+   "The Measurements tab independently screens quantitative samples. Compare anatomical ROI area with effective sampled area, then rerun Basic Metrics after changing measurement thresholds."
+  ],
+  [
+   "skeleton",
+   2,
+   "骨架与血管图",
+   "Skeleton and vessel graph",
+   [
+    "segment"
+   ],
+   [
+    "骨架、图和中心线怎样检查与修改",
+    "骨架与图 · skeleton.json"
+   ],
+   "时间维上的标签投票与分组为每组构造拓扑掩膜。按设置处理连通分量与形态学，在 1 mm 各向同性网格上提取骨架。图按 6 或 26 邻域连接骨架点，再处理分叉簇、小环和短末梢，提取可排序的血管路径。",
+   "Temporal label voting and anatomical grouping produce a topology mask for each group. Component filtering and optional morphology precede skeleton extraction on a 1 mm isotropic grid. A graph connects samples using 6- or 26-neighborhood adjacency, simplifies junction clusters, cleans loops and terminal branches, and extracts ordered paths.",
+   "Flow-C 沿路径比较速度与路径方向的一致性，按期计算以保留一致的反向流。短分支缺失时先查原标签，再看最小分量体积、连接方式、Flow-C 门限与末端边数。手工改图后重新检查关联切面。",
+   "Flow-C evaluates alignment between velocity and path direction phase by phase, allowing coherent flow reversal. For a missing branch, first inspect the labels, then component volume, connectivity, the Flow-C threshold and terminal-edge count. Recheck associated planes after graph edits."
+  ],
+  [
+   "smooth",
+   2,
+   "中心线平滑",
+   "Centerline smoothing",
+   [
+    "skeleton"
+   ],
+   [
+    "中心线与切面 · planes.json"
+   ],
+   "默认按弧长每 0.5 mm 重采样。由距离变换估计局部管腔半径 r，沿路径平滑半径后，在左右各 2r 的窗口做加权二次拟合。默认限制移动量为 0.15r，并检查移动轨迹留在原血管组内。端点和分叉位置固定。",
+   "The default resamples paths at 0.5 mm arc-length intervals. A distance transform estimates local lumen radius r. After smoothing the radius profile, a weighted quadratic fit uses a 2r half-window. The default movement cap is 0.15r and the displacement must stay inside the source vessel group. Endpoints and junction coordinates stay fixed.",
+   "平滑方向参与切面法向计算。血管急弯附近若切面偏斜，比较原始及平滑中心线，查看采样间距、半窗口和最大位移，再生成切面。",
+   "The smoothed tangent affects plane orientation. If a plane tilts unexpectedly near a bend, compare the raw and smoothed paths, review sample spacing, half-window and displacement cap, and regenerate the planes."
+  ],
+  [
+   "placement",
+   2,
+   "自动布面与坐标复用",
+   "Plane placement and coordinate reuse",
+   [
+    "smooth"
+   ],
+   [
+    "自动布面、自定义规则和复用其他病例的坐标",
+    "中心线与切面 · planes.json",
+    "自定义布面规则字段"
+   ],
+   "按标签方案先解析解剖连接或血管路径，再沿有效区间按距离或比例定位，取局部中心线切向作为法向。也可按路径等距或固定间距布面。目标标签或参考连接缺失时，查看逐血管的省略原因。",
+   "By-label placement resolves an anatomical connection or branch first, then locates each plane by distance or fraction along its eligible interval. The local path tangent sets the normal. Uniform and fixed-spacing layouts are also available. Review per-vessel omission reasons when a label or reference connection is absent.",
+   "选择 World 要求两次采集共享配准坐标系；Local 使用局部物理坐标；Relative centerline 要求匹配路径。导入坐标后在目标病例重新确定 ROI 和测量值。",
+   "World coordinates require a common registered frame, Local uses local physical coordinates, and Relative centerline requires corresponding paths. Re-evaluate the contour and measurements on the target case."
+  ],
+  [
+   "edit",
+   2,
+   "手工切面与逐期轮廓",
+   "Manual planes and phase-specific ROIs",
+   [
+    "placement"
+   ],
+   [
+    "手工放置切面、移动、旋转和改测量方向",
+    "Edit contour：逐期描画、跟踪和提交 ROI"
+   ],
+   "切面由中心和非零法向确定。平移或旋转改变采样位置及速度投影。Freehand 修改轮廓，Spline 从锚点构造平滑曲线，Livewire 沿图像边界寻径。All phases 复制同一轮廓，Track phases 利用幅度图像跟踪形变，并保留手工标记期。",
+   "A center and nonzero normal define a plane. Translation and rotation change its sampling location and projected velocity. Freehand edits the boundary, Spline interpolates anchors and Livewire follows image edges. All phases copies a polygon. Track phases uses magnitude images to follow deformation and preserves manual phases.",
+   "先在目标期修正轮廓，逐期查看 ROI 是否漏出血管或碰到邻近结构，最后点 Done 提交。Flip normal 会反转有符号流量的正向。",
+   "Edit at the intended phase and review the ROI throughout the cycle for leakage or adjacent anatomy. Click Done to commit. Flip normal reverses the positive direction of signed flow."
+  ],
+  [
+   "flow",
+   3,
+   "切面面积、速度与流量",
+   "Plane area, velocity and flow",
+   [
+    "edit",
+    "noise"
+   ],
+   [
+    "Basic Metrics、曲线与压力差",
+    "批处理与基本测量 · batch.json"
+   ],
+   "在有效切面 ROI 内把速度投影到单位法向 n。每期流量 Q(t) 为各采样点的 (v·n) 与面积权重的乘积之和。用 cm/s 和 cm² 得到 mL/s。按实际期相间隔积分，可得到前向量、反向量及每搏净流量。",
+   "Project velocity onto the unit normal n inside the effective plane ROI. At each phase Q(t) is the area-weighted sum of v·n. With cm/s and cm² the result is mL/s. Integrating with cardiac phase timing gives forward, reverse and net volume per beat.",
+   "同一切面先看边界，再看法向和单位。面积、速度均值、流量和每搏量代表不同量。曲线插值只改变绘图；缺期、空 ROI、过期结果应先排查再比较。",
+   "Check the boundary, normal and units on the same plane. Area, mean velocity, instantaneous flow and beat volume are distinct quantities. Curve interpolation affects plotting. Resolve missing phases, empty ROIs or stale results before comparing measurements."
+  ],
+  [
+   "wss",
+   3,
+   "壁面剪切应力",
+   "Wall shear stress",
+   [
+    "segment",
+    "bgc"
+   ],
+   [
+    "Advanced Metrics：按需选择物理量",
+    "流体常数 · fluid.json",
+    "壁面剪切应力 · wss.json"
+   ],
+   "在原生分割表面确定法向，沿法向向管腔内取样，分解速度的切向分量。在壁面以及向内 h、2h 处做线性或二次拟合，以近壁切向速度梯度乘动力黏度得到 WSS（Pa）。默认无滑移把壁面速度设为零。",
+   "Use the native segmentation surface to determine wall normals and sample the velocity inward. Resolve tangential components at the wall and at h and 2h. A linear or quadratic fit estimates the derivative at the wall. Multiplying by dynamic viscosity gives WSS in Pa. The default no-slip condition sets wall velocity to zero.",
+   "先核实黏度单位 mPa·s、边界完整性和采样距离。向内探针必须位于有效管腔；缺乏支持的位置不能作为低剪切应力解释。",
+   "Check viscosity in mPa·s, wall continuity and inward probe distance. The probes need valid lumen support. A missing sample cannot establish low wall shear."
+  ],
+  [
+   "tke",
+   3,
+   "湍流动能",
+   "Turbulent kinetic energy",
+   [
+    "input",
+    "segment"
+   ],
+   [
+    "Advanced Metrics：按需选择物理量",
+    "流体常数 · fluid.json",
+    "湍流动能 · tke.json"
+   ],
+   "可直接使用已提供的 TKE 场；若复数信号支持体素内速度离散度，则由三个方向的标准差计算 TKE = ½ρ(σx² + σy² + σz²)，单位 J/m³。支持掩膜与期相一致。",
+   "Use a supplied TKE field, or derive energy density from intravoxel velocity dispersion when the complex signal supports it. TKE = ½ρ(σx² + σy² + σz²), in J/m³, is evaluated over valid phase-specific support.",
+   "只有幅度和平均速度时无法通过速度模长恢复 TKE。检查输入能力和 σ 的来源，其他切面指标仍可正常运行。",
+   "Mean velocity and magnitude alone do not determine TKE. Check input capabilities and the origin of σ. Other supported measurements can still run."
+  ],
+  [
+   "pressure",
+   3,
+   "相对压力与切面压差",
+   "Relative pressure and plane differences",
+   [
+    "bgc",
+    "segment",
+    "placement"
+   ],
+   [
+    "Advanced Metrics：按需选择物理量",
+    "Basic Metrics、曲线与压力差",
+    "流体常数 · fluid.json",
+    "压力与压力梯度 · pressure_gradient.json"
+   ],
+   "由速度估计 ∇p = −ρ[∂v/∂t + (v·∇)v] + μ∇²v。先把 cm/s、mm、ms 和 mPa·s 换成 SI 单位，再在有完整空间及时间邻域的管腔内求导。输出梯度为 Pa/m，相对压力为 Pa。",
+   "Estimate ∇p = −ρ[∂v/∂t + (v·∇)v] + μ∇²v. Convert velocity, spacing, timing and viscosity to SI before taking derivatives at lumen samples with valid spatial and temporal neighbors. The gradient is in Pa/m and relative pressure is in Pa.",
+   "PPE 由面梯度方程重建压力，STE 解交错网格上的辅助 Stokes 系统。各连通域独立设参考压力。选两面计算压差时必须检查顺序、共同参考域和单位；跨断开的参考域不报告有效压差。",
+   "PPE reconstructs pressure from face gradients. STE solves an auxiliary staggered-grid Stokes system. Each connected component has its own gauge. For a difference, check plane order, shared gauge and units. A cross-component difference has no common reference."
+  ],
+  [
+   "vortex",
+   3,
+   "涡量、Q 与旋涡强度",
+   "Vorticity, Q and swirling strength",
+   [
+    "bgc",
+    "segment"
+   ],
+   [
+    "Advanced Metrics：按需选择物理量",
+    "涡旋 · vortex.json"
+   ],
+   "令 A 为速度梯度，分解为对称应变率 S 与反对称旋转部分 Ω。涡量为 ∇×v；Q = ½(‖Ω‖² − ‖S‖²)；旋涡强度 λci 是 A 的复特征值虚部幅度。涡量与 λci 单位为 s⁻¹，Q 为 s⁻²。",
+   "Decompose the velocity-gradient tensor A into symmetric strain S and antisymmetric rotation Ω. Vorticity is ∇×v. Q = ½(‖Ω‖² − ‖S‖²). Swirling strength λci is the magnitude of the imaginary part of a complex eigenvalue of A. Vorticity and λci are in s⁻¹ and Q is in s⁻².",
+   "三个场各自有色图和范围。支持域可向内侵蚀以减少边界导数误差；切换前先核对色条物理量和单位。",
+   "Each field has its own color scale. Support erosion can reduce unreliable boundary derivatives. Verify the quantity and units on the active legend."
+  ],
+  [
+   "pwv",
+   3,
+   "脉搏波速度",
+   "Pulse wave velocity",
+   [
+    "skeleton",
+    "flow"
+   ],
+   [
+    "Set up PWV…：沿同一血管测脉搏波速度",
+    "脉搏波速度 · pwv.json",
+    "PWV 组对象"
+   ],
+   "对选定血管组合并掩膜，取最长端点路径，按物理间距生成一组切面并提取波形。用波脚或互相关估计到达时延，将时间对沿程距离拟合，斜率的倒数为 PWV（m/s）。",
+   "Merge the selected vessel labels, obtain the longest endpoint path and sample waveforms on planes spaced along it. Wave-foot timing or cross-correlation estimates arrival delays. Fit arrival time against path distance and take the reciprocal slope to obtain PWV (m/s).",
+   "同时看波形、有效切面数和传播距离。拟合时延与采样间隔相近时，结合拟合残差和质量标记解读结果。",
+   "Review the waveforms, valid-plane count and covered distance together. When fitted delay approaches one acquired phase interval, inspect residuals and quality flags."
+  ],
+  [
+   "stream",
+   4,
+   "瞬时流线",
+   "Instantaneous streamlines",
+   [
+    "input",
+    "noise"
+   ],
+   [
+    "Generate Streamlines 与 Pathlines：播种、积分、播放",
+    "瞬时流线 · streamlines.json"
+   ],
+   "固定心动期后，在选定区域用规则网格或随机起点沿局部速度方向积分。相邻种子间距决定起点密度，积分步长决定每条轨迹的采样密度。速度低于积分门限或超出有效域时停止。",
+   "Hold the cardiac phase fixed and integrate from uniform or random seeds along the local velocity field. Seed spacing controls the density of starting locations. Integration step controls sampling along each trajectory. Tracing stops below the termination speed or outside eligible support.",
+   "终止速度是 m/s，显示速度下限是 cm/s。后者只裁剪显示。管径、颜色及线宽也属于显示设置。二维面内流线使用切向分量，三维投影则显示穿过切片厚层的已生成轨迹。",
+   "Termination speed is in m/s. Minimum display speed is in cm/s and clips only the visible result. Diameter, color and line width also affect appearance. Planar streamlines follow the tangential component, whereas slab projection shows pieces of computed 3D tracks crossing the slice."
+  ],
+  [
+   "particles",
+   4,
+   "随时间变化的粒子路径线",
+   "Time-resolved pathlines",
+   [
+    "placement",
+    "input"
+   ],
+   [
+    "Generate Streamlines 与 Pathlines：播种、积分、播放",
+    "粒子路径线 · pathlines.json"
+   ],
+   "求解 dx/dt = v(x,t)，空间用三线性插值，时间按心动周期线性插值，以四阶 Runge–Kutta 推进粒子。Every phase 每期释放一批种子，Single batch 只从指定期释放。",
+   "Solve dx/dt = v(x,t) by fourth-order Runge–Kutta, with trilinear spatial interpolation and periodic linear interpolation in time. Every phase releases new particles each phase. Single batch releases particles at the chosen launch phase.",
+   "先选切面及播种范围，再检查实际种子数。减小网格间距需要重新积分；改变显示比例、粒子头或拖尾长度可复用轨迹。拖尾时间用心动时间 ms 表示。",
+   "Select the plane and seed domain, then inspect the actual seed count. Smaller grid spacing requires reintegration. Visible fraction, particle head and trail appearance can reuse existing tracks. Trail duration is in milliseconds of cardiac time."
+  ],
+  [
+   "display",
+   4,
+   "切片、图层与三维渲染",
+   "Slices, layers and volume rendering",
+   [
+    "input"
+   ],
+   [
+    "Browser、时间轴、2D 和 3D 显示按钮",
+    "窗口外观 · ui.json",
+    "渲染样式 · render_style.json",
+    "色条 · colorbar.json"
+   ],
+   "Content 选择用于当前切片的标量。选中切面后 Through-plane Flow 显示 v·n。3D Render 可把同一数据源作为体、最大强度投影或正交切片显示。Browser 的可见性、色图、窗宽窗位和色条分别作用于所选对象。",
+   "Content selects the scalar sampled on the current slice. With a plane selected, Through-plane Flow displays v·n. 3D Render can show a volume, maximum-intensity projection or orthogonal cuts of the same source. Browser visibility, colormap, window/level and colorbar controls belong to the selected object.",
+   "比较不同期相时可固定颜色范围；标签用离散色表，连续物理量用有单位的色条。切面材质、轮廓外框或管径的显示变化不会改变解剖 ROI。",
+   "Fix the color range for comparisons across phases. Labels use a categorical palette and continuous fields use a legend with units. Plane materials, marker outlines and rendered tube diameter do not change the measured ROI."
+  ],
+  [
+   "reports",
+   5,
+   "质控、坐标和数值报告",
+   "QC, coordinates and measurement reports",
+   [
+    "flow"
+   ],
+   [
+    "质控标记、批量复核和报告",
+    "选择导出内容：数值、坐标、QC 视频或当前视图"
+   ],
+   "病例报告汇总当前处理状态、几何、曲线和 QC。Overview 列出需复核的问题；Processing 用于检查中间步骤；3D Review 把发现定位到血管、切面或期相。Warning 要求复核，Error 指向失败步骤。",
+   "The case report collects current processing state, geometry, curves and QC. Overview lists findings. Processing exposes intermediate steps. 3D Review locates a finding on a vessel, plane or phase. Warnings call for review. Errors identify failed processing.",
+   "Plane Measurements… 保存当前有效测量，Export Planes… 只导出可复用的中心、法向与参考元数据。重新计算后再分享报告，并保留报告媒体相对路径。",
+   "Plane Measurements… saves current valid measurements. Export Planes… writes reusable centers, normals and reference metadata. Refresh the report after recomputation and keep relative paths to its companion media."
+  ],
+  [
+   "quality",
+   5,
+   "质控规则与人工复核",
+   "QC rules and manual review",
+   [
+    "placement",
+    "flow"
+   ],
+   [
+    "质控标记、批量复核和报告"
+   ],
+   "质控按实际处理状态记录 pass、warn、fail 或 not_run。检查涵盖标定、有限速度、VENC 饱和、掩膜跨期稳定性、图连通性、切面对齐、流量一致性和 PWV 拟合。由标签投票或小分量清理排除的体素可追溯到处理环节。",
+   "QC records pass, warn, fail or not_run based on the actual pipeline state. Checks cover calibration, finite velocities, VENC saturation, temporal label stability, graph topology, plane alignment, flow consistency and the PWV fit. Exclusions from temporal voting and component filtering retain their processing provenance.",
+   "遇到流量一致性警告时，定位相应路径或分叉，检查上游分割、切面正向和各期轮廓。缺少预定切面时看标签、规则、请求数量及省略原因。人工 Pass 或备注单独保存，不能替代几何修正和重新计算。",
+   "For a flow-consistency warning, inspect the identified branch or junction, upstream labels, positive normals and contours across phases. For a missing plane, inspect its label, rule, requested count and recorded omission reason. Manual decisions and notes are separate from geometry edits and recomputation."
+  ],
+  [
+   "videos",
+   5,
+   "视频与当前视图导出",
+   "Video and current-view export",
+   [
+    "display",
+    "reports"
+   ],
+   [
+    "选择导出内容：数值、坐标、QC 视频或当前视图",
+    "视频 · video_exporting.json",
+    "按组覆盖视频样式"
+   ],
+   "指标视频按选中的系列和输出分辨率渲染。QC 视频基于已计算且有效的图层；当前三维视图导出保留相机、可见性、颜色及范围，以选定帧率编码。旋转视频根据角度与角速度确定时长，心动期在旋转过程中重复播放。",
+   "Metric videos render selected available fields at the requested resolution. QC videos use current computed layers. Current-view export captures the camera, visibility, colors and ranges at the chosen frame rate. Rotation angle and angular speed determine orbit duration while cardiac phases repeat.",
+   "要指定运动轴，选屏幕竖直/水平或患者 LR、AP、FH。比较视频时记录 FPS、周期数、色域和方向标。PWV 的主要输出是曲线与表格。",
+   "Choose a screen axis or patient LR, AP or FH for rotation. Record FPS, cycles, color limits and orientation when comparing videos. PWV is principally a curve and table output."
+  ],
+  [
+   "interfaces",
+   5,
+   "批处理、Python 与完整参数索引",
+   "Batch, Python and interface parameters",
+   [
+    "input",
+    "workspace"
+   ],
+   [
+    "批处理与 Python：同一套步骤的其它入口",
+    "命令行参数 · autoflow-run",
+    "Python API 参数 · AutoFlowConfig"
+   ],
+   "CLI 的解析器默认值、配置目录中的模块默认值和直接构造 AutoFlowConfig 的类默认值属于不同层级。用 from_config_dir() 装入模块配置，再应用显式覆盖值。",
+   "CLI parser defaults, module JSON defaults and direct AutoFlowConfig class defaults are different layers. Use from_config_dir() to load module settings before applying explicit overrides.",
+   "autoflow-run 接收单病例、文件列表或病例目录。Python 中 run_case 处理单病例，run_batch 批处理，build_workspace 创建可逐步处理的工作区。下方逐项列出参数及默认值。",
+   "autoflow-run accepts individual cases, lists or batch directories. In Python, run_case processes one case, run_batch processes a batch and build_workspace creates a workspace for stepwise processing. The tables below list interface fields and defaults."
+  ],
+  [
+   "phantoms",
+   5,
+   "解析体模与结果校验",
+   "Analytic phantoms and verification",
+   [
+    "input",
+    "flow"
+   ],
+   [
+    "启动、选择病例与结果目录"
+   ],
+   "解析体模提供已知管腔与流场。六种构型包括两种圆管、椭圆、斜椭圆、同心环形管和 Womersley 搏动流，各有四种采样间距。用与采集网格匹配的独立参考值检查面积、速度、流量及可用的导数量。",
+   "Analytic phantoms supply known lumens and flow fields. Two circular tubes, an ellipse, an oblique ellipse, an annulus and pulsatile Womersley flow are sampled at four spacings each. Independent discrete references matched to each grid support checks of area, velocity, flow and applicable derivatives.",
+   "从仓库根目录运行 python data/scripts/regenerate_all_phantoms.py --output data/phantoms，再用 Open H5 或 autoflow-run 加载生成的文件。比较结果前对齐切面方向与离散网格。临床指南使用一个主动脉多标签病例。",
+   "From the repository root run python data/scripts/regenerate_all_phantoms.py --output data/phantoms, then load a generated file with Open H5 or autoflow-run. Match plane orientation and sampling grid when comparing against references. The clinical guide uses one multi-label aortic acquisition."
+  ]
+ ]
+}

@@ -147,7 +147,7 @@ class AutoFlowConfig:
     tube_radius: float = 0.05
     pathline_color: Optional[str] = None
     plane_pathline_color: Optional[str] = None
-    pathline_color_mode: str = "random_per_plane"
+    pathline_color_mode: str = "uniform"
     pathline_temporal_cache_mb: float = 512.0
     pressure_method: str = "ppe"
 
@@ -212,6 +212,7 @@ class AutoFlowConfig:
 
     dual_venc_mode: Optional[str] = None
     plane_metric_worker_limit: int = 0
+    joint_inference_engine: str = "tensorrt-fp16"
 
     @classmethod
     def from_config_dir(cls, config_dir: Optional[str] = None, **overrides):
@@ -282,6 +283,7 @@ def build_workspace(config: Optional[AutoFlowConfig] = None) -> Workspace:
     ws.segmentation.auto_checkpoint = str(cfg.autoseg_checkpoint or "auto")
     ws.segmentation.auto_folds = str(cfg.autoseg_folds or "single")
     ws.segmentation.auto_device = str(cfg.autoseg_device or "auto")
+    ws.segmentation.joint_inference_engine = cfg.joint_inference_engine
     ws.segmentation.auto_prediction_mode = str(cfg.autoseg_prediction_mode or 'all')
     ws.segmentation.auto_gpu_memory_limit_gb = float(cfg.autoseg_gpu_memory_limit_gb)
     ws.segmentation.auto_ram_memory_limit_gb = float(cfg.autoseg_ram_memory_limit_gb)
@@ -350,15 +352,15 @@ def build_workspace(config: Optional[AutoFlowConfig] = None) -> Workspace:
     ws.streamline_params.rng_seed = int(cfg.rng_seed)
     ws.streamline_params.tube_radius = float(cfg.tube_radius)
     ws.streamline_params.pathline_color = str(cfg.pathline_color or cfg.plane_pathline_color or "deepskyblue")
-    color_mode = str(cfg.pathline_color_mode or "random_per_plane").strip().lower()
-    ws.streamline_params.pathline_color_mode = color_mode if color_mode in {"uniform", "per_plane", "random_per_plane", "per_group", "velocity", "age"} else "random_per_plane"
+    color_mode = str(cfg.pathline_color_mode or "uniform").strip().lower()
+    ws.streamline_params.pathline_color_mode = color_mode if color_mode in {"uniform", "per_plane", "random_per_plane", "per_group", "velocity", "age", "lifetime", "direction"} else "uniform"
     ws.streamline_params.pathline_temporal_cache_mb = max(0.0, float(cfg.pathline_temporal_cache_mb))
     pressure_method = str(getattr(cfg, "pressure_method", "ppe") or "ppe").strip().lower()
     if pressure_method in {"ls", "least_squares", "least-squares", "least squares", "poisson", "ppe", "poisson_pressure_equation"}:
         pressure_method = "ppe"
     elif pressure_method in {"ste", "stokes", "stokes_estimator", "stokes-estimator"}:
         pressure_method = "ste"
-    else:
+    elif pressure_method != "wls":
         pressure_method = "ppe"
     ws.derived_params.pressure_method = pressure_method
     ws.derived_params.use_multithread = bool(cfg.use_multithread)
@@ -410,6 +412,7 @@ def run_case(
         autoseg_checkpoint=cfg.autoseg_checkpoint,
         autoseg_folds=cfg.autoseg_folds,
         autoseg_device=cfg.autoseg_device,
+        joint_inference_engine=cfg.joint_inference_engine if config is not None or workspace is None else None,
         autoseg_prediction_mode=cfg.autoseg_prediction_mode,
         autoseg_gpu_memory_limit_gb=cfg.autoseg_gpu_memory_limit_gb,
         autoseg_ram_memory_limit_gb=cfg.autoseg_ram_memory_limit_gb,
@@ -615,6 +618,7 @@ def run_batch(config: AutoFlowConfig) -> Tuple[List[Dict[str, Any]], str]:
                 autoseg_checkpoint=config.autoseg_checkpoint,
                 autoseg_folds=config.autoseg_folds,
                 autoseg_device=config.autoseg_device,
+                joint_inference_engine=config.joint_inference_engine,
                 autoseg_prediction_mode=config.autoseg_prediction_mode,
                 autoseg_gpu_memory_limit_gb=config.autoseg_gpu_memory_limit_gb,
                 autoseg_ram_memory_limit_gb=config.autoseg_ram_memory_limit_gb,

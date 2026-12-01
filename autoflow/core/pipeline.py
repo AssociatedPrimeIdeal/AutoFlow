@@ -582,6 +582,7 @@ class PipelineEngine:
                 "auto_checkpoint",
                 "auto_folds",
                 "auto_device",
+                "joint_inference_engine",
                 "auto_prediction_mode",
                 "auto_gpu_memory_limit_gb",
                 "auto_ram_memory_limit_gb",
@@ -912,7 +913,7 @@ class PipelineEngine:
                 group_name=group_name,
                 browser_color=str(group_state.get("browser_color", "") or ""),
                 visible=True,
-                opacity=.14,
+                opacity=.50,
                 color=group_wireframe_color(ws.skeleton_params.scene_color_for_group(group_name, "scene")),
             )
         check_cancelled()
@@ -1109,6 +1110,7 @@ class PipelineEngine:
         for name, (field, phase, flow, coefficients) in fields.items():
             part = {"applied": True, "enabled": True, "corr_algorithm": "dataset7020_joint",
                     "corr_source": "model", "checkpoint": provenance["checkpoint"],
+                    "inference_engine": provenance["inference_engine"],
                     "coefficients_model_grid": coefficients, "units": "rad",
                     "fit_excludes_vessels": provenance["fit_excludes_vessels"]}
             if name in {"lv", "hv"}:
@@ -1689,7 +1691,7 @@ class PipelineEngine:
                 group_name=group_name,
                 browser_color=str(group_state.get("browser_color", "") or ""),
                 visible=True,
-                opacity=1.0,
+                opacity=0.5,
                 color=ws.skeleton_params.scene_color_for_group(group_name, "skeleton"),
                 point_size=8,
             )
@@ -1898,7 +1900,7 @@ class PipelineEngine:
                 group_name=group_name,
                 browser_color=str(group_state.get("browser_color", "") or ""),
                 visible=True,
-                opacity=1.0,
+                opacity=0.5,
                 color=ws.skeleton_params.scene_color_for_group(group_name, "graph"),
                 line_width=2,
             )
@@ -1910,7 +1912,7 @@ class PipelineEngine:
                     group_name=group_name,
                     browser_color=str(group_state.get("browser_color", "") or ""),
                     visible=True,
-                    opacity=1.0,
+                    opacity=0.5,
                     color="magenta",
                     point_size=12,
                 )
@@ -1953,6 +1955,8 @@ class PipelineEngine:
         pressure_version = _DERIVED_ALGORITHM_VERSIONS['pressure']
         if str(dp.pressure_method) == 'ste':
             pressure_version += '-ste-direct-v4'
+        elif str(dp.pressure_method) == 'wls':
+            pressure_version += '-wls-uncertainty-v1'
         geometry = measurement_segmentation(ws)
         paths = ws.centerline_paths_smooth if len(ws.centerline_paths_smooth) > 0 else ws.centerline_paths
         common = {
@@ -2588,8 +2592,12 @@ class PipelineEngine:
                     for record in records:
                         original_index = indices[record["plane_index"]]
                         record["plane_index"] = original_index
+                        source_plane = original_planes[original_index]
+                        source_plane.placement.pop("fov_boundary", None)
+                        fov = record.get("fov_boundary", {})
+                        if record["valid"] and fov.get("status") == "warning":
+                            source_plane.placement["fov_boundary"] = fov
                         if by_label:
-                            source_plane = original_planes[original_index]
                             record.update(main_path_index=source_plane._main_path_index,
                                           main_path_fraction=source_plane._main_path_fraction,
                                           rule_trace=source_plane.placement.get("rule_trace"))
@@ -2735,7 +2743,11 @@ class PipelineEngine:
                     "requested":int(q.get("requested_plane_count", 0)), "actual":int(q.get("actual_plane_count", 0)),
                     "reasons":reasons, "placements":q.get("rule", {}).get("placements", []),
                     "available_levels":sorted({c["label_level"] for c in q.get("candidates", []) if c.get("label_level") is not None})})
-        plane_layout_qc.update(failure_policy="qc_error", errors=errors)
+        fov_warnings = sum(
+            item["valid"] and item.get("fov_boundary", {}).get("status") == "warning"
+            for item in plane_layout_qc["planes"]
+        )
+        plane_layout_qc.update(failure_policy="qc_error", errors=errors, fov_warning_count=fov_warnings)
         ws.derived.plane_qc = plane_layout_qc
 
         planes_path = "pending"
@@ -2756,6 +2768,8 @@ class PipelineEngine:
                     if q.get("selection_warnings") or q.get("placement_warnings")]
         if fallback:
             msg += " | Placement warning (see QC): " + ", ".join(fallback)
+        if fov_warnings:
+            msg += f" | FOV boundary warning: {fov_warnings} plane(s) retained"
         if errors:
             summary = "; ".join(e["label_name"] + ": " + ", ".join(e["reasons"]) for e in errors)
             msg += " | QC error: " + summary + " | see plane_qc.json"
@@ -2807,7 +2821,7 @@ class PipelineEngine:
             scalars="Velocity", cmap=style["cmap"], clim=render_cfg.get("streamline_clim"), dynamic=True,
             show_scalar_bar=bool(render_cfg.get("streamline_show_scalar_bar", True)), scalar_bar_title="Velocity (m/s)",
             scalar_bar_cfg=dict(render_cfg.get("streamline_bar_cfg", {}) or {}),
-            tube_radius=ws.streamline_params.tube_radius)
+            tube_radius=ws.streamline_params.render_tube_radius(ws.resolution))
         ws.pipeline.mark_done(StepId.GENERATE_STREAMLINES)
         p = ws.streamline_params
         param_msg = (f"Streamlines enabled: seed_ratio={p.seed_ratio} max_steps={p.max_steps} "

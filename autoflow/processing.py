@@ -385,6 +385,7 @@ def process_single(
     manual_planes=(),
     manual_plane_coordinates="local",
     plane_metric_worker_limit=None,
+    joint_inference_engine=None,
 ):
     if len(manual_planes) and segmentation_only:
         raise ValueError("Explicit plane placement requires running beyond segmentation.")
@@ -469,6 +470,8 @@ def process_single(
     t_stage = _time.perf_counter()
     correction_cfg = ws.loader_params.background_phase_correction
     ws.segmentation.auto_device = autoseg_device
+    if joint_inference_engine is not None:
+        ws.segmentation.joint_inference_engine = joint_inference_engine
     complex_input = case.metadata.get("has_complex_encodings")
     if complex_input is None and os.path.isfile(case.input_path):
         complex_input = inspect_h5_input_case(case)["has_complex_encodings"]
@@ -1248,8 +1251,8 @@ def build_base_workspace():
     ws.streamline_params.rng_seed = globals().get("RNG_SEED", 0)
     ws.streamline_params.tube_radius = globals().get("TUBE_RADIUS", 0.05)
     ws.streamline_params.pathline_color = globals().get("PATHLINE_COLOR", globals().get("PLANE_PATHLINE_COLOR", "deepskyblue"))
-    color_mode = str(globals().get("PATHLINE_COLOR_MODE", "random_per_plane") or "random_per_plane").strip().lower()
-    ws.streamline_params.pathline_color_mode = color_mode if color_mode in {"uniform", "per_plane", "random_per_plane", "per_group", "velocity", "age"} else "random_per_plane"
+    color_mode = str(globals().get("PATHLINE_COLOR_MODE", "uniform") or "uniform").strip().lower()
+    ws.streamline_params.pathline_color_mode = color_mode if color_mode in {"uniform", "per_plane", "random_per_plane", "per_group", "velocity", "age", "lifetime", "direction"} else "uniform"
     ws.streamline_params.pathline_temporal_cache_mb = max(0.0, float(globals().get("PATHLINE_TEMPORAL_CACHE_MB", 512.0)))
     return ws
 

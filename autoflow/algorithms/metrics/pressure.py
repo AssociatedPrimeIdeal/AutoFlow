@@ -53,6 +53,8 @@ def _finite_percentile_abs(values, q, default=0.0):
 
 def _normalize_pressure_method(method):
     token = str(method or "ppe").strip().lower()
+    if token == "wls":
+        return token
     if token in {
         "ls", "least_squares", "least-squares", "least squares",
         "ppe", "poisson", "poisson_pressure_equation",
@@ -395,6 +397,13 @@ def _solve_ste_mac_pressure(grad_t, system):
             + high_values[np.arange(len(face_axis)), face_axis]
         )
 
+    solution = _solve_ste_system(system, rhs)
+    pressure = np.zeros(len(system["coords"]), dtype=np.float32)
+    pressure[system["pressure_indices"]] = -solution[system["face_count"]:].astype(np.float32)
+    return pressure
+
+
+def _solve_ste_system(system, rhs):
     matrix = system["matrix"]
     solution = None
     if matrix.shape[0] <= 48000:
@@ -449,12 +458,11 @@ def _solve_ste_mac_pressure(grad_t, system):
         if info != 0 or not np.all(np.isfinite(solution)) or not np.isfinite(residual) or residual > 1e-4:
             raise RuntimeError(f"Stokes pressure solve failed to converge: info={info}, residual={residual:.3g}")
 
-    pressure = np.zeros(len(system["coords"]), dtype=np.float32)
-    pressure[system["pressure_indices"]] = -solution[system["face_count"]:].astype(np.float32)
-    return pressure
+    return solution
 
 
-def reconstruct_relative_pressure_map(pressure_gradient_array, support_mask, spacing, *, method="ppe"):
+def reconstruct_relative_pressure_map(pressure_gradient_array, support_mask, spacing, *, method="ppe",
+                                      gradient_variance=None):
     method = _normalize_pressure_method(method)
     grad = np.asarray(pressure_gradient_array, dtype=np.float32)
     if grad.ndim != 5 or grad.shape[-1] != 3:
@@ -468,6 +476,13 @@ def reconstruct_relative_pressure_map(pressure_gradient_array, support_mask, spa
         raise ValueError("Pressure spacing must be finite and positive (mm)")
     if not np.all(np.isfinite(grad[support])):
         raise ValueError("Pressure gradients must be finite inside the support mask")
+    if method == "wls":
+        gradient_variance = np.asarray(gradient_variance)
+        if gradient_variance.shape != grad.shape:
+            raise ValueError("WLS requires a gradient variance field matching the gradient shape.")
+        supported = gradient_variance[support]
+        if not np.isfinite(supported).all() or np.any(supported < 0):
+            raise ValueError("WLS gradient variances must be finite and nonnegative inside the support.")
     dx, dy, dz = spacing_m.tolist()
     nt = grad.shape[3]
     pressure = np.zeros(grad.shape[:4], dtype=np.float32)
@@ -494,8 +509,13 @@ def reconstruct_relative_pressure_map(pressure_gradient_array, support_mask, spa
                 system = _build_pressure_reconstruction_system(mask_t, (dx, dy, dz))
                 system_cache[cache_key] = system
             rhs_rows = _pressure_reconstruction_rhs(grad[..., tidx, :], system)
-            rhs = system["rhs_operator"] @ rhs_rows
-            sol = _solve_reconstruction_system(system, rhs)
+            if method == "wls":
+                from .pressure_wls import weighted_system
+                weighted, rhs = weighted_system(system, gradient_variance[..., tidx, :][mask_t], rhs_rows)
+                sol = _solve_reconstruction_system(weighted, rhs)
+            else:
+                rhs = system["rhs_operator"] @ rhs_rows
+                sol = _solve_reconstruction_system(system, rhs)
 
         # Solving can add a factor/preconditioner; refresh the byte accounting.
         system_cache[cache_key] = system
@@ -774,11 +794,17 @@ def compute_pressure_gradient_metrics(mask4d, flow, spacing, rr, rho=1060.0, vis
     display_upper = _finite_percentile_abs(supported_magnitude, 99.0, default=1.0)
     display_upper = display_upper if display_upper > 0 else 1.0
 
+    variance = None
+    if _normalize_pressure_method(pressure_method) == "wls":
+        from .pressure_wls import gradient_variance
+        variance = gradient_variance(grad_work, velocity, support_work, spacing_m, dt_s, rho,
+                                     mu_pa_s, use_convective_acceleration)
     pressure_result_work = reconstruct_relative_pressure_map(
         grad_work,
         support_work,
         spacing_mm,
         method=pressure_method,
+        gradient_variance=variance,
     )
 
     grad_peak = np.zeros(mask4d.shape[:3], dtype=np.float32)

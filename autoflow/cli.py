@@ -138,8 +138,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--segmentation-filter", dest="segmentation_filter", action="store_true", help="Restrict each path and its planes/metrics to its topology-aware segmentation label (default).")
     parser.add_argument("--no-segmentation-filter", dest="segmentation_filter", action="store_false", help="Disable topology-aware segmentation path filtering.")
     parser.set_defaults(segmentation_filter=None)
-    parser.add_argument("--fov-boundary-max-fraction", type=float, default=None, help="Omit generated planes when FOV contact length / outer ROI perimeter reaches this fraction (default: 0.25).")
-    parser.add_argument("--no-fov-boundary-filter", dest="fov_boundary_filter", action="store_false", default=None, help="Keep generated planes even when their ROI touches the FOV boundary.")
+    parser.add_argument("--fov-boundary-max-fraction", type=float, default=None, help="Warn when FOV contact length / outer ROI perimeter reaches this fraction (default: 0.25).")
+    parser.add_argument("--no-fov-boundary-filter", dest="fov_boundary_filter", action="store_false", default=None, help="Disable the FOV contact warning for generated planes.")
     parser.add_argument("--plane-offset-mm", type=float, default=None, help="First distance in mm from a graph junction in anchored_offset mode.")
     parser.add_argument("--plane-by-distance", dest="use_center_plane", action="store_false", help="Deprecated compatibility flag. Equivalent to --plane-mode distance.")
     parser.add_argument("--cross-section-dist", type=float, default=None, help="Plane spacing in mm when using distance spacing mode.")
@@ -184,9 +184,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tube-radius", type=float, default=None, help="Tube radius used in streamline rendering.")
     parser.add_argument(
         "--pressure-method",
-        choices=["ppe", "ste", "least_squares"],
+        choices=["ppe", "ste", "wls", "least_squares"],
         default=None,
-        help="Pressure reconstruction method: ppe (the merged LS/PPE solver), ste (Stokes estimator), or legacy least_squares alias.",
+        help="Pressure reconstruction method: ppe (the merged LS/PPE solver), ste (Stokes estimator), wls (experimental uncertainty weighting), or legacy least_squares alias.",
     )
 
     parser.add_argument("--autoseg", action="store_true", help="Enable standalone automatic segmentation on normalized inputs. Complex H5 fills missing segmentation and BGC with the joint checkpoint by default.")
@@ -198,6 +198,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Auto segmentation folds: single, all (ensemble), or comma-separated fold IDs (default: single).",
     )
+    parser.add_argument("--joint-inference-engine", choices=("tensorrt-fp16", "tensorrt-fp32", "pytorch"), default=None,
+                        help="Inference engine for complex-H5 joint segmentation and background correction.")
     parser.add_argument("--autoseg-device", default=None, help="Auto, CPU, or detected GPU IDs, for example cuda:0 or cuda:0,2.")
     parser.add_argument("--autoseg-prediction-mode", choices=['all', 'peak_pcmra'], default=None, help="Predict all phases (default), or only the frame with the strongest mean PC-MRA signal.")
     parser.add_argument("--autoseg-gpu-memory-limit-gb", type=float, default=None, help="Auto segmentation GPU memory budget per device, in GB (default: 24).")
@@ -358,6 +360,7 @@ def main() -> int:
         "autoseg_checkpoint": args.autoseg_checkpoint,
         "autoseg_folds": args.autoseg_folds,
         "autoseg_device": args.autoseg_device,
+        "joint_inference_engine": args.joint_inference_engine,
         "autoseg_prediction_mode": args.autoseg_prediction_mode,
         "autoseg_gpu_memory_limit_gb": args.autoseg_gpu_memory_limit_gb,
         "autoseg_ram_memory_limit_gb": args.autoseg_ram_memory_limit_gb,

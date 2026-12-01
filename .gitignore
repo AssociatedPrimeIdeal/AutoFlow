@@ -20,6 +20,12 @@ __pycache__/
 !/docs/en/developer/
 /docs/en/developer/*
 !/docs/en/developer/feature-inventory.md
+!/docs/index.md
+!/docs/en/user/
+/docs/en/user/*
+!/docs/en/user/index.md
+!/docs/en/user/handbook-images/
+!/docs/en/user/reader/
 /outputs/
 /@eaDir/
 Thumbs.db

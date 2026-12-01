@@ -29,10 +29,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+tensorrt = ["tensorrt-cu12>=10.5,<11", "onnx>=1.16,<2", "filelock>=3.9", "platformdirs>=3"]
 dicom = [
   "dicom2h5 @ git+https://github.com/AssociatedPrimeIdeal/4DFlow_Dicom2H5.git@8a5b82ebd223dad61c9cf18d211e70ba9b818521",
 ]
 docs = [
+  "beautifulsoup4>=4.12,<5",
   "mkdocs-material>=9.5,<10",
 ]
 test = [

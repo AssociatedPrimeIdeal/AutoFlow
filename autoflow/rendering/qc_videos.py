@@ -132,6 +132,8 @@ def render_qc_pathline_video(ws, out_dir, *, fps=12, smoothing_iteration=80,
                         trail_duration_ms=ws.streamline_params.pathline_trail_duration_ms,
                         rr_ms=ws.rr, minimum_cm_s=ws.streamline_params.pathline_display_min_speed_cm_s,
                         color=pathline_fixed_color(ws, plane),
+                        direction_color=ws.streamline_params.pathline_color_mode == "direction",
+                        lifetime_color=ws.streamline_params.pathline_color_mode == "lifetime",
                         seed_fraction=ws.streamline_params.pathline_visible_seed_fraction,
                         trail_length_mm=ws.streamline_params.pathline_trail_length_mm,
                         head_style=ws.streamline_params.pathline_head_style,
@@ -146,6 +148,9 @@ def render_qc_pathline_video(ws, out_dir, *, fps=12, smoothing_iteration=80,
                         style.update(pathline_render_kwargs(mesh))
                     else:
                         style['line_width'] = 1.
+                        if "PathlineRGBA" in mesh.point_data:
+                            style.pop("color", None)
+                            style.update(scalars="PathlineRGBA", rgba=True, show_scalar_bar=False)
                     actors.append(plotter.add_mesh(mesh, render=False, **style))
                 plotter.camera_position = videos._orbit_camera(camera_surface, azimuth, elevation_deg or 0., distance_scale)
                 overlay.update(frame_index=index, total_frames=total, phase_index=phase, phase_count=count, azimuth_deg=azimuth)

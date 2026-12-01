@@ -1,0 +1,285 @@
+{
+ "mice": [
+  {
+   "title": [
+    "二维切片",
+    "2D slices"
+   ],
+   "rows": [
+    [
+     "左键单击或拖动",
+     "Left click or drag",
+     "在普通浏览状态把十字光标移到血管，另两幅切片同步定位。",
+     "In browse mode, place the crosshair on a vessel. The other two views follow the position."
+    ],
+    [
+     "滚轮 / Ctrl + 滚轮",
+     "Wheel / Ctrl + wheel",
+     "滚轮逐层浏览。按 Ctrl 滚动，以指针为中心缩放。",
+     "Scroll to step through slices. Hold Ctrl to zoom about the pointer."
+    ],
+    [
+     "右键单击 / 右键拖动",
+     "Right click / right drag",
+     "单击以光标为中心缩小一级；上下拖动连续缩放。",
+     "Click once to zoom out at the cursor. Drag vertically for continuous zoom."
+    ],
+    [
+     "中键拖动 / Shift + 左拖",
+     "Middle drag / Shift + left drag",
+     "中键拖动调整窗宽、窗位。按 Shift 左拖平移切片。",
+     "Drag with the middle button to adjust window and level. Hold Shift and left-drag to pan."
+    ],
+    [
+     "双击 / R",
+     "Double click / R",
+     "双击切片可放大单视图或恢复布局。R 恢复切片缩放和显示范围。",
+     "Double-click a slice to maximize or restore it. Press R to reset slice zoom and display range."
+    ]
+   ]
+  },
+  {
+   "title": [
+    "三维视图",
+    "3D scene"
+   ],
+   "rows": [
+    [
+     "左键单击",
+     "Left click",
+     "点切面打开对应的截面和测量。点路径查看路径信息。Ctrl + 单击切面切换多选。",
+     "Click a plane to inspect its section and measurements, or a path to inspect its details. Ctrl-click toggles a plane in a multiple selection."
+    ],
+    [
+     "左键拖动 / 中键拖动",
+     "Left drag / middle drag",
+     "从没有编辑手柄的位置左拖旋转相机，中拖平移视野。",
+     "Drag away from editing handles to rotate the camera. Middle-drag to pan."
+    ],
+    [
+     "滚轮 / 右键拖动",
+     "Wheel / right drag",
+     "滚轮缩放，右键上下拖动也能调整观察距离。",
+     "Scroll to zoom, or drag vertically with the right button to adjust camera distance."
+    ],
+    [
+     "右键单击",
+     "Right click",
+     "点切面打开对象菜单。点连续色条可改颜色上下限。点方位标可选图标和朝向。",
+     "Right-click a plane for object actions, a continuous colorbar for limits, or the orientation marker for icon and orientation settings."
+    ]
+   ]
+  },
+  {
+   "title": [
+    "对象列表与时间轴",
+    "Browser and timeline"
+   ],
+   "rows": [
+    [
+     "左键 / 眼睛图标",
+     "Left click / eye icon",
+     "点名称选中对象，右栏显示详情。点眼睛只切换可见性。",
+     "Click a name to inspect an object in the right panel. Click the eye to toggle visibility."
+    ],
+    [
+     "Ctrl / Shift + 单击",
+     "Ctrl / Shift + click",
+     "在对象树中分别增减少数对象或选择连续区间。多选两切面计算压差时记住先后顺序。",
+     "In the tree, Ctrl-click toggles individual items and Shift-click selects a range. Keep track of selection order for a two-plane pressure difference."
+    ],
+    [
+     "右键单击",
+     "Right click",
+     "在对象行打开该对象可用的重命名、外观或几何操作。右键详情区可复制结果。",
+     "Right-click an object row for its available appearance, naming or geometry actions. Right-click the details panel to copy values."
+    ],
+    [
+     "拖动滑块 / ← →",
+     "Drag the slider / ← →",
+     "回看片段时拖动时间轴或用左右键逐期检查。点播放键连播，再点一次暂停。",
+     "Scrub the timeline or use the arrow keys to step through acquired phases. Click Play to start and Pause to stop."
+    ]
+   ]
+  },
+  {
+   "title": [
+    "运行与编辑",
+    "Actions and editing"
+   ],
+   "rows": [
+    [
+     "左键主按钮 / 旁边的箭头",
+     "Stage button / adjacent arrow",
+     "主按钮执行本阶段。箭头先打开计划，查看 Run、Reuse 和 Skip，以及原因。",
+     "Click the main button to execute the stage. Click its arrow first to inspect the plan and reasons for Run, Reuse and Skip."
+    ],
+    [
+     "右键动作 / Shift + F10",
+     "Right click / Shift + F10",
+     "在支持设置的动作上右击，或聚焦后按 Shift+F10。Save 只保存设置，Save and run 保存后执行。",
+     "Open settings on a configurable action with a right click or Shift+F10. Save applies settings. Save and run also executes the action."
+    ],
+    [
+     "拖青色中心 / 橙色手柄",
+     "Drag the cyan center / orange handle",
+     "点 Edit plane 后，拖中心平移切面，拖下方正交切片中的橙色端点旋转。在右栏点 Done 提交或 Cancel 放弃。",
+     "After Edit plane, drag the center to translate. Drag an orange endpoint in a lower orthogonal view to rotate. Commit with Done or discard with Cancel."
+    ],
+    [
+     "Freehand / Spline / Livewire",
+     "Freehand / Spline / Livewire",
+     "点 Edit contour 后在测量切片上操作。Freehand 左拖描边，后两者左击添加锚点、双击结束。提交前逐期检查 ROI。",
+     "After Edit contour, work in the measurement cut. Left-drag a Freehand stroke. For Spline or Livewire, click anchors and double-click to finish. Check the ROI across phases before committing."
+    ]
+   ]
+  }
+ ],
+ "stages": [
+  [
+   "载入与校准",
+   "Load and calibrate",
+   "Open case → Load H5 / Load DICOM",
+   "用 Load H5 打开主动脉病例。核对 28 个心动期、2.4 mm 各向同性体素、三方向 VENC（75、75、100 cm/s）和 RR（1000 ms）。",
+   "Open the aortic H5. Check the 28 phases, 2.4 mm isotropic spacing, directional VENC values (75, 75, 100 cm/s) and RR (1000 ms).",
+   "aorta-input",
+   "input"
+  ],
+  [
+   "准备数据",
+   "Prepare the case",
+   "Preprocessing → Prepare Case",
+   "展开阶段计划，核对可复用的分割与背景校正。运行 Prepare Case，在 Content 中选 PC-MRA，沿主动脉检查血管信号。",
+   "Inspect the reusable segmentation and background correction in the stage plan. Run Prepare Case, choose PC-MRA under Content and follow the signal along the aorta.",
+   "aorta-preprocessing",
+   "segment"
+  ],
+  [
+   "生成中心线与切面",
+   "Build geometry",
+   "Centerline & Planes → Build Centerlines & Planes",
+   "检查中心线是否沿管腔通过分叉。选中目标切面，核对中心、法向和轮廓；修正后点 Done。",
+   "Follow the centerline through the branch. Select a plane and inspect its center, normal and contour. Commit edits with Done.",
+   "aorta-geometry",
+   "placement"
+  ],
+  [
+   "测量与复核",
+   "Measure and review",
+   "Planes & Measurements → Calculate Metrics",
+   "点选切面，在右侧查看净流量曲线。对照同一期的 ROI，确认正向约定后再比较前向、反向和每搏净流量。",
+   "Select a plane to inspect its net-flow curve. Check its ROI at the same phase and verify the positive normal before comparing forward, reverse and net volumes per beat.",
+   "aorta-metrics",
+   "flow"
+  ],
+  [
+   "质控和导出",
+   "Review QC and export",
+   "Review & Export → View QC Report",
+   "在 Overview 找到问题，切到 Processing 查来源，再用 3D Review 定位。需要交付数值时选 Plane Measurements…，复用位置时选 Export Planes…。",
+   "Find a finding in Overview, trace its source in Processing and locate it in 3D Review. Use Plane Measurements… for values or Export Planes… for reusable coordinates.",
+   "aorta-export",
+   "reports"
+  ]
+ ],
+ "events": [
+  [
+   "prepare-tab",
+   "打开预处理阶段",
+   "Open the preprocessing stage",
+   "顶部标签只切换工作阶段。",
+   "The top tab selects a stage."
+  ],
+  [
+   "settings",
+   "右击 Prepare Case",
+   "Right-click Prepare Case",
+   "打开设置查看参数；演示随后关闭对话框，保留原设置。",
+   "Inspect the settings. The demonstration then closes the dialog and retains the current values."
+  ],
+  [
+   "prepare",
+   "运行 Prepare Case",
+   "Run Prepare Case",
+   "查看活动分割、校正状态和生成的 PC-MRA。",
+   "Check the active segmentation, correction status and PC-MRA."
+  ],
+  [
+   "pcmra",
+   "选中 PC-MRA，查看血管",
+   "Select PC-MRA to inspect the vessels",
+   "在 Content 中选 PC-MRA，关闭切片叠加层，观察主动脉信号较强的第 4 个心动期。",
+   "Choose PC-MRA under Content and hide the slice overlays. The example shows the fourth acquired phase, selected for strong aortic signal."
+  ],
+  [
+   "locate",
+   "在切片中定位血管",
+   "Locate a vessel on a slice",
+   "左击 PC-MRA 切片，查看另外两幅正交切片的联动定位。",
+   "Left-click the PC-MRA slice and follow the linked crosshair in the other two cuts."
+  ],
+  [
+   "rotate",
+   "左键拖动旋转血管",
+   "Left-drag to rotate the vessel",
+   "在三维视图的空白处按住左键拖动，观察视角变化。",
+   "Hold the left button over empty 3D canvas and drag to change the viewing angle."
+  ],
+  [
+   "window",
+   "中键拖动调窗",
+   "Middle-drag to adjust window and level",
+   "在同一层横向中拖改变窗宽 WW，再纵向中拖改变窗位 WL。比较管腔与周边组织的灰阶，底部数值取自当前切片。",
+   "On the same slice, middle-drag horizontally to change window width (WW), then vertically to change window level (WL). Compare lumen and background contrast with the live slice readouts."
+  ],
+  [
+   "scroll",
+   "滚轮逐层检查",
+   "Scroll through slices",
+   "固定 WW 和 WL，在同一心动期从第 5 层滚至第 13 层，观察主动脉截面怎样变化。",
+   "With WW and WL fixed, scroll from sagittal slice 5 to 13 at the same cardiac phase and follow the change in aortic cross-section."
+  ],
+  [
+   "geometry-tab",
+   "打开中心线与切面",
+   "Open Centerline & Planes",
+   "切换到几何阶段。",
+   "Switch to the geometry stage."
+  ],
+  [
+   "geometry",
+   "建立中心线和切面",
+   "Build centerlines and planes",
+   "计算完成后，Browser 出现骨架、路径和测量切面。",
+   "After processing, the Browser contains skeletons, paths and measurement planes."
+  ],
+  [
+   "metrics-tab",
+   "打开切面测量",
+   "Open Planes & Measurements",
+   "检查测量阶段的动作入口。",
+   "Locate the stage action for plane measurements."
+  ],
+  [
+   "metrics",
+   "计算基本指标",
+   "Calculate basic metrics",
+   "本次演示只选基本切面测量；各切面按期相计算。",
+   "Only basic measurements are requested in this example. Each plane is evaluated across phases."
+  ],
+  [
+   "select",
+   "点选 AAO 切面",
+   "Select an AAO plane",
+   "测量切片、右侧详情与曲线指向同一切面。",
+   "The measurement cut, details and curve update to the same plane."
+  ],
+  [
+   "export-tab",
+   "打开质控与导出",
+   "Open Review & Export",
+   "选择报告、切面数值、坐标或视频。",
+   "Choose a report, plane measurements, coordinates or video."
+  ]
+ ]
+}

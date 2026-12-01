@@ -163,12 +163,13 @@ def joint_preprocess(workspace, *, force=False, exclude_vessels=False, progress=
     from ..algorithms.segmentation.joint_model import predict_joint
     labels, results, classes, checkpoint = predict_joint(
         inputs, workspace.resolution, segment=want_segmentation, correct=correct, exclude=exclusion,
-        device=workspace.segmentation.auto_device, progress=progress,
+        device=workspace.segmentation.auto_device, engine=workspace.segmentation.joint_inference_engine, progress=progress,
     )
     if not force:
         workspace._loaded_joint_inputs = None
     provenance = {"source": "auto", "backend": "Dataset7020 joint segmentation and BGC",
-                  "checkpoint": checkpoint, "created_at": segmentation_timestamp(),
+                  "checkpoint": checkpoint, "inference_engine": workspace.segmentation.joint_inference_engine,
+                  "created_at": segmentation_timestamp(),
                   "encodings": list(inputs), "fit_excludes_vessels": bool(exclude_vessels)}
     if labels is not None:
         label_map = workspace.label_params.label_map

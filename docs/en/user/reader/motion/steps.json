@@ -1,0 +1,162 @@
+[
+ {
+  "id": "locate",
+  "before": "locate-before",
+  "after": "locate-after",
+  "xy": [
+   0.66,
+   0.35426
+  ],
+  "button": "left"
+ },
+ {
+  "id": "rotate",
+  "before": "rotate-before",
+  "after": "rotate-after",
+  "xy": [
+   0.25419,
+   0.40745
+  ],
+  "end": [
+   0.32258,
+   0.46064
+  ],
+  "frames": [
+   "rotate-1",
+   "rotate-2",
+   "rotate-3",
+   "rotate-4",
+   "rotate-5",
+   "rotate-6",
+   "rotate-7",
+   "rotate-8"
+  ],
+  "button": "left",
+  "gesture": "drag"
+ },
+ {
+  "id": "window",
+  "before": "window-before",
+  "after": "window-after",
+  "xy": [
+   0.63548,
+   0.35213
+  ],
+  "end": [
+   0.66258,
+   0.33298
+  ],
+  "frames": [
+   "window-1",
+   "window-2",
+   "window-3",
+   "window-4",
+   "window-5",
+   "window-6",
+   "window-7",
+   "window-8"
+  ],
+  "button": "middle",
+  "gesture": "drag"
+ },
+ {
+  "id": "scroll",
+  "before": "scroll-before",
+  "after": "scroll-after",
+  "xy": [
+   0.63548,
+   0.35213
+  ],
+  "button": "wheel"
+ },
+ {
+  "id": "prepare-tab",
+  "before": "prepare-tab-before",
+  "after": "prepare-tab-after",
+  "xy": [
+   0.32387,
+   0.06064
+  ],
+  "button": "left"
+ },
+ {
+  "id": "settings",
+  "before": "settings-before",
+  "after": "settings-after",
+  "xy": [
+   0.29484,
+   0.10957
+  ],
+  "button": "right"
+ },
+ {
+  "id": "prepare",
+  "before": "prepare-before",
+  "after": "prepare-after",
+  "xy": [
+   0.26516,
+   0.10957
+  ],
+  "button": "left"
+ },
+ {
+  "id": "geometry-tab",
+  "before": "geometry-tab-before",
+  "after": "geometry-tab-after",
+  "xy": [
+   0.49419,
+   0.06064
+  ],
+  "button": "left"
+ },
+ {
+  "id": "geometry",
+  "before": "geometry-before",
+  "after": "geometry-after",
+  "xy": [
+   0.26516,
+   0.10957
+  ],
+  "button": "left"
+ },
+ {
+  "id": "metrics-tab",
+  "before": "metrics-tab-before",
+  "after": "metrics-tab-after",
+  "xy": [
+   0.66516,
+   0.06064
+  ],
+  "button": "left"
+ },
+ {
+  "id": "metrics",
+  "before": "metrics-before",
+  "after": "metrics-after",
+  "xy": [
+   0.26516,
+   0.10957
+  ],
+  "button": "left"
+ },
+ {
+  "id": "select",
+  "before": "select-before",
+  "after": "select-after",
+  "xy": [
+   0.10516,
+   0.56702
+  ],
+  "button": "left"
+ },
+ {
+  "id": "export-tab",
+  "before": "export-tab-before",
+  "after": "export-tab-after",
+  "xy": [
+   0.83613,
+   0.06064
+  ],
+  "button": "left"
+ }
+]

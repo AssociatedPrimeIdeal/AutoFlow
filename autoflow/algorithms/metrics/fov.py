@@ -62,6 +62,6 @@ def measure_fov_boundary_contact(region, plane, shape, spacing, origin, threshol
     fraction = length / perimeter if perimeter > tolerance else None
     record.update({"perimeter_mm": perimeter, "contact_length_mm": length, "contact_fraction": fraction,
                    "status": "contour_unavailable" if fraction is None else
-                   "excluded" if fraction + 1e-12 >= float(threshold) and length > tolerance else
+                   "warning" if fraction + 1e-12 >= float(threshold) and length > tolerance else
                    "below_threshold" if length > tolerance else "clear"})
     return record

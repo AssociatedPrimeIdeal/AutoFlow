@@ -139,7 +139,7 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
         advanced.setToolTip("Inherit shared settings unless explicitly overridden for this label.")
         form = QtWidgets.QFormLayout(advanced)
         self.overrides = {}
-        for key, title in (("segmentation_filter", "Branch support"), ("fov_boundary_filter", "Exclude FOV-truncated sections")):
+        for key, title in (("segmentation_filter", "Branch support"), ("fov_boundary_filter", "Warn on FOV boundary contact")):
             combo = QtWidgets.QComboBox()
             for text, data in (("Inherit", None), ("Enabled", True), ("Disabled", False)):
                 combo.addItem(text, data)
@@ -160,7 +160,7 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
             self.overrides[key] = control
             form.addRow(title,control)
         for key, title, minimum, maximum in (
-            ("fov_boundary_max_fraction", "Maximum FOV contact fraction", -1., 1.),
+            ("fov_boundary_max_fraction", "FOV contact warning threshold", -1., 1.),
             ('smoothing_radius_factor', 'Half-window / radius', 0., 100.),
             ('smoothing_max_displacement_ratio', 'Maximum displacement / radius', -1., 1.),
             ('smoothing_sample_step_mm', 'Physical sample spacing (mm)', 0., 100.),

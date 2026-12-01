@@ -5,17 +5,17 @@ import numpy as np
 from ..quality import _peak_flow_rate
 
 
-DEFAULT_PINNED_METRICS = ("signed_net_flow", "forward_flow", "reverse_flow", "mean_velocity", "peak_velocity", "peak_flow")
+DEFAULT_PINNED_METRICS = ("net_flow", "signed_net_flow", "forward_flow", "reverse_flow", "mean_velocity", "peak_velocity", "peak_flow")
 
 # Stable preference key, display label, unit, existing metric field.
 PINNED_METRICS = (
+    ("net_flow", "Net flow", "mL/beat", "netflow_mL_beat"),
     ("signed_net_flow", "Signed net flow", "mL/beat", "net_netflow_signed_mL_beat"),
     ("forward_flow", "Forward flow", "mL/beat", "netflow_forward_mL_beat"),
     ("reverse_flow", "Reverse flow", "mL/beat", "netflow_reverse_mL_beat"),
     ("mean_velocity", "Mean velocity", "cm/s", "meanv_signed_cm_s"),
     ("peak_velocity", "Peak velocity", "cm/s", "peakv_cm_s"),
     ("peak_flow", "Peak flow", "mL/s", None),
-    ("net_flow", "Net flow", "mL/beat", "netflow_mL_beat"),
     ("mean_area", "Mean area", "mm²", "area_mm2"),
     ("reflux_fraction", "Reflux fraction", "%", "reflux_fraction"),
     ("mean_wss", "Mean WSS", "Pa", "wss_wall_mean_Pa"),

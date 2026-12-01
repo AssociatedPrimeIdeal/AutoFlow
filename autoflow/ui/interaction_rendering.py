@@ -28,7 +28,7 @@ class InteractionRenderingMixin:
 
     def _streamline_interaction_preview(self, obj, data):
         return (self._interaction_preview_active and obj.data_key == "streamlines_live"
-                and self.workspace.streamline_params.display_style == "tubes"
+                and self.workspace.streamline_params.display_style in {"tubes", "voxel_tubes"}
                 and obj.tube_radius > 0 and data is not None
                 and (obj.uid in self._interaction_flow_uids or data.n_points >= 50_000))
 
@@ -37,7 +37,7 @@ class InteractionRenderingMixin:
             return
         if not self._is_volume_object(obj):
             if (obj.data_key == "streamlines_live"
-                    and self.workspace.streamline_params.display_style == "tubes"
+                    and self.workspace.streamline_params.display_style in {"tubes", "voxel_tubes"}
                     and obj.tube_radius > 0):
                 data = self._build_dataset(obj.data_key)
                 if self._streamline_interaction_preview(obj, data) and obj.uid not in self._interaction_flow_uids:

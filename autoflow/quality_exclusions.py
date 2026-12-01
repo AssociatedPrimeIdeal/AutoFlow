@@ -135,7 +135,10 @@ def build_exclusion_checks(workspace, make_check):
                                 f"({_percent(fov['contact_fraction'])}); threshold={_percent(fov['max_fraction'])}; faces={faces}")
                 elif fov.get("enabled"):
                     summary += f"; FOV check={fov.get('status', 'unavailable')}"
-                status = "warn" if not valid or (fov.get("enabled") and fov.get("status") in {"contour_unavailable", "no_roi"}) else "pass"
+                fov_status = fov.get("status")
+                if valid and fov_status == "warning":
+                    summary += "; FOV warning, measurements use the visible ROI"
+                status = "warn" if not valid or fov_status in {"warning", "contour_unavailable", "no_roi"} else "pass"
                 plane_details.append(_detail(f"Candidate {item.get('plane_index_source', item.get('plane_index'))}",
                     summary, status=status, stage=f"{item.get('group_name', '')} / path {item.get('path_index', -1)}", value=item))
             for item in label.get("omitted_positions", []):
@@ -189,11 +192,14 @@ def build_exclusion_checks(workspace, make_check):
                                    status="warn" if warning else "pass", value=label, details=plane_details))
         excluded = sum(not bool(item.get("valid", True)) for item in records)
         excluded += sum(len(item.get("omitted_positions", [])) for item in layout.get("labels", []))
+        fov_warnings = sum(bool(item.get("valid", True)) and item.get("fov_boundary", {}).get("status") == "warning"
+                           for item in records)
         check = make_check("planes.exclusions", "Centerline & Planes",
             "warn" if any(item["status"] == "warn" for item in details) else "pass", "Plane selection and exclusions",
             f"retained={layout.get('actual_plane_count', len(getattr(workspace, 'planes', [])))}; "
-            f"planned={layout.get('requested_plane_count', 0)}; excluded candidates={excluded}",
+            f"planned={layout.get('requested_plane_count', 0)}; excluded candidates={excluded}; FOV warnings={fov_warnings}",
             value={"provenance_path": "exclusions.plane_layout", "excluded_candidate_count": excluded,
+                   "fov_warning_count": fov_warnings,
                    "fov_boundary_max_fraction": layout.get("fov_boundary_max_fraction")},
             threshold="FOV contact length / outer ROI perimeter >= configured fraction",
             action="Expand labels and candidates for source ids, geometry, exclusion reasons, and FOV measurements.")

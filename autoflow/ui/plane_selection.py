@@ -3,7 +3,7 @@
 from PySide6 import QtCore, QtWidgets
 
 from ..core.models import ObjectKind
-from .pressure_comparisons import PressureComparisonMixin
+from .pressure_comparisons import PAIR_METHODS, PressureComparisonMixin
 
 
 class PlaneSelectionMixin(PressureComparisonMixin):
@@ -93,10 +93,22 @@ class PlaneSelectionMixin(PressureComparisonMixin):
         locked = self._plane_edit_enabled or self._edit_mode is not None or self._pipeline_thread is not None
         edit = menu.addAction('Edit Plane', lambda: self._edit_context_plane(uid))
         edit.setEnabled(not locked)
-        pressure = menu.addAction('Calculate Pressure Difference', self._calculate_plane_pressure_difference)
+        pressure = menu.addMenu('Calculate Pressure Difference')
         pair = self._pressure_pair_indices()
-        pressure.setEnabled(len(pair) == 2 and index in pair and not locked)
-        pressure.setToolTip('Select exactly two planes. Direction: first selected minus last selected.')
+        available_pair = len(pair) == 2 and index in pair and not locked
+        pressure.menuAction().setEnabled(available_pair)
+        pressure.menuAction().setToolTip('Select exactly two planes. Direction: first selected minus last selected.')
+        pressure.setToolTipsVisible(True)
+        for method in PAIR_METHODS:
+            action = pressure.addAction(self._pressure_method_label(method))
+            action.setData(method)
+            if available_pair:
+                reason = self._pressure_pair_unavailable(pair, method)
+                action.setEnabled(not reason)
+                if reason:
+                    action.setToolTip('Compute Pressure in Advanced Metrics and update both plane metrics.'
+                                      if method == 'field' else 'Load velocity data for this method.')
+        pressure.triggered.connect(lambda action: self._calculate_plane_pressure_difference(action.data()))
         menu.addSeparator()
         rename = menu.addAction('Rename Plane…', lambda: self._rename_plane(index))
         rename.setObjectName('renamePlane')

@@ -8,23 +8,32 @@ from pathlib import Path
 import uuid
 
 import numpy as np
-from PySide6 import QtWidgets
 
 from ..core.plane_state import plane_signature, selected_metric
 from ..task_control import TaskCancelled
 from .analysis_plotting import analysis_palette, style_analysis_figure
 
 PA_PER_MMHG = 133.322387415
+PAIR_METHODS = {'field': 'Reconstructed pressure field', 'advective': 'Advective pressure difference',
+                'bernoulli': 'Modified Bernoulli', 'virtual_work': 'Local virtual work (experimental)'}
 
 
 def calculate_pressure_comparison(payload):
     from ..algorithms.metrics.plane_pressure import compute_plane_pressure_difference
     from ..algorithms.plane_distance import plane_centerline_distance
     data = payload['data']
-    result = compute_plane_pressure_difference(payload['planes'], payload['metrics'],
-        data['mask'], data['spacing'], data['origin'], data['pressure'], data['support'],
-        branch_labels=data['branches'], labels3=data['labels3'], labels4=data['labels4'],
-        field_spacing=data['field_spacing'])
+    method = payload.get('method', 'field')
+    if method == 'field':
+        result = compute_plane_pressure_difference(payload['planes'], payload['metrics'],
+            data['mask'], data['spacing'], data['origin'], data['pressure'], data['support'],
+            branch_labels=data['branches'], labels3=data['labels3'], labels4=data['labels4'],
+            field_spacing=data['field_spacing'])
+        result['reconstruction_method'] = payload.get('reconstruction_method', 'ppe')
+    else:
+        from ..algorithms.metrics.pressure_pair_methods import compute_velocity_pressure_difference
+        result = compute_velocity_pressure_difference(payload['planes'], data, method,
+            payload['rho'], payload['viscosity'], payload['rr_ms'])
+    result['method'] = method
     result.update(plane_centerline_distance(payload['planes'], data['mask'], data['spacing'],
                                            phase=payload['phase']))
     erosion = payload.get('support_erosion_iters', 0)
@@ -59,6 +68,9 @@ class PressureComparisonMixin:
         self._pressure_states = {}
         self._active_pressure_pair = None
         self._plane_pressure_result = None
+        self._pressure_target_ids = []
+        self._pressure_target_method = 'field'
+        self._pressure_pending_reason = ''
         if not ws.data_loaded or not (ws.paths.output_dir or ws.paths.flow_path or ws.paths.segmask_path):
             return
         try:
@@ -99,19 +111,37 @@ class PressureComparisonMixin:
         name = planes[index].display_name if 0 <= index < len(planes) else ""
         return name or f"Plane {index}"
 
-    def _pressure_parameter_receipt(self):
+    def _pressure_method_label(self, method):
+        if method == 'field':
+            return f'Reconstructed field ({self.workspace.derived_params.pressure_method.upper()})'
+        return PAIR_METHODS[method]
+
+    def _pressure_parameter_receipt(self, method='field'):
         ws = self.workspace
         keys = ('pressure_method', 'pressure_gradient_rho', 'pressure_gradient_viscosity',
                 'pressure_gradient_smoothing_sigma', 'pressure_gradient_support_erosion_iters',
                 'pressure_gradient_use_convective_acceleration')
+        if method != 'field':
+            from ..algorithms.noise_removal import measurement_noise_parameters
+            return json.dumps({'method': method, 'rho': ws.derived_params.pressure_gradient_rho,
+                'viscosity': ws.derived_params.pressure_gradient_viscosity if method == 'virtual_work' else None,
+                'spacing': np.asarray(ws.resolution).tolist(), 'origin': np.asarray(ws.origin).tolist(),
+                'rr_ms': float(ws.rr), 'phases': int(ws.time_count()),
+                'noise': measurement_noise_parameters(ws.measurement_noise_params)}, sort_keys=True)
         return json.dumps({'parameters': {key: getattr(ws.derived_params, key) for key in keys},
             'spacing': np.asarray(ws.resolution).tolist(), 'origin': np.asarray(ws.origin).tolist(),
             'rr_ms': float(ws.rr), 'phase_count': int(ws.time_count())}, sort_keys=True)
 
-    def _pressure_comparison_signature(self, indices=None):
+    def _pressure_comparison_signature(self, indices=None, method='field'):
         ws = self.workspace
         if indices is None:
             indices = self._pressure_pair_indices()
+        if method != 'field':
+            return (method, id(ws.flow_raw), id(ws.mag_raw), id(ws.segmask_raw), id(ws.segmask_binary),
+                    id(ws.segmask_labels), id(ws.segmask_labels_3d), id(ws.segmentation_analysis_binary),
+                    id(ws.segmentation_analysis_labels), id(ws.branch_labels), int(ws.segmentation.revision),
+                    tuple(np.asarray(ws.venc).reshape(-1)), self._pressure_parameter_receipt(method),
+                    tuple(plane_signature(ws.planes[i]) for i in indices))
         return (id(ws.derived), tuple(plane_signature(ws.planes[i]) for i in indices),
             int(ws.segmentation.revision), id(ws.derived.relative_pressure_array),
             id(ws.derived.pressure_gradient_support_mask),
@@ -122,10 +152,12 @@ class PressureComparisonMixin:
                 sort_keys=True, default=str) for i in indices),
             'pressure' in ws.input_state.metadata.get('stale_metric_families', []))
 
-    def _pressure_pair_unavailable(self, indices):
+    def _pressure_pair_unavailable(self, indices, method='field'):
         ws = self.workspace
         if len(indices) != 2:
             return 'A compared plane was removed.'
+        if method != 'field':
+            return '' if ws.flow_raw is not None else 'Saved result; velocity data are not loaded.'
         if 'pressure' in ws.input_state.metadata.get('stale_metric_families', []):
             return 'Pressure parameters changed. Recompute Pressure in Advanced Metrics.'
         if ws.derived.relative_pressure_array is None or ws.derived.pressure_gradient_support_mask is None:
@@ -134,7 +166,7 @@ class PressureComparisonMixin:
             return 'Waiting for current plane pressure metrics.'
         return ''
 
-    def _pressure_payload(self, indices, phase):
+    def _pressure_payload(self, indices, phase, method='field'):
         from ..algorithms.geometry_grid import measurement_segmentation
         ws = self.workspace
         geometry = measurement_segmentation(ws, manual_planes=[ws.planes[i] for i in indices])
@@ -142,30 +174,38 @@ class PressureComparisonMixin:
             raise ValueError('Segmentation is required for pressure sampling.')
         planes = [copy.deepcopy(ws.planes[i]) for i in indices]
         ids = [plane.plane_id for plane in planes]
-        pair_id = hashlib.sha256(json.dumps(ids).encode()).hexdigest()[:24]
+        identity = ids if method == 'field' else [*ids, method]
+        pair_id = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
+        noise_mask = None
+        if method != 'field':
+            from ..algorithms.noise_removal import ensure_measurement_noise_mask
+            noise_mask = ensure_measurement_noise_mask(ws)
         return {'job_id': pair_id, 'case_key': self._pressure_history_key,
-            'signature': self._pressure_comparison_signature(indices), 'plane_ids': ids,
+            'signature': self._pressure_comparison_signature(indices, method), 'plane_ids': ids, 'method': method,
+            'rho': float(ws.derived_params.pressure_gradient_rho), 'rr_ms': float(ws.rr),
+            'viscosity': float(ws.derived_params.pressure_gradient_viscosity),
+            'reconstruction_method': ws.derived_params.pressure_method,
             'plane_signatures': [plane_signature(plane) for plane in planes],
-            'pressure_signature': ws.derived.artifact_signatures.get('pressure', ''),
-            'pressure_parameters': self._pressure_parameter_receipt(),
+            'pressure_signature': ws.derived.artifact_signatures.get('pressure', '') if method == 'field' else '',
+            'pressure_parameters': self._pressure_parameter_receipt(method),
             'segmentation_revision': int(ws.segmentation.revision),
             'support_erosion_iters': int(ws.derived_params.pressure_gradient_support_erosion_iters),
             'planes': planes, 'metrics': [selected_metric(ws, i) for i in indices], 'phase': int(phase),
             'data': {'mask': geometry.binary, 'spacing': geometry.spacing, 'origin': ws.origin.copy(),
                 'branches': geometry.branches, 'labels3': geometry.labels_3d, 'labels4': geometry.labels,
                 'pressure': ws.derived.relative_pressure_array, 'support': ws.derived.pressure_gradient_support_mask,
-                'field_spacing': ws.resolution.copy()}}
+                'field_spacing': ws.resolution.copy(), 'flow': ws.flow_raw, 'noise_mask': noise_mask}}
 
     def _accept_pressure_comparison(self, output):
         request, result = output['request'], output['result']
         if request['case_key'] != getattr(self, '_pressure_history_key', None):
             return
         indices = self._pressure_record_indices(request)
-        if len(indices) != 2 or request['signature'] != self._pressure_comparison_signature(indices):
+        if len(indices) != 2 or request['signature'] != self._pressure_comparison_signature(indices, request.get('method', 'field')):
             return
         record = {key: copy.deepcopy(request[key]) for key in ('plane_ids', 'plane_signatures',
             'pressure_signature', 'pressure_parameters', 'segmentation_revision')}
-        record.update(pair_id=request['job_id'], result=result)
+        record.update(pair_id=request['job_id'], method=request.get('method', 'field'), result=result)
         records = self.workspace.derived.plane_pressure_comparisons
         records[:] = [item for item in records if item['pair_id'] != record['pair_id']] + [record]
         self._pressure_runtime[record['pair_id']] = request['signature']
@@ -176,7 +216,7 @@ class PressureComparisonMixin:
 
     def _pressure_comparison_failed(self, message):
         jobs = self._pressure_jobs
-        self._pressure_states[jobs.active_id] = message
+        self._pressure_states[jobs.active_id] = 'Stale: ' + message
         self.log(message)
         self._refresh_analysis_panel()
 
@@ -187,13 +227,14 @@ class PressureComparisonMixin:
         for record in records:
             pair_id = record['pair_id']
             indices = self._pressure_record_indices(record)
-            signature = self._pressure_comparison_signature(indices)
+            method = record.get('method', 'field')
+            signature = self._pressure_comparison_signature(indices, method)
             if self._pressure_runtime.get(pair_id) == signature:
                 continue
-            reason = self._pressure_pair_unavailable(indices)
+            reason = self._pressure_pair_unavailable(indices, method)
             if reason:
                 geometry_matches = len(indices) == 2 and record['plane_signatures'] == [plane_signature(ws.planes[i]) for i in indices]
-                params_match = record.get('pressure_parameters') == self._pressure_parameter_receipt()
+                params_match = record.get('pressure_parameters') == self._pressure_parameter_receipt(method)
                 seg_matches = record.get('segmentation_revision') == int(ws.segmentation.revision)
                 field_matches = not (record.get('pressure_signature') and ws.derived.artifact_signatures.get('pressure')) or record['pressure_signature'] == ws.derived.artifact_signatures.get('pressure')
                 saved = reason.startswith('Saved result') and geometry_matches and params_match and seg_matches and field_matches
@@ -205,7 +246,7 @@ class PressureComparisonMixin:
                 continue
             self._pressure_attempts[pair_id] = signature
             try:
-                payload = self._pressure_payload(indices, record['result'].get('distance_phase', ws.current_t))
+                payload = self._pressure_payload(indices, record['result'].get('distance_phase', ws.current_t), method)
             except Exception as exc:
                 self._pressure_states[pair_id] = 'Stale: ' + str(exc)
                 continue
@@ -219,55 +260,105 @@ class PressureComparisonMixin:
         combo = getattr(self, 'combo_pressure_pair', None)
         if combo is None:
             return
+        # Each ordered pair appears once. Its method selector switches between saved estimates.
+        if not self._pressure_target_ids and records:
+            initial = next((item for item in records if item['pair_id'] == self._active_pressure_pair), records[0])
+            self._pressure_target_ids = initial['plane_ids']
+            self._pressure_target_method = initial.get('method', 'field')
+        method = self._pressure_target_method
+        groups = {}
+        for item in records:
+            key = tuple(item['plane_ids'])
+            if key not in groups or item.get('method', 'field') == method:
+                groups[key] = item
+        target = tuple(self._pressure_target_ids)
+        if target and target not in groups:
+            groups[target] = {'plane_ids': list(target), 'pair_id': None}
         combo.blockSignals(True)
         combo.clear()
-        for record in records:
-            indices = self._pressure_record_indices(record)
+        for ids, item in groups.items():
+            indices = self._pressure_record_indices(item)
             title = (' − '.join(self._pressure_plane_name(i) for i in indices)
                      if len(indices) == 2 else 'Removed plane pair')
-            combo.addItem(title, record['pair_id'])
-        index = combo.findData(self._active_pressure_pair)
-        combo.setCurrentIndex(max(0, index) if records else -1)
-        combo.setEnabled(bool(records))
-        self._active_pressure_pair = combo.currentData()
+            combo.addItem(title, item['pair_id'])
+            if ids == target:
+                current = combo.count()-1
+        combo.setCurrentIndex(current if target else -1)
+        combo.setEnabled(bool(groups))
         combo.blockSignals(False)
-        record = next((item for item in records if item['pair_id'] == self._active_pressure_pair), None)
+        selector = self.combo_pressure_method
+        selector.blockSignals(True)
+        selector.setItemText(0, self._pressure_method_label('field'))
+        selector.setCurrentIndex(selector.findData(method))
+        selector.setEnabled(bool(target))
+        selector.blockSignals(False)
+        record = groups.get(target)
+        if record and (record.get('method', 'field') != method or 'result' not in record):
+            record = None
+        self._active_pressure_pair = record['pair_id'] if record else None
         self._plane_pressure_result = None if record is None else dict(record['result'],
             indices=self._pressure_record_indices(record), pair_id=record['pair_id'])
 
     def _on_pressure_pair_changed(self, _index=None):
-        self._active_pressure_pair = self.combo_pressure_pair.currentData()
-        self._refresh_analysis_panel()
+        pair_id = self.combo_pressure_pair.currentData()
+        record = next((item for item in self.workspace.derived.plane_pressure_comparisons
+                       if item['pair_id'] == pair_id), None)
+        if record:
+            self._pressure_target_ids = record['plane_ids']
+            self._pressure_target_method = record.get('method', 'field')
+            self._pressure_pending_reason = ''
+            self._refresh_analysis_panel()
 
-    def _calculate_plane_pressure_difference(self):
+    def _on_pressure_method_changed(self, _index=None):
+        self._pressure_target_method = self.combo_pressure_method.currentData() or 'field'
+        indices = self._pressure_record_indices({'plane_ids': self._pressure_target_ids})
+        record = next((item for item in self.workspace.derived.plane_pressure_comparisons
+                       if item['plane_ids'] == self._pressure_target_ids
+                       and item.get('method', 'field') == self._pressure_target_method), None)
+        if record:
+            self._pressure_pending_reason = ''
+            self._refresh_analysis_panel()
+        else:
+            self._run_pressure_pair(indices, self._pressure_target_method)
+
+    def _calculate_plane_pressure_difference(self, method):
         if self._plane_edit_enabled or self._pipeline_running_guard('calculating pressure difference'):
             return
         self._ensure_pressure_history()
         indices = self._pressure_pair_indices()
-        reason = self._pressure_pair_unavailable(indices)
+        if len(indices) != 2:
+            return
+        self._pressure_target_ids = [self.workspace.planes[i].plane_id for i in indices]
+        self._pressure_target_method = method
+        self._run_pressure_pair(indices, method)
+
+    def _run_pressure_pair(self, indices, method):
+        reason = self._pressure_pair_unavailable(indices, method)
+        self._pressure_pending_reason = ''
         if reason:
-            QtWidgets.QMessageBox.information(self, 'Pressure Difference', reason +
-                '\nCompute current Pressure and plane metrics in Hemodynamics → Advanced Metrics.')
+            self._pressure_pending_reason = ('Compute Pressure and current plane metrics, or select a velocity-based method.'
+                                            if method == 'field' and len(indices) == 2 else reason)
+            self._show_measurements('plane_pressure_difference')
             return
         try:
-            payload = self._pressure_payload(indices, self.workspace.current_t)
-            output = self._run_modal_task('Pressure Difference', 'Checking pressure support…',
+            payload = self._pressure_payload(indices, self.workspace.current_t, method)
+            output = self._run_modal_task('Pressure Difference', 'Calculating pressure difference…',
                 lambda _progress, _log: calculate_pressure_comparison(payload))
         except TaskCancelled:
-            return
+            self._pressure_pending_reason = 'Pressure calculation cancelled.'
         except Exception as exc:
+            self._pressure_pending_reason = str(exc)
             self.log(f'Pressure difference failed: {exc}')
-            QtWidgets.QMessageBox.information(self, 'Pressure Difference', str(exc))
-            return
-        self._active_pressure_pair = payload['job_id']
-        self._accept_pressure_comparison(output)
+        else:
+            self._active_pressure_pair = payload['job_id']
+            self._accept_pressure_comparison(output)
         self._show_measurements('plane_pressure_difference')
 
     def _plot_plane_pressure_difference(self):
         result = getattr(self, '_plane_pressure_result', None)
         state = getattr(self, '_pressure_states', {}).get(result.get('pair_id'), '') if result else ''
         if result is None or state.startswith(('Stale:', 'Updating', 'Plane calculation failed')):
-            message = state or 'Select two planes, then right-click in Browser → Calculate Pressure Difference.'
+            message = state or getattr(self, '_pressure_pending_reason', '') or 'Select two planes, then right-click in Browser → Calculate Pressure Difference.'
             self.label_pwv_status.setText(message)
             self._clear_pwv_axes(message, title='Plane Pressure Difference')
             return
@@ -285,7 +376,7 @@ class PressureComparisonMixin:
             axes.plot(np.arange(values.size), values, color=colors['curve'], marker='o', linestyle='none', markersize=3)
             axes.axhline(0, color=colors['spine'], linewidth=.7)
             axes.axvline(current, color=colors['cursor'], linestyle='--', linewidth=.8)
-            axes.set(title=title, xlabel='Cardiac phase', ylabel='Pressure difference (Pa)')
+            axes.set(title=title.replace(' − ', ' minus '), xlabel='Cardiac phase', ylabel='Pressure difference (Pa)')
             secondary = axes.secondary_yaxis('right', functions=(lambda pa: pa / PA_PER_MMHG, lambda mmhg: mmhg * PA_PER_MMHG))
             secondary.set_ylabel('mmHg', color=colors['detail_label'])
             secondary.tick_params(colors=colors['detail_label'])
@@ -299,6 +390,13 @@ class PressureComparisonMixin:
         def both(value):
             return '—' if value is None or not np.isfinite(value) else f'{number(value)} Pa / {number(value / PA_PER_MMHG)} mmHg'
         notes = f"{int(np.count_nonzero(result['valid_t']))}/{values.size} phases available"
+        method = result.get('method', 'field')
+        if method == 'advective':
+            notes += '\nAdvective component only; assumes comparable flow through both cuts.'
+        elif method == 'bernoulli':
+            notes += '\nUses peak normal speeds at the upstream and jet-throat cuts.'
+        elif method == 'virtual_work':
+            notes += '\nExperimental strong-form virtual work on the connected velocity grid.'
         distance = result.get('centerline_distance_mm')
         if distance is not None:
             notes += f'\nCentreline distance: {number(distance)} mm (phase {result["distance_phase"]})'

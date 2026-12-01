@@ -332,6 +332,44 @@ def _workflow_stage_plan(stage, ws, *, rerun=False):
     return plan
 
 
+class _StagePlanMenu(QtWidgets.QMenu):
+    def mouseReleaseEvent(self, event):
+        row = self.actionAt(event.position().toPoint())
+        if row and row.isCheckable() and row.isEnabled() and event.button() == QtCore.Qt.LeftButton:
+            row.toggle()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        row = self.activeAction()
+        if row and row.isEnabled() and row.isCheckable() and event.key() == QtCore.Qt.Key_Space:
+            row.toggle()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class _StepActionsMenu(QtWidgets.QMenu):
+    parametersRequested = QtCore.Signal(object)
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.RightButton:
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == QtCore.Qt.RightButton:
+            action = self.actionAt(event.position().toPoint())
+            if action and action.isEnabled() and not action.isSeparator() and not action.menu():
+                self.close()
+                self.parametersRequested.emit(action)
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+
 @dataclass
 class _AutoSegmentationResult:
     seg: np.ndarray
@@ -674,7 +712,7 @@ class _PathlineTaskWorker(_TaskWorker):
                     segmentation=self._seed_segmentation, segmentation_labels=self._segmentation_labels,
                     branch_labels=self._branch_labels,
                     distribution=self._params.get("pathline_seed_distribution", "random"),
-                    grid_spacing_mm=self._params.get("pathline_grid_spacing_mm", 1.),
+                    grid_spacing_mm=self._params.get("pathline_grid_spacing_mm", .8),
                     mode=self._params["pathline_seed_mode"], count=self._params["pathline_max_seeds"],
                     ratio=self._params["pathline_seed_ratio"], min_seeds=self._params["pathline_min_seeds"],
                     rng_seed=self._params["pathline_rng_seed"])
@@ -1016,6 +1054,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.ortho_viewer = OrthoViewer(self.workspace, self)
         self.ortho_viewer.show_plane_metric_summary = False
         self.ortho_viewer.setMinimumWidth(385)
+        self.ortho_viewer.sharedImageStyleChanged.connect(self._on_shared_plane_palette_changed)
         self.ortho_viewer.contentRenderRequested.connect(self._on_content_render_requested)
         self.ortho_viewer.planeStepRequested.connect(self._step_plane_from_2d)
         self.ortho_viewer.planeTranslationStarted.connect(self._begin_plane_2d_translation)
@@ -1177,7 +1216,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.btn_run_all.setSizePolicy(QtWidgets.QSizePolicy.Minimum, QtWidgets.QSizePolicy.Fixed)
         self.btn_run_all.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
         self.btn_run_all.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
-        self.stage_plan_menu = QtWidgets.QMenu(self.btn_run_all)
+        self.stage_plan_menu = _StagePlanMenu(self.btn_run_all)
         self.stage_plan_menu.aboutToShow.connect(self._populate_stage_plan_menu)
         self.btn_run_all.setMenu(self.stage_plan_menu)
         self.btn_run_all.setToolTip("Run missing or outdated steps. Open the arrow to see the plan.")
@@ -1187,7 +1226,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.btn_stage_actions = QtWidgets.QToolButton()
         self.btn_stage_actions.setText("Actions")
         self.btn_stage_actions.setPopupMode(QtWidgets.QToolButton.InstantPopup)
-        self.stage_actions_menu = QtWidgets.QMenu(self.btn_stage_actions)
+        self.stage_actions_menu = _StepActionsMenu(self.btn_stage_actions)
+        self.stage_actions_menu.parametersRequested.connect(self._open_step_parameters)
         self.stage_actions_menu.setToolTipsVisible(True)
         self.stage_actions_menu.aboutToShow.connect(self._populate_stage_actions_menu)
         self.btn_stage_actions.setMenu(self.stage_actions_menu)
@@ -1417,7 +1457,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
 
         plan = _workflow_stage_plan(stage, ws)
         run = [self.step_actions[step].text().replace("&&", "&")
-               for step, status, _ in plan if status == "Run" and step != StepId.SEGMENT_AND_BGC]
+               for step, status, _ in plan if status != "Skip" and step != StepId.SEGMENT_AND_BGC
+               and self._stage_choices(stage).get((step, status), status == "Run")]
         summary = []
         if loaded and stage in {"input", "correction"}:
             preprocess = next((reason for step, _, reason in plan if step == StepId.SEGMENT_AND_BGC), "")
@@ -1425,7 +1466,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                 segmentation = "Segmentation available" if not needs_segmentation else "Segmentation missing"
                 correction = "Correction missing" if missing_background_correction(ws) else "Correction available"
                 summary.extend((segmentation, correction))
-            elif preprocess:
+            elif preprocess and any(step == StepId.SEGMENT_AND_BGC and (status != "Run" or
+                    self._stage_choices(stage).get((step, status), True)) for step, status, _ in plan):
                 reuse = any(step == StepId.SEGMENT_AND_BGC and status == "Reuse" for step, status, _ in plan)
                 summary.append("Reuse segmentation and background correction (corr)" if reuse else preprocess)
         if run:
@@ -1435,6 +1477,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                             and reason.startswith(("Import or generate", "Run Prepare", "Build, add"))), "")
             if blocker or not summary:
                 summary.append(blocker or "Stage results are current")
+        if loaded and has_stage_action and not summary:
+            summary.append("No steps selected")
         summary = "  ·  ".join(summary)
         self.stage_summary.setText(summary)
         self.stage_summary.setToolTip(summary)
@@ -1550,14 +1594,51 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.btn_plane_details = QtWidgets.QToolButton()
         self.btn_plane_details.setText("Plane details")
         self.btn_plane_details.setCheckable(True)
+        self.btn_plane_details.setChecked(True)
         self.btn_plane_details.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
         self.btn_plane_details.setArrowType(QtCore.Qt.RightArrow)
         self.btn_plane_details.toggled.connect(self._queue_detail_refresh)
         parent.addWidget(self.btn_plane_details)
 
     def _build_plane_display_controls(self, parent):
+        self.combo_plane_material = QtWidgets.QComboBox()
+        self.combo_plane_material.setAccessibleName("Plane content")
+        self.combo_plane_material.setMaxVisibleItems(10)
+        self.combo_plane_material.setToolTip("Choose Default for the plain plane, or display a 2D View field inside the contour.")
+        self.combo_plane_material.currentIndexChanged.connect(self._on_plane_material_changed)
+        material_row = QtWidgets.QHBoxLayout()
+        material_row.addWidget(self.combo_plane_material, 1)
+        self.chk_fit_plane = QtWidgets.QCheckBox("Fit lumen")
+        self.chk_fit_plane.toggled.connect(self._on_plane_fit_changed)
+        material_row.addWidget(self.chk_fit_plane)
+        parent.addLayout(material_row)
+        inner_row = QtWidgets.QHBoxLayout()
+        self.chk_plane_inner = QtWidgets.QCheckBox("Show inner contour")
+        self.chk_plane_inner.toggled.connect(self._on_plane_inner_changed)
+        inner_row.addWidget(self.chk_plane_inner)
+        inner_row.addStretch(1)
+        parent.addLayout(inner_row)
+        from .display_settings import DISPLAY_COLORMAPS
+        self.plane_cmap_row = QtWidgets.QWidget()
+        palette_layout = QtWidgets.QHBoxLayout(self.plane_cmap_row)
+        palette_layout.setContentsMargins(0, 0, 0, 0)
+        palette_layout.addWidget(QtWidgets.QLabel("Colormap"))
+        self.combo_plane_cmap = QtWidgets.QComboBox()
+        self.combo_plane_cmap.setAccessibleName("Plane image colormap")
+        self.combo_plane_cmap.addItem("Content default", "auto")
+        for cmap in DISPLAY_COLORMAPS:
+            self.combo_plane_cmap.addItem(cmap, cmap)
+        palette_layout.addWidget(self.combo_plane_cmap, 1)
+        self.combo_plane_cmap.currentIndexChanged.connect(self._on_plane_palette_selected)
+        parent.addWidget(self.plane_cmap_row)
         plane_display_row = QtWidgets.QHBoxLayout()
-        plane_display_row.addWidget(QtWidgets.QLabel("Display size"))
+        self.combo_plane_style = QtWidgets.QComboBox()
+        for key in ("ring", "diamond", "square"):
+            self.combo_plane_style.addItem(key.title(), key)
+        self.combo_plane_style.setAccessibleName("Plane outline")
+        self.combo_plane_style.currentIndexChanged.connect(self._on_plane_style_changed)
+        plane_display_row.addWidget(self.combo_plane_style)
+        plane_display_row.addWidget(QtWidgets.QLabel("Size"))
         self.slider_plane_size = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         self.slider_plane_size.setRange(10, 2000)
         self.slider_plane_size.setToolTip("Resize every plane outline immediately; metric regions stay unchanged")
@@ -1582,6 +1663,31 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             return
         cfg = self.workspace.render_settings.get("plane_render_cfg", {}) or {}
         size = plane_display_size(self.workspace)
+        from ..rendering.content import available_content_keys, content_label
+        from .plane_materials import material_overlay
+        checked = cfg.get("show_inner_contour", False)
+        choice = material_overlay(cfg.get("material", "glass"), cfg.get("inner_content", "material"))
+        ortho = getattr(self, "ortho_viewer", None)
+        available = available_content_keys(self.workspace, ortho._selected_plane_idx if ortho is not None else None)
+        items = [("Default", "outline"), *((content_label(self.workspace, key), key) for key in available)]
+        missing = isinstance(choice, int) and choice not in available
+        if missing:
+            items.append((f"{content_label(self.workspace, choice)} (unavailable)", choice))
+        combo = self.combo_plane_material
+        with QtCore.QSignalBlocker(self.chk_plane_inner), QtCore.QSignalBlocker(combo):
+            self.chk_plane_inner.setChecked(checked)
+            if items != [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())]:
+                combo.clear()
+                for title, value in items:
+                    combo.addItem(title, value)
+                if missing:
+                    combo.model().item(combo.count() - 1).setEnabled(False)
+            combo.setCurrentIndex(combo.findData(choice))
+        self._sync_plane_palette()
+        with QtCore.QSignalBlocker(self.chk_fit_plane):
+            self.chk_fit_plane.setChecked(cfg.get("fit_lumen", False))
+        with QtCore.QSignalBlocker(self.combo_plane_style):
+            self.combo_plane_style.setCurrentIndex(self.combo_plane_style.findData(cfg.get("outline_style", "ring")))
         values = ((self.spin_plane_size, size), (self.slider_plane_size, round(size * 10)),
                   (self.chk_plane_selected_only, bool(cfg.get("selected_only", False))))
         for widget, value in values:
@@ -1593,6 +1699,81 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
                     widget.setValue(value)
             finally:
                 widget.blockSignals(previous)
+
+    def _plane_overlay_content(self):
+        from .plane_materials import material_overlay
+        cfg = self.workspace.render_settings.get("plane_render_cfg", {})
+        return material_overlay(cfg.get("material", "glass"), cfg.get("inner_content", "material"))
+
+    def _sync_plane_palette(self):
+        from .display_settings import shared_image_cmap
+        content = self._plane_overlay_content()
+        self.plane_cmap_row.setVisible(self.chk_plane_inner.isChecked() and isinstance(content, int))
+        settings = self.workspace.render_settings.get("viewer_display", {})
+        name = shared_image_cmap(settings, content)
+        combo = self.combo_plane_cmap
+        with QtCore.QSignalBlocker(combo):
+            if combo.findData(name) < 0:
+                combo.addItem(name, name)
+            combo.setCurrentIndex(combo.findData(name))
+
+    def _on_plane_palette_selected(self):
+        content = self._plane_overlay_content()
+        if isinstance(content, int):
+            self.ortho_viewer._set_slice_image_style(content=content, cmap=self.combo_plane_cmap.currentData())
+
+    def _on_shared_plane_palette_changed(self, previous_settings):
+        from .display_settings import shared_image_cmap
+        if not hasattr(self, "combo_plane_cmap"):
+            return
+        content = self._plane_overlay_content()
+        current_settings = self.workspace.render_settings.get("viewer_display", {})
+        palette_changed = shared_image_cmap(previous_settings, content) != shared_image_cmap(current_settings, content)
+        smoothing_changed = (previous_settings.get("contours", {}).get("smoothing", .8)
+                             != current_settings.get("contours", {}).get("smoothing", .8))
+        if palette_changed:
+            self._sync_plane_palette()
+        if (self.scene is not None and self.chk_plane_inner.isChecked()
+                and (smoothing_changed or (palette_changed and isinstance(content, int)))):
+            self.scene.refresh_plane_materials()
+            self.scene.request_render()
+
+    def _on_plane_inner_changed(self, *_):
+        show = self.chk_plane_inner.isChecked()
+        values = dict(show_inner_contour=show)
+        if self.scene is None:
+            self.workspace.render_settings.setdefault("plane_render_cfg", {}).update(values)
+        else:
+            self.scene.set_plane_display_settings(**values)
+        self._sync_plane_palette()
+
+    def _on_plane_fit_changed(self, checked):
+        if self.scene is not None:
+            self.scene.set_plane_display_settings(fit_lumen=checked)
+        else:
+            self.workspace.render_settings.setdefault("plane_render_cfg", {})["fit_lumen"] = checked
+
+    def _on_plane_material_changed(self):
+        choice = self.combo_plane_material.currentData()
+        show = isinstance(choice, int)
+        with QtCore.QSignalBlocker(self.chk_plane_inner):
+            self.chk_plane_inner.setChecked(show)
+        # Keep the familiar magnitude contrast and fixed speed scale when these fields are selected.
+        preset = {3: "magnitude", 5: "speed"}.get(choice)
+        values = dict(material=preset or "glass", inner_content="material" if preset else choice,
+                      show_inner_contour=show)
+        if self.scene is not None:
+            self.scene.set_plane_display_settings(**values)
+        else:
+            self.workspace.render_settings.setdefault("plane_render_cfg", {}).update(values)
+        self._sync_plane_palette()
+
+    def _on_plane_style_changed(self):
+        style = self.combo_plane_style.currentData()
+        if self.scene is not None:
+            self.scene.set_plane_display_settings(style=style)
+        else:
+            self.workspace.render_settings.setdefault("plane_render_cfg", {})["outline_style"] = style
 
     def _on_plane_display_size_changed(self, size_mm):
         if self.scene is None:
@@ -1835,12 +2016,18 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         pressure_row.addWidget(self.combo_centerline_pressure_path, 1)
         self.analysis_controls_stack.addWidget(pressure_controls)
         pair_controls = QtWidgets.QWidget(self)
-        pair_row = QtWidgets.QHBoxLayout(pair_controls)
+        pair_row = QtWidgets.QFormLayout(pair_controls)
         pair_row.setContentsMargins(0, 0, 0, 0)
         self.combo_pressure_pair = QtWidgets.QComboBox()
         self.combo_pressure_pair.setToolTip("Saved pressure comparisons: first plane minus second plane")
         self.combo_pressure_pair.currentIndexChanged.connect(self._on_pressure_pair_changed)
-        pair_row.addWidget(self.combo_pressure_pair, 1)
+        pair_row.addRow("Plane pair", self.combo_pressure_pair)
+        self.combo_pressure_method = QtWidgets.QComboBox()
+        from .pressure_comparisons import PAIR_METHODS
+        for key, title in PAIR_METHODS.items():
+            self.combo_pressure_method.addItem(title, key)
+        self.combo_pressure_method.currentIndexChanged.connect(self._on_pressure_method_changed)
+        pair_row.addRow("Pressure method", self.combo_pressure_method)
         self.analysis_controls_stack.addWidget(pair_controls)
 
         layout.addWidget(self.analysis_controls_stack)
@@ -1863,8 +2050,8 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.canvas_pwv.mpl_connect(
             "resize_event", lambda event: style_analysis_figure(self)
             if event.width >= 160 and event.height >= 160 else None)
-        layout.addWidget(self.canvas_pwv, 1)
         layout.addWidget(self.label_pwv_status.pinned)
+        layout.addWidget(self.canvas_pwv, 1)
 
         self.pwv_dock.setFeatures(QtWidgets.QDockWidget.DockWidgetClosable)
         self.pwv_dock.visibilityChanged.connect(self._on_measurement_visibility_changed)
@@ -2657,6 +2844,7 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
 
     def _bind_scene(self):
         self.scene = SceneController(self.plotter, self.workspace, self.log)
+        self.scene.plane_region_provider = self.ortho_viewer._display_plane_region
         self.scene.prepare_cycle_task = self._run_modal_task
         background = str(self._config_bundle.get("ui", {}).get("background_color") or BACKGROUND_COLOR)
         self.scene.set_background(background)
@@ -5019,11 +5207,11 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             text_block += f"\n{name}: {value}"
         self._set_plane_info_text(text_block, summary=(
             plane_name, f"Path {int(metric.get('path_index', plane.path_index))} · {path_dir} · Phase {t}".replace(" ·  · ", " · "),
-            [("Flow rate", display(fr[t] if len(fr) > t else None, 2), "mL/s"),
+            [("Net flow", display(metric.get("netflow_mL_beat") if complete else None, 2), "mL/beat"),
+             ("Flow rate", display(fr[t] if len(fr) > t else None, 2), "mL/s"),
              ("Area", display(ar[t] if len(ar) > t else None, 2), "mm²"),
              ("Mean velocity", display(mv[t] if len(mv) > t else None, 2), "cm/s"),
              ("Peak velocity", display(metric.get("peakv_cm_s") if complete else None, 2), "cm/s"),
-             ("Net flow", display(metric.get("netflow_mL_beat") if complete else None, 2), "mL/beat"),
              *ic_rows], notes))
 
     def _log_selected_path_info(self, path_idx):
@@ -7389,6 +7577,12 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
         self.log(result.message)
         self._finish_pipeline_scene_refresh([StepId.UNWRAP_PHASE])
 
+    def _stage_choices(self, stage):
+        if getattr(self, "_stage_choice_workspace", None) is not self.workspace:
+            self._stage_choice_workspace = self.workspace
+            self._stage_step_choices = {}
+        return self._stage_step_choices.setdefault(stage, {})
+
     def _populate_stage_plan_menu(self):
         menu = self.stage_plan_menu
         menu.clear()
@@ -7398,13 +7592,40 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             label = f"{status} · {name}"
             if reason:
                 label += f" ({reason})"
-            menu.addAction(label.replace("&", "&&")).setEnabled(False)
+            row = menu.addAction(label.replace("&", "&&"))
+            row.setCheckable(True)
+            choices = self._stage_choices(stage)
+            row.setEnabled(status != "Skip" and not (step == StepId.SEGMENT_AND_BGC and status == "Reuse"))
+            row.setChecked(status != "Skip" and choices.get((step, status), status == "Run"))
+            row.toggled.connect(lambda checked, key=(step, status): choices.update({key: checked}))
+            row.toggled.connect(self._refresh_stage_actions)
         menu.addSeparator()
         rerun = menu.addAction("Rerun Stage")
         rerun.setEnabled(any(status == "Run" for _, status, _ in
                              _workflow_stage_plan(stage, self.workspace, rerun=True)))
         rerun.triggered.connect(partial(self._run_all_pipeline, rerun=True))
         menu.addAction("Settings…", lambda: self._open_action_settings("run_all", self._run_all_pipeline))
+
+    def _open_step_parameters(self, action):
+        for step, candidate in self.step_actions.items():
+            if candidate is action:
+                if step == StepId.COMPUTE_PWV:
+                    self._configure_pwv()
+                elif action_sections(step, self.workspace):
+                    self._open_action_settings(step, partial(self._run_single_step, step))
+                else:
+                    self.statusBar().showMessage("This interactive action has no parameters.", 4000)
+                return
+        if action.text() == "Regenerate BGC…":
+            self._open_action_settings("regenerate_bgc", self._regenerate_background_correction)
+        elif action.text() == "Input Calibration…":
+            self._open_action_settings("input", self._reload_input_case)
+        elif action.text() == "Post-process Segmentation…":
+            self._preview_transient_islands()
+        elif action.text() == "Edit Segmentation…":
+            self._open_action_settings("labeler", self._edit_segmentation_from_workflow)
+        else:
+            self.statusBar().showMessage("This action has no separate parameters.", 4000)
 
     def _populate_stage_actions_menu(self):
         menu = self.stage_actions_menu
@@ -7450,18 +7671,20 @@ class MainWindow(PlaneSelectionMixin, GeometryEditingMixin, WorkspaceLayoutMixin
             return
         self._sync_params_to_ws()
         stage_key = self._workflow_stage_key()
-        if stage_key == "hemodynamics" and not self._commit_plane_edits_for_metrics():
-            return
-        self._clear_plane_drag_widgets()
         if stage_key != "correction" and self.workspace.needs_dual_venc_reconstruction():
             self._show_blocking_error("Run Dual-VENC Reconstruction before analysis. Open Preprocessing → Dual-VENC Reconstruction, run it, then retry.")
             return
         plan = _workflow_stage_plan(stage_key, self.workspace, rerun=rerun)
-        steps = [step for step, status, _ in plan if status == "Run"]
+        choices = self._stage_choices(stage_key)
+        steps = [step for step, status, _ in plan if status != "Skip" and
+                 (status == "Run" if rerun else choices.get((step, status), status == "Run"))]
         if not steps:
             skipped = next((reason for _, status, reason in plan if status == "Skip"), "")
-            self.statusBar().showMessage(skipped or "Stage results are current.", 8000)
+            self.statusBar().showMessage("No steps selected." if choices else skipped or "Stage results are current.", 8000)
             return
+        if stage_key == "hemodynamics" and not self._commit_plane_edits_for_metrics():
+            return
+        self._clear_plane_drag_widgets()
         self._start_pipeline_task(steps, _WORKFLOW_ACTIONS[stage_key].replace("&&", "&"))
 
     def _on_plane_streamlines_step(self):

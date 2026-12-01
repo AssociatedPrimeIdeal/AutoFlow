@@ -8,7 +8,7 @@ from vtkmodules.vtkFiltersCore import vtkAppendPolyData
 
 def pathline_fixed_color(workspace, plane_index):
     """Resolve a plane colour only when quantitative scalar colours are off."""
-    if int(plane_index) in workspace.pathline_colors or workspace.streamline_params.pathline_color_mode not in {'velocity', 'age'}:
+    if int(plane_index) in workspace.pathline_colors or workspace.streamline_params.pathline_color_mode not in {'velocity', 'age', 'lifetime', 'direction'}:
         return workspace.pathline_color_for_plane(plane_index)
     return None
 
@@ -28,9 +28,11 @@ def pathline_color_style(workspace, plane_index):
     mode = params.pathline_color_mode
     result = {"color": workspace.pathline_color_for_plane(plane_index),
               "scalars": None, "show_scalar_bar": False}
-    if int(plane_index) in workspace.pathline_colors or mode not in {"velocity", "age"}:
+    if int(plane_index) in workspace.pathline_colors or mode not in {"velocity", "age", "lifetime"}:
         return result
-    if mode == "age":
+    if mode == "lifetime":
+        clim, scalar, title = (0., max(float(workspace.rr), 1.)), "TrackedLifetime_ms", "Tracked duration (ms)"
+    elif mode == "age":
         clim, scalar, title = (0., max(float(workspace.rr), 1e-6)), "ParticleAge_ms", "Particle age (ms)"
     else:
         from .streamlines import automatic_streamline_clim
@@ -42,7 +44,9 @@ def pathline_color_style(workspace, plane_index):
             workspace._pathline_velocity_limits = cache
         clim = workspace.render_settings.get("streamline_clim") or cache[key]
         scalar, title = "Velocity", "Velocity (m/s)"
-    result.update(scalars=scalar, cmap="turbo", clim=clim, show_scalar_bar=True,
+    cmaps = workspace.render_settings.get('pathline_cmaps', {})
+    plane = workspace.planes[plane_index] if 0 <= plane_index < len(workspace.planes) else None
+    result.update(scalars=scalar, cmap=cmaps.get(getattr(plane, 'plane_id', ''), 'turbo'), clim=clim, show_scalar_bar=True,
                   scalar_bar_title=title, scalar_bar_cfg=dict(workspace.render_settings.get("streamline_bar_cfg", {})))
     return result
 
@@ -106,12 +110,15 @@ def clip_flow_lines(mesh, minimum_cm_s=0., *, phase_min=None, phase_max=None, ma
         return _point_subset(mesh, np.flatnonzero(point_keep))
     segment_mask = np.ones(connectivity.size, dtype=bool)
     segment_mask[offsets[1:][lengths > 0] - 1] = False
+    # Reject segments outside the time window before allocating interpolation
+    # buffers. Keep crossings even when neither endpoint lies inside the window.
+    if phase_min is not None and phase_max is not None and "PathlinePhase" in mesh.point_data:
+        clock = np.asarray(mesh["PathlinePhase"], dtype=float)[connectivity]
+        segment_mask[:-1] &= (clock[:-1] >= phase_min) | (clock[1:] >= phase_min)
+        segment_mask[:-1] &= (clock[:-1] <= phase_max) | (clock[1:] <= phase_max)
     segment_indices = np.flatnonzero(segment_mask)
     starts = connectivity[segment_indices]
     ends = connectivity[segment_indices + 1]
-    breaks = np.zeros(connectivity.size, dtype=bool)
-    breaks[line_offsets] = True
-    breaks = breaks[segment_indices]
     lo, hi = np.zeros(len(starts)), np.ones(len(starts))
     keep = np.all(np.isfinite(points[starts]), axis=1) & np.all(np.isfinite(points[ends]), axis=1)
     for values, sign, boundary in tests:
@@ -126,7 +133,8 @@ def clip_flow_lines(mesh, minimum_cm_s=0., *, phase_min=None, phase_max=None, ma
     selected = np.flatnonzero(keep)
     if not len(selected):
         return _point_subset(mesh, np.flatnonzero(point_keep))
-    split = breaks[selected[1:]] | (np.diff(selected) != 1)
+    # Gaps also separate adjacent VTK polylines, whose last point has no outgoing segment.
+    split = np.diff(segment_indices[selected]) != 1
     split |= (hi[selected[:-1]] < 1.) | (lo[selected[1:]] > 0.)
     group_ends = np.r_[np.flatnonzero(split), len(selected) - 1]
     lengths = np.diff(np.r_[-1, group_ends]) + 1
@@ -191,12 +199,16 @@ def _pathline_seed_subset(mesh, fraction):
     keep = np.isin(seeds, chosen)
     ids = np.flatnonzero(keep)
     remap = np.full(mesh.n_points, -1, np.int64); remap[ids] = np.arange(len(ids))
-    packed, selected, cursor = np.asarray(mesh.lines, np.int64), [], 0
-    while cursor < len(packed):
-        size = int(packed[cursor]); line = packed[cursor+1:cursor+size+1]; cursor += size+1
-        if size and keep[line[0]]:
-            selected.append(np.r_[size, remap[line]])
-    result = pv.PolyData(np.asarray(mesh.points)[ids], lines=np.concatenate(selected) if selected else np.empty(0, np.int64))
+    lines = mesh.GetLines()
+    offsets = np.asarray(pv.convert_array(lines.GetOffsetsArray()))
+    connectivity = np.asarray(pv.convert_array(lines.GetConnectivityArray()))
+    lengths = np.diff(offsets)
+    retain = lengths > 0
+    retain[retain] = keep[connectivity[offsets[:-1][retain]]]
+    selected_offsets = np.r_[0, np.cumsum(lengths[retain], dtype=np.int64)]
+    selected_points = remap[connectivity[np.repeat(retain, lengths)]]
+    cells = pv.CellArray.from_arrays(selected_offsets, selected_points)
+    result = pv.PolyData(np.asarray(mesh.points)[ids], lines=cells)
     for name, values in mesh.point_data.items():
         result.point_data[name] = np.asarray(values)[ids]
     for name, values in mesh.field_data.items():
@@ -240,12 +252,37 @@ def _arrow_particle_heads(mesh, heads, length_mm):
     return result
 
 
+def _with_tracked_lifetime(mesh, rr_ms):
+    """Duration of each complete stored polyline before clipping to playback time."""
+    cached = getattr(mesh, "_tracked_duration_cache", None)
+    if cached is not None and cached[0] == rr_ms:
+        return cached[1]
+    lines = mesh.GetLines()
+    offsets = np.asarray(pv.wrap(lines.GetOffsetsArray()))
+    ids = np.asarray(pv.wrap(lines.GetConnectivityArray()))
+    if not len(ids):
+        return mesh
+    times = mesh.point_data.get("ParticleAge_ms")
+    if times is None:
+        times = np.asarray(mesh["PathlinePhase"]) * rr_ms
+    times = np.asarray(times)[ids]
+    spans = np.maximum.reduceat(times, offsets[:-1]) - np.minimum.reduceat(times, offsets[:-1])
+    duration = np.full(mesh.n_points, np.nan, dtype=np.float32)
+    duration[ids] = np.repeat(spans, np.diff(offsets))
+    result = mesh.copy(deep=False)
+    result.point_data["TrackedLifetime_ms"] = duration
+    mesh._tracked_duration_cache = rr_ms, result
+    return result
+
+
 def pathline_display(mesh, phase, *, style="history", trail_duration_ms=100., rr_ms=1000., minimum_cm_s=0., color=None,
-                     seed_fraction=1., trail_length_mm=0., head_style='dot', arrow_length_mm=3.):
+                     seed_fraction=1., trail_length_mm=0., head_style='dot', arrow_length_mm=3., direction_color=False, lifetime_color=False):
     """Reveal full history, particle heads, or heads with finite-age tails."""
     if mesh is None or "PathlinePhase" not in mesh.point_data:
         return clip_flow_lines(mesh, minimum_cm_s)
     mesh = _pathline_seed_subset(mesh, seed_fraction)
+    if lifetime_color:
+        mesh = _with_tracked_lifetime(mesh, rr_ms)
     target = float(np.clip(phase, 0., 1.))
     lower = None
     if style == "trails":
@@ -272,12 +309,18 @@ def pathline_display(mesh, phase, *, style="history", trail_duration_ms=100., rr
         raise ValueError(f"Unknown pathline display style: {style}")
     if 'ParticleAge_ms' not in visible.point_data:
         visible.point_data["ParticleAge_ms"] = np.asarray(visible["PathlinePhase"], float) * float(rr_ms)
-    if color is not None and style in {'particles', 'trails'}:
+    use_direction = direction_color and color is None and 'VelocityVector_m_s' in visible.point_data
+    if use_direction or (color is not None and style in {'particles', 'trails'}):
         rgba = np.empty((visible.n_points, 4), np.uint8)
-        rgba[:, :3] = pv.Color(color).int_rgb
+        if use_direction:
+            direction = np.abs(np.nan_to_num(np.asarray(visible['VelocityVector_m_s'], dtype=float)))
+            direction /= np.maximum(direction.max(axis=1, keepdims=True), 1e-12)
+            rgba[:, :3] = np.rint(255 * direction).astype(np.uint8)
+        else:
+            rgba[:, :3] = pv.Color(color).int_rgb
         elapsed = (target-np.asarray(visible['PathlinePhase'], float))*float(rr_ms)
         fade = np.clip(1.-elapsed/max(float(trail_duration_ms), 1e-6), 0., 1.) if style == 'trails' else np.ones(visible.n_points)
-        rgba[:, 3] = np.rint(255*(.12+.88*fade)).astype(np.uint8)
+        rgba[:, 3] = np.rint(255*fade).astype(np.uint8)
         visible.point_data['PathlineRGBA'] = rgba
         visible.set_active_scalars('PathlineRGBA')
     if head_style not in {'dot', 'arrow'}:

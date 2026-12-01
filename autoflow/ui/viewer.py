@@ -89,6 +89,21 @@ def _path_polydata(path, origin):
     return poly
 
 
+def _plane_outline_points(center, normal, size, style):
+    normal = np.asarray(normal, dtype=float)
+    normal = normal / max(np.linalg.norm(normal), 1e-12)
+    u = np.cross(np.eye(3)[np.argmin(abs(normal))], normal)
+    u /= max(np.linalg.norm(u), 1e-12)
+    v = np.cross(normal, u)
+    if style == "square":
+        uv = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]])
+    else:
+        count = 48 if style == "ring" else 4
+        angles = 2 * np.pi * np.arange(count) / count
+        uv = np.column_stack((np.cos(angles), np.sin(angles)))
+    return center + (size / 2) * (uv[:, :1] * u + uv[:, 1:] * v)
+
+
 def _pwv_planes_polydata(planes, origin, plane_size=25.0):
     rows = list(planes or [])
     if not rows:
@@ -122,6 +137,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         self.logger = logger
         self._axes_shown = True
         self._orientation_marker = None
+        self.plane_region_provider = None
+        self._plane_material_cache = ByteLRUCache(64 * 1024 ** 2)
         self._mesh_cache = ByteLRUCache()
         self.prepare_cycle_task = None
         self._render_cycles = {}
@@ -859,13 +876,14 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
     def display_to_world_vector(self, vector):
         return self.world_to_display_vector(vector)
 
-    def _transform_display_dataset(self, data):
+    def _transform_display_dataset(self, data, *, plane_key=None):
         if data is None or np.all(self._display_axis_signs == 1.0):
             return data
         center = tuple(float(value) for value in self._ensure_display_center(data))
-        key = (id(data), int(data.GetMTime()), tuple(float(value) for value in self._display_axis_signs), center)
+        stamp = (int(data.GetMTime()), tuple(float(value) for value in self._display_axis_signs), center)
+        key = plane_key if plane_key is not None else (id(data), *stamp)
         cached = self._display_transform_cache.get(key)
-        if cached is not None:
+        if cached is not None and cached[0] is data and cached[2] == stamp:
             return cached[1]
         try:
             matrix = np.eye(4, dtype=float)
@@ -881,9 +899,9 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 transformed = data
         # Retain the source with its transform: temporary cut/axis meshes can
         # otherwise reuse an object's Python id and retrieve unrelated scalars.
-        if len(self._display_transform_cache) >= 64:
+        if key not in self._display_transform_cache and len(self._display_transform_cache) >= 64:
             self._display_transform_cache.pop(next(iter(self._display_transform_cache)))
-        self._display_transform_cache[key] = (data, transformed)
+        self._display_transform_cache[key] = (data, transformed, stamp)
         return transformed
 
     def reset_scene(self):
@@ -909,6 +927,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             obj.label_actor = None
         self._tracked_actors.clear()
         self._render_cycles.clear()
+        self._plane_material_cache.clear()
         self._mesh_cache.clear()
         self._display_mesh_cache.clear()
         self._phase_lookup_cache.clear()
@@ -934,6 +953,12 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         if not keep_prepared and manager is not None and (prefix is None or str(prefix).startswith("streamlines")):
             manager.invalidate()
         self._content_source._cache.clear()
+        if prefix is None or str(prefix).startswith("segmask"):
+            self._plane_material_cache.clear()
+        elif str(prefix).startswith("plane"):
+            for key in list(self._plane_material_cache):
+                if key.startswith(prefix):
+                    del self._plane_material_cache[key]
         if prefix is None or str(prefix).startswith("segmask"):
             self._phase_lookup_cache.clear()
         if not keep_prepared and (prefix is None or str(prefix).startswith("streamlines")):
@@ -999,7 +1024,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             self._display_center = self._workspace_scene_center()
         prefixes = None if rebuild_prefixes is None else tuple(str(x) for x in rebuild_prefixes)
         current_uids = set(self.workspace.scene_objects.keys())
-        live = {obj.data_key for obj in self.workspace.scene_objects.values() if obj.dynamic}
+        live = {obj.data_key for obj in self.workspace.scene_objects.values() if self._uses_render_cycle(obj)}
         for key in self._render_cycles.keys() - live:
             del self._render_cycles[key]
         previous_cycles = self._render_cycles.copy()
@@ -1061,11 +1086,16 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 cam_before = self.plotter.camera_position
             except Exception:
                 cam_before = None
+        plane_cfg = self.workspace.render_settings.get("plane_render_cfg", {})
+        phase_dependent_planes = plane_cfg.get("fit_lumen", False) or plane_cfg.get("show_inner_contour", False)
         for obj in self.workspace.scene_objects.values():
             # Hidden layers can be costly to rebuild (for example TKE,
             # pressure, streamlines, and 4D segmentation surfaces). Keep the
             # actor at its last phase and bring it current only when shown.
-            if obj.dynamic and obj.visible:
+            if obj.kind == ObjectKind.PLANE:
+                if phase_dependent_planes and self._object_visible_in_view(obj):
+                    self.update_plane_geometry(obj.uid, render=False)
+            elif obj.dynamic and obj.visible:
                 self._update_dynamic_object(obj)
         if self._playback_active and cam_before is not None:
             try:
@@ -1079,7 +1109,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
 
     def rebuild_dynamic(self):
         for obj in self.workspace.scene_objects.values():
-            if obj.dynamic:
+            if self._uses_render_cycle(obj):
                 self._update_dynamic_object(obj)
 
     def _update_dynamic_object(self, obj):
@@ -1131,7 +1161,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         if data is None:
             return False
         source = data
-        data = self._transform_display_dataset(source)
+        data = self._transform_display_dataset(source, plane_key=obj.data_key)
         actors = [obj.actor, self._selected_plane_actors.get(uid)]
         if self._highlight_plane_uid == uid:
             actors.append(self._highlight_plane_actor)
@@ -1141,7 +1171,13 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 continue
             try:
                 mapper = actor.GetMapper()
-                mapper.dataset = self._plane_highlight_geometry(uid, source) if actor is self._highlight_plane_actor else data
+                if actor is self._highlight_plane_actor:
+                    mapper.dataset = self._plane_highlight_geometry(uid, source)
+                elif actor is obj.actor:
+                    mapper.dataset = data
+                else:
+                    rim = pv.lines_from_points(source.field_data["PlaneRim"], close=True)
+                    mapper.dataset = self._transform_display_dataset(rim)
                 mapper.Update()
                 updated = True
             except Exception:
@@ -1170,7 +1206,9 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             was_visible = bool(obj.actor.GetVisibility())
         except Exception:
             pass
-        if obj.dynamic and obj.visible and not was_visible:
+        if obj.kind == ObjectKind.PLANE and self._object_visible_in_view(obj):
+            self.update_plane_geometry(obj.uid, render=False)
+        if self._uses_render_cycle(obj) and obj.visible and not was_visible:
             self._update_dynamic_object(obj)
         try:
             obj.actor.SetVisibility(1 if self._object_visible_in_view(obj) else 0)
@@ -1194,19 +1232,15 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         try:
             prop = obj.actor.GetProperty()
             prop.SetOpacity(float(obj.opacity))
-            prop.SetLineWidth(max(float(obj.line_width), 4.0) if obj.kind == ObjectKind.PLANE else float(obj.line_width))
+            prop.SetLineWidth(float(obj.line_width))
             prop.SetPointSize(float(obj.point_size))
             if obj.data_key.startswith("segmask_group_"):
                 prop.SetRepresentationToWireframe()
                 prop.SetLighting(False)
                 prop.SetLineWidth(0.6)
             if obj.kind == ObjectKind.PLANE:
-                prop.SetRepresentationToWireframe()
+                prop.SetRepresentationToSurface()
                 prop.SetLighting(False)
-                try:
-                    obj.actor.ForceOpaqueOn()
-                except Exception:
-                    pass
             if not obj.scalars and obj.color:
                 prop.SetColor(*pv.Color(obj.color).float_rgb)
         except Exception:
@@ -1245,28 +1279,51 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             if obj.actor is None and self._object_visible_in_view(obj):
                 self._render_object(obj, refresh_scalar_bar=False)
             elif obj.actor is not None:
+                if self._object_visible_in_view(obj) and not obj.actor.GetVisibility():
+                    self.update_plane_geometry(obj.uid, render=False)
                 self._apply_basic_properties_only(obj)
 
-    def set_plane_display_settings(self, *, size_mm=None, selected_only=None, render=True):
+    def set_plane_display_settings(self, *, size_mm=None, selected_only=None, style=None, material=None, fit_lumen=None,
+                                   show_inner_contour=None, inner_content=None, render=True):
         cfg = self.workspace.render_settings.setdefault("plane_render_cfg", {})
         if size_mm is not None:
             value = float(size_mm)
             if not np.isfinite(value) or not 1.0 <= value <= 200.0:
                 raise ValueError("plane display size must be between 1 and 200 mm")
             cfg["plane_size_mm"] = value
-            for obj in self.workspace.scene_objects.values():
-                if obj.kind == ObjectKind.PLANE:
-                    self.update_plane_geometry(obj.uid, render=False)
+            cfg["fit_lumen"] = False
+        if fit_lumen is not None:
+            cfg["fit_lumen"] = bool(fit_lumen)
+        if style is not None:
+            if style not in ("ring", "diamond", "square"):
+                raise ValueError("unknown plane outline style")
+            cfg["outline_style"] = style
+        if material is not None:
+            if material not in ("glass", "magnitude", "speed"):
+                raise ValueError("Unknown plane material")
+            cfg["material"] = material
+        if show_inner_contour is not None:
+            cfg["show_inner_contour"] = bool(show_inner_contour)
+        if inner_content is not None:
+            cfg["inner_content"] = inner_content
         if selected_only is not None:
             cfg["selected_only"] = bool(selected_only)
+        if any(value is not None for value in (size_mm, style, material, fit_lumen, show_inner_contour, inner_content)):
+            self.refresh_plane_materials()
         self._refresh_plane_visibility()
         if render:
             self.request_render()
 
+    def refresh_plane_materials(self):
+        for obj in self.workspace.scene_objects.values():
+            if obj.kind == ObjectKind.PLANE and self._object_visible_in_view(obj):
+                self.update_plane_geometry(obj.uid, render=False)
+
     def _refresh_secondary_plane_highlights(self):
         wanted = {uid for uid in self._selected_layer_uids if uid != self._highlight_plane_uid
                   and uid in self.workspace.scene_objects
-                  and self.workspace.scene_objects[uid].kind == ObjectKind.PLANE}
+                  and self.workspace.scene_objects[uid].kind == ObjectKind.PLANE
+                  and self._object_visible_in_view(self.workspace.scene_objects[uid])}
         for uid in list(self._selected_plane_actors):
             if uid not in wanted:
                 actor = self._selected_plane_actors.pop(uid)
@@ -1279,7 +1336,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             data = self._build_dataset(obj.data_key)
             if data is None:
                 continue
-            data = self._transform_display_dataset(data)
+            rim = pv.lines_from_points(data.field_data["PlaneRim"], close=True)
+            data = self._transform_display_dataset(rim)
             actor = self._selected_plane_actors.get(uid)
             if actor is None:
                 actor = self.plotter.add_mesh(data,
@@ -1313,7 +1371,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             head + length * .10 * side, head - length * .10 * side,
             head + length * .10 * other_side, head - length * .10 * other_side]))
         arrow.lines = np.array([2,0,1,2,1,2,2,1,3,2,1,4,2,1,5])
-        return self._transform_display_dataset(data.extract_all_edges().merge(arrow))
+        rim = pv.lines_from_points(data.field_data["PlaneRim"], close=True)
+        return self._transform_display_dataset(rim.merge(arrow))
 
     def highlight_plane(self, uid):
         self._remove_plane_highlight()
@@ -1336,7 +1395,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         data = self._plane_highlight_geometry(uid, data)
         try:
             self._highlight_plane_actor = self.plotter.add_mesh(
-                data, color="magenta", opacity=0.9, line_width=8,
+                data, color="#ffba57", opacity=0.95, line_width=3,
                 style="wireframe", name="__plane_highlight__")
             self._promote_overlay_actor(self._highlight_plane_actor)
             self._sync_plane_highlight_visibility(obj)
@@ -1574,7 +1633,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         obj.label_actor = None
 
     def _render_object(self, obj, refresh_scalar_bar=True, *, prepare_dynamic=True):
-        if (prepare_dynamic and obj.dynamic and self.prepare_cycle_task
+        if (prepare_dynamic and self._uses_render_cycle(obj) and self.prepare_cycle_task
                 and not self.prepare_render_cycles([obj])):
             return
         if not self._object_visible_in_view(obj):
@@ -1634,20 +1693,22 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         try:
             prop = obj.actor.GetProperty()
             prop.SetOpacity(float(obj.opacity))
-            prop.SetLineWidth(max(float(obj.line_width), 4.0) if obj.kind == ObjectKind.PLANE else float(obj.line_width))
+            prop.SetLineWidth(float(obj.line_width))
             prop.SetPointSize(float(obj.point_size))
             if obj.data_key.startswith("segmask_group_"):
                 prop.SetRepresentationToWireframe()
                 prop.SetLighting(False)
                 prop.SetLineWidth(0.6)
             if obj.kind == ObjectKind.PLANE:
-                prop.SetRepresentationToWireframe()
+                prop.SetRepresentationToSurface()
                 prop.SetLighting(False)
-                obj.actor.ForceOpaqueOn()
         except Exception:
             pass
 
     def _mesh_kwargs(self, obj, data):
+        if obj.kind == ObjectKind.PLANE and 'PlaneRGBA' in data.point_data:
+            return dict(scalars='PlaneRGBA', rgba=True, lighting=False, show_scalar_bar=False,
+                        opacity=float(obj.opacity), line_width=obj.line_width, render=False, reset_camera=False)
         if obj.data_key.startswith('pathline_') and 'PathlineRGBA' in data.point_data and not obj.scalars:
             return dict(pathline_render_kwargs(data, point_size=obj.point_size, line_width=obj.line_width),
                         opacity=float(obj.opacity), render=False, reset_camera=False)
@@ -1803,7 +1864,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 return frame.display
         if not self._building_cycle:
             self._segmentation_category_metadata(obj, data)
-        return self._transform_display_dataset(self._display_dataset(obj, data))
+        return self._transform_display_dataset(self._display_dataset(obj, data),
+                                               plane_key=obj.data_key if obj.kind == ObjectKind.PLANE else None)
 
     def _cycle_key(self, obj):
         ws = self.workspace
@@ -1828,7 +1890,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             source = (geometry, ws.rr, p.pathline_display_style, p.pathline_trail_duration_ms,
                       p.pathline_display_min_speed_cm_s, p.pathline_visible_seed_fraction,
                       p.pathline_trail_length_mm, p.pathline_head_style, p.pathline_arrow_length_mm,
-                      tuple((t, id(mesh)) for t, mesh in ws.pathline_cache.get(idx, {}).items()),
+                      p.pathline_color_mode, tuple((t, id(mesh)) for t, mesh in ws.pathline_cache.get(idx, {}).items()),
                       pathline_fixed_color(ws, idx) if idx is not None else None)
         elif key == "derived_streamlines_live":
             source = tuple(id(mesh) for mesh in (ws.derived.streamlines or []))
@@ -1850,12 +1912,41 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         return (ws.time_count(), obj.scalars, obj.tube_radius,
                 tuple(ws.resolution), tuple(ws.origin), tuple(self._display_axis_signs), source)
 
+    def prepared_report_pathlines(self):
+        """Read-only patient-space display meshes for this workspace revision."""
+        from ..report_review_evidence import pathline_frame_settings
+
+        ws = self.workspace
+        # These two GUI modes attach additional colour or lifetime scalars.
+        # Keep the report's existing offline representation for these modes.
+        if ws.streamline_params.pathline_color_mode in {"direction", "lifetime"}:
+            return {}
+        ready = {}
+        for obj in ws.scene_objects.values():
+            index = _parse_indexed_data_key(obj.data_key, "pathline")
+            if index is None or index not in ws.active_pathline_plane_indices:
+                continue
+            cycle = self._render_cycles.get(obj.data_key)
+            if cycle is None or cycle[1] is None or cycle[0] != self._cycle_key(obj):
+                continue
+            tracks = ws.pathline_cache.get(index, {})
+            launch, raw = next(iter(tracks.items()), (None, None))
+            if raw is not None and "PathlinePhase" in raw.point_data and len(cycle[1]) == ws.time_count():
+                settings = pathline_frame_settings(ws, launch, pathline_fixed_color(ws, index))
+                ready[index] = (raw, settings, tuple(frame.raw for frame in cycle[1]))
+        return ready
+
+    @staticmethod
+    def _uses_render_cycle(obj):
+        # Plane material follows the displayed phase, including in older saved scenes.
+        return obj.dynamic and obj.kind != ObjectKind.PLANE
+
     def unprepared_visible_layers(self):
         if self.prepare_cycle_task is None:
             return []
         missing = []
         for obj in self.workspace.scene_objects.values():
-            if obj.dynamic and obj.visible:
+            if self._uses_render_cycle(obj) and obj.visible:
                 cycle = self._render_cycles.get(obj.data_key)
                 if cycle is None or cycle[1] is None or cycle[0] != self._cycle_key(obj):
                     missing.append(obj.name)
@@ -1864,7 +1955,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
     def prepare_render_cycles(self, objects, *, retry=False):
         if self.prepare_cycle_task is None or self._preparing_cycles:
             return True
-        objects = tuple(obj for obj in objects if obj.dynamic)
+        objects = tuple(obj for obj in objects if self._uses_render_cycle(obj))
         targets = []
         for obj in objects:
             stamp = self._cycle_key(obj)
@@ -1872,7 +1963,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             if old is None or old[0] != stamp or (retry and old[1] is None):
                 targets.append((obj, stamp))
         if not targets:
-            return all(self._render_cycles[o.data_key][1] is not None for o in objects if o.dynamic)
+            return all(self._render_cycles[o.data_key][1] is not None for o in objects)
 
         from ..task_control import check_cancelled
         from .streamline_jobs import streamline_requests
@@ -1954,7 +2045,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 self._automatic_clim_cache.update(clims)
                 ws.input_state.metadata.setdefault("flow_seed_counts", {}).update(
                     snapshot.input_state.metadata.get("flow_seed_counts", {}))
-            return all(self._render_cycles[o.data_key][1] is not None for o in objects if o.dynamic)
+            return all(self._render_cycles[o.data_key][1] is not None for o in objects)
         except Exception as exc:
             for obj, stamp in targets:
                 self._render_cycles[obj.data_key] = (stamp, None)
@@ -2472,14 +2563,42 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             if idx >= len(ws.planes):
                 return None
             p = ws.planes[idx]
-            return pv.Plane(
-                center=np.asarray(p.center) + np.asarray(org),
-                direction=np.asarray(p.normal),
-                i_size=self.plane_display_size(),
-                j_size=self.plane_display_size(),
-                i_resolution=1,
-                j_resolution=1,
-            )
+            style = ws.render_settings.get("plane_render_cfg", {}).get("outline_style", "ring")
+            size = self.plane_display_size()
+            from .plane_materials import material_overlay, plane_material
+            from ..core.plane_state import plane_signature
+            cfg = ws.render_settings.get("plane_render_cfg", {})
+            material = cfg.get("material", "glass")
+            show_inner = cfg.get("show_inner_contour", False)
+            fit = cfg.get("fit_lumen", False)
+            content = material_overlay(material, cfg.get("inner_content", "material"))
+            source = self._ensure_content_source() if show_inner and isinstance(content, int) else None
+            from .display_settings import shared_image_cmap
+            cmap = shared_image_cmap(ws.render_settings.get("viewer_display", {}), content)
+            smoothing = ws.render_settings.get("viewer_display", {}).get("contours", {}).get("smoothing", .8)
+            dependencies = source.frame_source_key(content, idx) if source is not None else None
+            rim_color = next((obj.color for obj in ws.scene_objects.values() if obj.data_key == data_key), None)
+            stamp = (rim_color, plane_signature(p), int(t) if fit or show_inner else None, style, material, size,
+                     fit, show_inner, content, dependencies, cmap, smoothing if show_inner else None,
+                     int(ws.segmentation.revision), ws.analysis_revision, id(ws.flow_raw), id(ws.mag_raw),
+                     id(ws.segmask_binary), id(ws.segmask_labels), id(ws.segmentation_analysis_binary),
+                     id(ws.segmentation_analysis_labels), id(ws.branch_labels), tuple(org), tuple(sp))
+            cached = self._plane_material_cache.get(data_key)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+            region = self.plane_region_provider(p, t) if (fit or show_inner) and self.plane_region_provider is not None else None
+            frame = None
+            if source is not None and region is not None:
+                source._selected_plane_idx = idx
+                values, title, scalar_style = source.scalar_volume(t, content)
+                if cmap != "auto":
+                    scalar_style = dict(scalar_style, cmap=cmap)
+                frame = values, title, scalar_style
+            points = _plane_outline_points(np.asarray(p.center) + org, p.normal, size, style)
+            outline = pv.PolyData(points, np.r_[len(points), np.arange(len(points))])
+            mesh = plane_material(ws, p, outline, material, region, rim_color, scalar_frame=frame)
+            self._plane_material_cache[data_key] = (stamp, mesh)
+            return mesh
 
         return None
 
@@ -2695,13 +2814,15 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         progress = float((int(t) - launch) % time_count) / float(time_count)
         color = pathline_fixed_color(ws, plane_idx)
         key = (id(full), int(t), launch, p.pathline_display_style, p.pathline_trail_duration_ms,
-               p.pathline_display_min_speed_cm_s, float(ws.rr), color,
+               p.pathline_display_min_speed_cm_s, float(ws.rr), color, p.pathline_color_mode,
                p.pathline_visible_seed_fraction, p.pathline_trail_length_mm,
                p.pathline_head_style, p.pathline_arrow_length_mm)
         result = self._cached(f"pathline_display_{int(plane_idx)}", key,
             lambda: pathline_display(full, progress, style=p.pathline_display_style,
                 trail_duration_ms=p.pathline_trail_duration_ms, rr_ms=ws.rr,
                 minimum_cm_s=p.pathline_display_min_speed_cm_s, color=color,
+                direction_color=p.pathline_color_mode == "direction",
+                lifetime_color=p.pathline_color_mode == "lifetime",
                 seed_fraction=p.pathline_visible_seed_fraction, trail_length_mm=p.pathline_trail_length_mm,
                 head_style=p.pathline_head_style, arrow_length_mm=p.pathline_arrow_length_mm))
         return result if result is not None and result.n_points else None
@@ -2734,10 +2855,11 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             self._remove_actor(obj)
         uid = ws.add_object(name="streamlines", kind=ObjectKind.FLOW,
                       data_key="streamlines_live", visible=True, opacity=1.0, line_width=p.line_width,
-                      scalars="Velocity", cmap="turbo", clim=render_cfg.get("streamline_clim"), dynamic=True,
+                      scalars="Velocity", cmap=configured_metric_style(ws, "streamlines_live")["cmap"],
+                      clim=render_cfg.get("streamline_clim"), dynamic=True,
                       show_scalar_bar=bool(render_cfg.get("streamline_show_scalar_bar", True)), scalar_bar_title="Velocity (m/s)",
                       scalar_bar_cfg=dict(render_cfg.get("streamline_bar_cfg", {}) or {}),
-                      tube_radius=ws.streamline_params.tube_radius)
+                      tube_radius=ws.streamline_params.render_tube_radius(ws.resolution))
         obj = ws.scene_objects[uid]
         if not self.prepare_render_cycles([obj], retry=True):
             ws.streamline_active = False
@@ -2809,7 +2931,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         p = self.workspace.streamline_params
         for obj in self.workspace.scene_objects.values():
             if obj.data_key == "streamlines_live":
-                obj.line_width, obj.tube_radius = p.line_width, p.tube_radius
+                obj.line_width, obj.tube_radius = p.line_width, p.render_tube_radius(self.workspace.resolution)
                 self.readd_object(obj, refresh_scalar_bar=False)
             else:
                 index = _parse_indexed_data_key(obj.data_key, "pathline")
@@ -2864,6 +2986,10 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
     def _plane_uid_at_display_position(self, x, y):
         renderer = self.plotter.renderer
         target = np.asarray([float(x), float(y)], dtype=float)
+        clip = renderer.GetActiveCamera().GetCompositeProjectionTransformMatrix(renderer.GetTiledAspectRatio(), 0, 1)
+        projection = np.asarray(pv.array_from_vtkmatrix(clip))
+        viewport_size = np.array(renderer.GetSize())
+        viewport_origin = np.array(renderer.GetOrigin())
         candidates = []
         for uid, obj in self.workspace.scene_objects.items():
             if obj.kind != ObjectKind.PLANE or obj.actor is None:
@@ -2883,25 +3009,15 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             if norm <= 1e-12:
                 continue
             normal /= norm
-            reference = np.eye(3, dtype=float)[int(np.argmin(np.abs(normal)))]
-            axis_u = np.cross(reference, normal)
-            axis_u /= np.linalg.norm(axis_u) + 1e-12
-            axis_v = np.cross(normal, axis_u)
-            axis_v /= np.linalg.norm(axis_v) + 1e-12
-            half_size = self.plane_display_size() * 0.5
-            corners = [
-                center - half_size * axis_u - half_size * axis_v,
-                center + half_size * axis_u - half_size * axis_v,
-                center + half_size * axis_u + half_size * axis_v,
-                center - half_size * axis_u + half_size * axis_v,
-            ]
-            projected = []
-            for corner in corners:
-                display_corner = self.world_to_display_point(corner)
-                renderer.SetWorldPoint(*display_corner.tolist(), 1.0)
-                renderer.WorldToDisplay()
-                projected.append(np.asarray(renderer.GetDisplayPoint(), dtype=float))
-            polygon = np.asarray(projected, dtype=float)
+            style = self.workspace.render_settings.get("plane_render_cfg", {}).get("outline_style", "ring")
+            shown = obj.actor.mapper.dataset.field_data.get("PlaneRim")
+            corners = shown if shown is not None else _plane_outline_points(center, normal, self.plane_display_size(), style)
+            world = self.world_to_display_points(corners)
+            clip_points = world @ projection[:, :3].T + projection[:, 3]
+            if np.any(clip_points[:, 3] <= 0):
+                continue
+            polygon = clip_points[:, :3] / clip_points[:, 3:]
+            polygon[:, :2] = viewport_origin + (polygon[:, :2] + 1) * viewport_size / 2
             if not np.all(np.isfinite(polygon)) or np.any((polygon[:, 2] < 0) | (polygon[:, 2] > 1)):
                 continue
             edge = np.roll(polygon[:, :2], -1, axis=0) - polygon[:, :2]

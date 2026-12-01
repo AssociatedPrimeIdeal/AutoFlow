@@ -98,9 +98,12 @@ class ReviewMixin:
             sections = [key for key, box in options.items() if box.isChecked()]
             images = self._capture_report_images() if "images" in sections else []
             workspace = self.workspace
+            prepared_pathlines = self.scene.prepared_report_pathlines() if self.scene is not None and "images" in sections else {}
 
-            def export():
-                snapshot = build_report_snapshot(workspace, images=images, include_spatial="images" in sections)
+            def export(progress, _log):
+                progress({"stage": "report", "message": "Preparing the analysis report…"})
+                snapshot = build_report_snapshot(workspace, images=images, include_spatial="images" in sections,
+                                                 _prepared_pathlines=prepared_pathlines)
                 return save_report_html(snapshot, path, sections=sections)
 
             self._run_modal_task("Export analysis report", "Writing a self-contained HTML report…", export)

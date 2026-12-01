@@ -1,6 +1,5 @@
 """Inference for the Dataset7020 segmentation and background-phase checkpoint."""
 
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Event, Lock
 from itertools import product
@@ -66,13 +65,29 @@ class _LinkedNetwork(nn.Module):
         channels = base.encoder.output_channels[0]
         self.static_head = nn.Conv3d(channels, 1, 1)
         self.correction_fusion = nn.Conv3d(3, channels, 1)
+        self.feature_engine = None
 
-    def forward(self, data, calibration, support, basis):
+    def features(self, data):
         skips = self.encoder(data)
         feature = skips[-1]
         for level, (up, stage) in enumerate(zip(self.decoder.transpconvs, self.decoder.stages)):
             feature = stage(torch.cat((up(feature), skips[-level - 2]), dim=1))
-        logits = self.static_head(feature).float()
+        return feature
+
+    def _head(self, layer, data):
+        if self.feature_engine is None or self.feature_engine.output_dtype != torch.float32:
+            return layer(data)
+        # Match the FP32 benchmark for these 1x1x1 heads without changing the
+        # process-wide cuDNN TF32 setting for other inference threads.
+        return torch.ops.aten._convolution(
+            data, layer.weight, layer.bias, layer.stride, layer.padding, layer.dilation,
+            False, (0, 0, 0), layer.groups, torch.backends.cudnn.benchmark,
+            torch.backends.cudnn.deterministic, torch.backends.cudnn.enabled, False,
+        )
+
+    def forward(self, data, calibration, support, basis):
+        feature = self.features(data) if self.feature_engine is None else self.feature_engine(data)
+        logits = self._head(self.static_head, feature).float()
         with torch.autocast(data.device.type, enabled=False):
             mean, scale, mag_mean, mag_scale = calibration
             observed = data[0, 4:7].float() * scale + mean
@@ -91,8 +106,8 @@ class _LinkedNetwork(nn.Module):
                 rhs += (weighted.T @ values[:, index].T).double() / count
             coefficients = torch.linalg.solve(gram, rhs).T.float()
             corrected = ((observed - basis.evaluate(coefficients)) / scale.clamp_min(1e-6)) * support
-        feature = feature + self.correction_fusion(corrected[None].to(feature.dtype))
-        return self.decoder.seg_layers[-1](feature)[0], coefficients
+        feature = feature + self._head(self.correction_fusion, corrected[None].to(feature.dtype))
+        return self._head(self.decoder.seg_layers[-1], feature)[0], coefficients
 
 
 def _sampling_grid(source, target, device, nearest_axis=None):
@@ -191,10 +206,9 @@ class _Encoding:
         static_resampled = self._resample(self._normalize(static, self.stats[:12]))
         self.calibration = (self.stats[4:7, 0, None, None, None], self.stats[4:7, 1, None, None, None].reciprocal(),
                             self.stats[1, 0], self.stats[1, 1].reciprocal())
-        self.temporal = OrderedDict()
+        self.last_frame = None
         self.input = torch.zeros((37, *self.padded), device=device)
         self.input[(slice(12), *self.unpad)] = static_resampled
-        self.coefficients = {}
 
     @staticmethod
     def _values(phase, magnitude):
@@ -213,15 +227,20 @@ class _Encoding:
         return F.grid_sample(values[None], self.grid, padding_mode="border", align_corners=False)[0]
 
     def frame(self, frame):
-        for slot, curr in enumerate((frame + offset) % self.frames for offset in range(-2, 3)):
-            if curr not in self.temporal:
-                values = self._decoded_frame(curr)[[2, 3, 4, 0, 1]]
-                self.temporal[curr] = self._resample(self._normalize(values, self.stats[12:]) * self.valid)
-                if len(self.temporal) > 5:
-                    self.temporal.popitem(last=False)
-            self.temporal.move_to_end(curr)
-            start = 12 + 5 * slot
-            self.input[(slice(start, start + 5), *self.unpad)] = self.temporal[curr]
+        # The resampled five-phase window already lives in the input buffer.
+        # Slide disjoint slots in order so no second full-volume cache is needed.
+        temporal = self.input[(slice(12, None), *self.unpad)]
+        start_slot = 0
+        if self.last_frame is not None and frame == (self.last_frame + 1) % self.frames:
+            for start in range(0, 20, 5):
+                temporal[start:start + 5].copy_(temporal[start + 5:start + 10])
+            start_slot = 4
+        for slot in range(start_slot, 5):
+            curr = (frame + slot - 2) % self.frames
+            values = self._decoded_frame(curr)[[2, 3, 4, 0, 1]]
+            normalized = self._normalize(values, self.stats[12:]) * self.valid
+            temporal[5 * slot:5 * slot + 5].copy_(self._resample(normalized))
+        self.last_frame = frame
         return self.input
 
     def native_probabilities(self, scores):
@@ -236,11 +255,28 @@ class _Encoding:
     def native_labels(self, prediction):
         return prediction.cpu().numpy().transpose(*self.inverse)[::-1, :, ::-1]
 
-    def field(self, patch_basis):
+
+class _CorrectionFit:
+    """Keep only the geometry needed to fit one full-cycle field on the first device."""
+    def __init__(self, encoding, patch_basis, windows):
+        self.device = encoding.device
+        self.frames = encoding.frames
+        self.shape = encoding.shape
+        self.full_shape = encoding.full_shape
+        self.native_shape = encoding.native_shape
+        self.padded = encoding.padded
+        self.crop = encoding.crop
+        self.unpad = encoding.unpad
+        self.inverse = encoding.inverse
+        self.model_support = encoding.model_support
+        self.patch_basis = patch_basis
+        self.bounds = [bounds for _, bounds in windows]
+
+    def field(self, totals):
         merged = torch.zeros((3, *self.padded), device=self.device)
         votes = torch.zeros(self.padded, device=self.device)
-        for bounds, total in self.coefficients.values():
-            merged[(slice(None), *bounds)] += patch_basis.evaluate(total / self.frames)
+        for bounds, total in zip(self.bounds, totals):
+            merged[(slice(None), *bounds)] += self.patch_basis.evaluate(total / self.frames)
             votes[bounds] += 1
         y = (merged[(slice(None), *self.unpad)] / votes[self.unpad]).reshape(3, -1)
         gram = torch.zeros((20, 20), device=self.device, dtype=torch.float64)
@@ -281,16 +317,44 @@ def _devices(selection):
     return [torch.device("cuda", i) for i in selected]
 
 
-def predict_joint(encodings, spacing, *, segment, correct, exclude=None, device="auto", progress=None):
+@torch.inference_mode()
+def _finish_predictions(parts, segment, correct, check):
+    """Combine contiguous phase shards in acquisition order, fitting each field once."""
+    labels = parts[0][0] if len(parts) == 1 else None
+    if segment and len(parts) > 1:
+        labels = np.concatenate([part[0] for part in parts], axis=3)
+    fields = {}
+    for name in correct:
+        fit = parts[0][4][name]
+        total = None
+        for part in parts:
+            # The tensor contains only 3 x 20 coefficients per window and phase.
+            for frame in part[1][name].to(fit.device).unbind(0):
+                check()
+                if total is None:
+                    total = frame.clone()
+                else:
+                    total.add_(frame)
+        fields[name] = fit.field(total)
+    return labels, fields, parts[0][2], parts[0][3]
+
+
+def predict_joint(encodings, spacing, *, segment, correct, exclude=None, device="auto", engine="tensorrt-fp16", progress=None):
     """Split output phases across explicitly selected GPUs, retaining full temporal context."""
     frames = next(iter(encodings.values()))[0].shape[3]
+    if engine not in ("pytorch", "tensorrt-fp16", "tensorrt-fp32"):
+        raise ValueError(f"Unknown joint inference engine: {engine}")
     devices = _devices(device)[:frames]
+    if engine.startswith("tensorrt-") and any(d.type != "cuda" for d in devices):
+        raise ValueError("TensorRT requires a CUDA device. Select a GPU or the PyTorch engine.")
     if progress is not None:
         names = ", ".join(str(selected) for selected in devices)
         progress({"stage": "joint_devices", "message": f"Joint model: {frames} phases on {names}"})
     if len(devices) == 1:
-        result = _predict_frames(encodings, spacing, segment, correct, exclude, devices[0],
-                                 range(frames), progress, check_cancelled)
+        part = _predict_frames(encodings, spacing, segment, correct, exclude, devices[0],
+                               range(frames), progress, check_cancelled, engine)
+        result = _finish_predictions([part], segment, correct, check_cancelled)
+        del part
         if devices[0].type == "cuda":
             # Outputs are on the host. Return unused torch blocks so CuPy can
             # allocate its velocity grids later in this same GUI process.
@@ -327,7 +391,7 @@ def predict_joint(encodings, spacing, *, segment, correct, exclude=None, device=
         last = frames * (index + 1) // len(devices)
         with task_scope(token), torch.cuda.device(devices[index]):
             return _predict_frames(encodings, spacing, segment, correct, exclude,
-                                   devices[index], range(first, last), update, check)
+                                   devices[index], range(first, last), update, check, engine)
 
     parts = [None] * len(devices)
     with ThreadPoolExecutor(max_workers=len(devices)) as pool:
@@ -337,19 +401,14 @@ def predict_joint(encodings, spacing, *, segment, correct, exclude=None, device=
                 parts[futures[future]] = future.result()
         finally:
             stopped.set()
-    labels = np.concatenate([part[0] for part in parts], axis=3) if segment else None
-    # Each shard already divides its coefficient sum by the full cycle length.
-    # The window merge, polynomial fit and evaluation are linear in those sums.
-    fields = {}
-    for name in correct:
-        fields[name] = (np.sum([part[1][name][0] for part in parts], axis=0, dtype=np.float64).astype(np.float32),
-                        np.sum([part[1][name][1] for part in parts], axis=0).tolist())
+    result = _finish_predictions(parts, segment, correct, check_cancelled)
+    del parts, futures, future
     torch.cuda.empty_cache()
-    return labels, fields, parts[0][2], parts[0][3]
+    return result
 
 
 @torch.inference_mode()
-def _predict_frames(encodings, spacing, segment, correct, exclude, device, frame_range, progress, check):
+def _predict_frames(encodings, spacing, segment, correct, exclude, device, frame_range, progress, check, engine):
     from nnunetv2.inference.sliding_window_prediction import compute_gaussian, compute_steps_for_sliding_window
     from nnunetv2.utilities.get_network_from_plans import get_network_from_plans
 
@@ -367,8 +426,17 @@ def _predict_frames(encodings, spacing, segment, correct, exclude, device, frame
     ))
     model.load_state_dict(state["network_weights"], strict=True)
     del state
-    model.to(device).eval()
+    model.eval()
     patch = tuple(plan["patch_size"])
+    if engine.startswith("tensorrt-"):
+        from .joint_tensorrt import load_feature_engine
+        model.feature_engine = load_feature_engine(model, path, plans, patch, device, progress, check,
+                                                 precision=engine.removeprefix("tensorrt-"))
+        # The compiled engine owns the encoder and decoder trunk on the GPU.
+        for head in (model.static_head, model.correction_fusion, model.decoder.seg_layers[-1]):
+            head.to(device)
+    else:
+        model.to(device)
     patch_basis = _CubicBasis.unit_grid(patch, device)
     gaussian = compute_gaussian(patch, sigma_scale=1 / 8, value_scaling_factor=10, device=device).float()
     cases = {}
@@ -400,6 +468,11 @@ def _predict_frames(encodings, spacing, segment, correct, exclude, device, frame
             if not support.any():
                 raise ValueError(f"Vessel exclusion leaves no {name.upper()} support for background correction")
         fit_supports[name] = support
+    coefficient_frames = {
+        name: torch.empty((len(frame_range), len(windows[name]), 3, len(_POWERS)),
+                          device=device, dtype=torch.float32)
+        for name in correct
+    }
     first = next(iter(cases.values()))
     labels = np.empty((*next(iter(encodings.values()))[0].shape[:3], len(frame_range)), dtype=np.uint8) if segment else None
     for local_frame, frame in enumerate(frame_range):
@@ -411,20 +484,18 @@ def _predict_frames(encodings, spacing, segment, correct, exclude, device, frame
                           "message": f"{name.upper()} model inference, phase {frame + 1}/{item.frames}"})
             image = item.frame(frame)
             scores = torch.zeros((30, *item.padded), device=device) if segment else None
-            for origin, bounds in windows[name]:
+            for window_index, (_, bounds) in enumerate(windows[name]):
                 check()
-                with torch.autocast(device.type, enabled=device.type == "cuda"):
+                with torch.autocast(device.type, enabled=device.type == "cuda" and engine != "tensorrt-fp32"):
                     prediction, coefficients = model(image[(slice(None), *bounds)][None], item.calibration,
                                                      fit_supports[name][bounds], patch_basis)
                 if not torch.isfinite(coefficients).all():
                     raise ValueError(f"{name.upper()} produced nonfinite correction coefficients")
                 if name in correct:
-                    if origin in item.coefficients:
-                        item.coefficients[origin][1].add_(coefficients)
-                    else:
-                        item.coefficients[origin] = (bounds, coefficients.clone())
+                    coefficient_frames[name][local_frame, window_index].copy_(coefficients)
                 if segment:
                     scores[(slice(None), *bounds)].addcmul_(prediction, gaussian)
+                del prediction, coefficients
             if segment:
                 scores.div_(normalizers[name])
                 native = item.native_probabilities(scores)
@@ -434,6 +505,8 @@ def _predict_frames(encodings, spacing, segment, correct, exclude, device, frame
                 del scores, native
         if segment:
             labels[..., local_frame] = first.native_labels(probability.argmax(0).to(torch.uint8))
-    fields = {name: item.field(patch_basis) for name, item in cases.items() if name in correct}
-    return labels, fields, dataset["labels"], str(path)
+    fits = {}
+    if frame_range[0] == 0:
+        fits = {name: _CorrectionFit(cases[name], patch_basis, windows[name]) for name in correct}
+    return labels, coefficient_frames, dataset["labels"], str(path), fits
 

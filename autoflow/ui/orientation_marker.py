@@ -7,18 +7,61 @@ from vtkmodules.vtkRenderingCore import vtkPropAssembly
 
 
 ASSET_DIRECTORY = Path(__file__).with_name('assets') / 'orientation'
-BUILTIN_MARKERS = {'penguin': 'Penguin', 'rabbit': 'Rabbit', 'frog': 'Frog', 'dinosaur': 'Dinosaur'}
+BUILTIN_MARKERS = {'penguin': 'Penguin', 'rabbit': 'Rabbit', 'frog': 'Frog', 'dinosaur': 'Dinosaur',
+                   'cream_frog': 'Milk frog', 'bear': 'Bear cub',
+                   'direction_cube': 'Anatomical cube', 'direction_compass': 'Six-way compass'}
+
+
+def _glb_surface(path):
+    import vtkmodules.vtkRenderingOpenGL2  # Register the actor and shader backends before VTK imports a scene.
+    from vtkmodules.vtkIOImport import vtkGLTFImporter
+    importer = vtkGLTFImporter()
+    importer.SetFileName(str(path))
+    importer.Update()
+    renderer = importer.GetRenderer()
+    if renderer is None:
+        raise ValueError("The GLB contains no readable scene.")
+    actors = renderer.GetActors()
+    parts = []
+    for actor in actors:
+        mapper = actor.GetMapper()
+        mapper.Update()
+        part = pv.wrap(mapper.GetInput()).extract_surface().copy()
+        if not part.n_points:
+            continue
+        prop = actor.GetProperty()
+        color = np.broadcast_to(prop.GetColor(), (part.n_points, 3)).copy()
+        vertex = part.point_data.get("COLOR_0")
+        if vertex is not None and vertex.ndim == 2 and vertex.shape[1] >= 3:
+            color *= vertex[:, :3] / (255. if vertex.dtype == np.uint8 else 1.)
+        texture = prop.GetTexture("albedoTex")
+        uv = part.active_texture_coordinates
+        if texture is not None and texture.GetInput() is not None and uv is not None:
+            pixels = pv.wrap(texture.GetInput())
+            w, h, _ = pixels.dimensions
+            pixels = pixels.active_scalars.reshape(h, w, -1)
+            xy = np.rint(np.mod(uv, 1.) * [w - 1, h - 1]).astype(int)
+            color *= pixels[xy[:, 1], xy[:, 0], :3] / 255.
+        part = part.transform(actor.GetMatrix(), inplace=False)
+        part.clear_data()
+        part.point_data["RGB"] = np.clip(np.rint(color * 255), 0, 255).astype(np.uint8)
+        parts.append(part)
+    if not parts:
+        raise ValueError("The GLB contains no readable mesh.")
+    # glTF is Y-up. Its front (+Z) maps to patient anterior (-Y).
+    return pv.merge(parts, merge_points=False).rotate_x(90, inplace=False)
 
 
 def read_marker_asset(path):
-    """Read a finite polygonal VTP model, with optional uint8 RGB(A) colours."""
-    if Path(path).suffix.lower() != '.vtp':
-        raise ValueError('Choose a VTK PolyData (.vtp) model.')
-    mesh = pv.read(path)
+    """Load a static surface into the portable marker coordinate frame."""
+    suffix = Path(path).suffix.lower()
+    if suffix not in {".vtp", ".obj", ".stl", ".ply", ".glb"}:
+        raise ValueError("Choose a VTP, OBJ, STL, PLY or GLB surface.")
+    mesh = _glb_surface(path) if suffix == ".glb" else pv.read(path)
     if not isinstance(mesh, pv.PolyData) or not mesh.n_points or not (mesh.faces.size or mesh.n_strips):
-        raise ValueError('The VTP model must contain a polygonal surface.')
+        raise ValueError('The model must contain a polygonal surface.')
     if not np.isfinite(mesh.points).all() or np.ptp(mesh.points, axis=0).max() <= 0:
-        raise ValueError('The VTP model has invalid coordinates or zero size.')
+        raise ValueError('The model has invalid coordinates or zero size.')
     return mesh
 
 
@@ -59,19 +102,26 @@ def _asset_parts(mesh):
     return result
 
 
+def _heart_only(mesh):
+    # Older AutoFlow VTPs bundled optional lettering with the animal.
+    tags = mesh.cell_data.get("MarkerCue")
+    if tags is not None:
+        mesh = mesh.remove_cells(np.flatnonzero(tags > 1))
+        del mesh.cell_data["MarkerCue"]
+    return mesh
+
+
 def anatomical_marker(signs, asset_path=None):
-    """Build the marker with the scene's real LR/AP/FH display-axis signs."""
-    mesh = read_marker_asset(asset_path or ASSET_DIRECTORY / 'penguin.vtp')
+    """Build the camera-linked marker in the scene's display coordinates."""
+    mesh = _heart_only(read_marker_asset(asset_path or ASSET_DIRECTORY / 'penguin.vtp'))
     assembly = vtkPropAssembly()
-    # Bundled models retain each original actor's normals and draw order. This
-    # avoids changing the penguin's smooth ellipsoids or faceted heart.
     for surface in _asset_parts(mesh):
         if 'Normals' in surface.point_data:
             surface.point_data.active_normals_name = 'Normals'
         mapper = pv.DataSetMapper(dataset=surface)
         solid_color = None
         for association, attributes in (('point', surface.point_data), ('cell', surface.cell_data)):
-            color = next((name for name in ('RGB', 'RGBA', 'Colors') if name in attributes
+            color = next((name for name in ('RGB', 'RGBA', 'Colors', 'RGB255') if name in attributes
                           and attributes[name].dtype == np.uint8 and attributes[name].ndim == 2
                           and attributes[name].shape[1] in (3, 4)), None)
             if color:
@@ -99,6 +149,19 @@ def anatomical_marker(signs, asset_path=None):
         actor.SetScale(*map(float, signs))
         assembly.AddPart(actor)
     return assembly
+
+
+def screen_directions(camera, signs):
+    """Assign the three anatomical axes uniquely to right, up and near."""
+    from itertools import permutations
+    near = -np.array(camera.GetDirectionOfProjection())
+    right = np.cross(camera.GetViewUp(), near)
+    right /= max(np.linalg.norm(right), 1e-12)
+    up = np.cross(near, right)
+    basis = np.array([right, up, near]) * np.asarray(signs)
+    axes = max(permutations(range(3)), key=lambda p: sum(abs(basis[i, a]) for i, a in enumerate(p)))
+    pairs = ("LR", "AP", "FH")
+    return [pairs[a] if basis[i, a] >= 0 else pairs[a][::-1] for i, a in enumerate(axes)]
 
 
 class AnatomicalOrientationMarker:
@@ -142,10 +205,50 @@ class AnatomicalOrientationMarker:
             self.actor, interactive=False, viewport=(.01, .01, .28, .32))
         self.widget.SetShouldConstrainSize(False)
         self._apply_size()
-        self.widget.GetRenderer().SetLayer(3)
+        renderer = self.widget.GetRenderer()
+        renderer.SetLayer(3)
+        from vtkmodules.vtkRenderingCore import vtkTextActor
+        self._direction_labels = []
+        for x, y in ((.07,.5),(.93,.5),(.5,.18),(.5,.93),(.5,.055)):
+            label = vtkTextActor()
+            label.PickableOff()
+            prop = label.GetTextProperty()
+            prop.SetJustificationToCentered()
+            prop.SetVerticalJustificationToCentered()
+            prop.BoldOn()
+            prop.SetColor(.94,.97,1.)
+            prop.SetBackgroundColor(.04,.08,.12)
+            prop.SetBackgroundOpacity(.78)
+            label.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
+            label.GetPositionCoordinate().SetValue(x,y)
+            renderer.AddViewProp(label)
+            self._direction_labels.append(label)
+        self._label_state = None
+        self._label_observer = renderer.AddObserver("StartEvent", self._update_labels)
+        self._update_labels()
         if hasattr(self.plotter, "setToolTip"):
-            self.plotter.setToolTip("Orientation marker: built-in heart = patient left. Click for standard views. "
+            self.plotter.setToolTip("Animal heart = patient left. Choose Anatomical cube or Six-way compass for direction labels. Click for standard views. "
                                    "Right-click to change the icon or the 3D scene's LR/AP/FH directions.")
+
+    def _update_labels(self, *_):
+        directional = self.selection in {"direction_cube", "direction_compass"}
+        if getattr(self, "_labels_visible", None) != directional:
+            for actor in self._direction_labels:
+                actor.SetVisibility(directional)
+            self._labels_visible = directional
+        if not directional:
+            return
+        horizontal, vertical, depth = screen_directions(self.plotter.camera, self.scene._display_axis_signs)
+        width, height = self.widget.GetRenderer().GetSize()
+        size = int(np.clip(min(height * .09, width * .13), 9, 19))
+        texts = (horizontal[0], horizontal[1], vertical[0], vertical[1], f"Near {depth[1]}   Far {depth[0]}")
+        depth_size = max(7, min(size-2, int(width/8)))
+        if self._label_state == (texts, size, depth_size):
+            return
+        for index, (actor, text) in enumerate(zip(self._direction_labels, texts)):
+            actor.SetInput(text)
+            actor.GetTextProperty().SetFontSize(size if index < 4 else depth_size)
+        self._label_state = texts, size, depth_size
 
     @staticmethod
     def _custom_path():
@@ -200,7 +303,7 @@ class AnatomicalOrientationMarker:
 
     def _choose_asset(self):
         from PySide6 import QtWidgets
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(self.plotter, 'Import orientation icon', '', 'VTK PolyData (*.vtp)')
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self.plotter, 'Import orientation icon', '', 'Surface mesh (*.vtp *.ply *.stl *.obj *.glb)')
         if path:
             try:
                 self.import_asset(path)
@@ -213,7 +316,8 @@ class AnatomicalOrientationMarker:
             f'{self.selection}.vtp', 'VTK PolyData (*.vtp)')
         if path:
             try:
-                read_marker_asset(self.asset_path).save(Path(path).with_suffix('.vtp'))
+                mesh = _heart_only(read_marker_asset(self.asset_path))
+                mesh.save(Path(path).with_suffix('.vtp'))
             except Exception as error:
                 QtWidgets.QMessageBox.warning(self.plotter, 'Cannot export icon', str(error))
 
@@ -244,7 +348,7 @@ class AnatomicalOrientationMarker:
             group.addAction(action)
             action.triggered.connect(lambda: self.set_asset('custom'))
         icons.addSeparator()
-        icons.addAction('Import VTP...', self._choose_asset)
+        icons.addAction('Import mesh...', self._choose_asset)
         icons.addAction('Export VTP...', self._export_asset)
         size_menu = QtWidgets.QMenu('Size', menu)
         menu.addMenu(size_menu)
@@ -359,5 +463,9 @@ class AnatomicalOrientationMarker:
             self._menu.close()
             self._menu.deleteLater()
             self._menu = None
+        renderer = self.widget.GetRenderer()
+        renderer.RemoveObserver(self._label_observer)
+        for label in self._direction_labels:
+            renderer.RemoveViewProp(label)
         self.widget.SetEnabled(False)
         self.widget.SetInteractor(None)

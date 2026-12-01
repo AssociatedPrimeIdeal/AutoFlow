@@ -1,0 +1,58 @@
+[
+  {
+    "id": "prepare-tab",
+    "start": 0.0
+  },
+  {
+    "id": "settings",
+    "start": 1.5
+  },
+  {
+    "id": "prepare",
+    "start": 4.75
+  },
+  {
+    "id": "pcmra",
+    "start": 6.7
+  },
+  {
+    "id": "locate",
+    "start": 12.25
+  },
+  {
+    "id": "rotate",
+    "start": 13.9
+  },
+  {
+    "id": "window",
+    "start": 16.8
+  },
+  {
+    "id": "scroll",
+    "start": 25.65
+  },
+  {
+    "id": "geometry-tab",
+    "start": 31.6
+  },
+  {
+    "id": "geometry",
+    "start": 33.05
+  },
+  {
+    "id": "metrics-tab",
+    "start": 35.7
+  },
+  {
+    "id": "metrics",
+    "start": 37.2
+  },
+  {
+    "id": "select",
+    "start": 39.4
+  },
+  {
+    "id": "export-tab",
+    "start": 42.75
+  }
+]

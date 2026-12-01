@@ -14,7 +14,8 @@
 @media(max-width:575px){.identity{align-items:start}.case{white-space:normal}.tabs{gap:15px}.grid{grid-template-columns:1fr}.grid>.inspector{grid-column:1}.stage-list{max-height:155px;overflow:auto}.issue{grid-template-columns:1fr auto;gap:7px;padding:13px}.issue>.status{grid-column:1/-1}.issue .action{font-size:12px}.compare .viewport canvas{height:205px}.viewport canvas{height:290px}}
 
 .controls label:has(input:disabled){color:var(--muted);cursor:default}.layer-note{color:var(--muted);font-size:11px;margin:-5px 0 1px 20px}.change span{overflow-wrap:anywhere}.slice{width:min(100%,188px);height:auto;aspect-ratio:1;margin-inline:auto}.loading{min-height:100px;padding:15px}.planes{max-height:330px;overflow:auto}.stage-list{scrollbar-color:#afc4d8 #edf3f8}.plane-tools{align-items:flex-start;column-gap:11px}.plane-tools select{width:100%}.inspector .pad{padding-top:10px}.focus-change{font-size:12px;margin-top:10px}.inspector #measure{font-size:12px}.inspector #waveTitle{font-size:13px}
-.corr-tools{justify-content:flex-start}.corr-tools label{display:inline-flex;align-items:center;gap:5px}.corr-tools output{min-width:85px;text-align:left}.corr-tools input{width:100px}#changes{max-height:280px;overflow:auto}#decisionMode{width:100%;margin-bottom:5px}#changeDetail .facts{margin:7px 0 0}.issue .evidence{overflow-wrap:anywhere}.viewport{background:radial-gradient(circle at 50% 44%,#233b53,#0d1b2a 85%)}.viewport canvas.qc-gpu{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.viewport canvas.qc-foreground{position:relative}#layerLoad{position:absolute;bottom:0;right:0;padding:4px 8px;color:#e2edfa;background:#102030cd;z-index:2;pointer-events:none}</style>
+.corr-tools{justify-content:flex-start}.corr-tools label{display:inline-flex;align-items:center;gap:5px}.corr-tools output{min-width:85px;text-align:left}.corr-tools input{width:100px}#changes{max-height:280px;overflow:auto}#decisionMode{width:100%;margin-bottom:5px}#changeDetail .facts{margin:7px 0 0}.issue .evidence{overflow-wrap:anywhere}.viewport{background:radial-gradient(circle at 50% 44%,#233b53,#0d1b2a 85%)}.viewport canvas.qc-gpu{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.viewport canvas.qc-foreground{position:relative}#layerLoad{position:absolute;bottom:0;right:0;padding:4px 8px;color:#e2edfa;background:#102030cd;z-index:2;pointer-events:none}.path-select{display:grid;gap:4px;margin:10px 0;font-size:12px}.path-select select{min-width:0;max-width:100%}#pathPlanes{flex-wrap:wrap;gap:6px;margin-top:10px}
+</style>
 <style>
 .identity p{overflow-wrap:anywhere}
 .print-report{margin-top:6px}
@@ -84,17 +85,24 @@
 <label><input type="checkbox" data-layer="tke"> TKE</label>
 <label><input type="checkbox" data-layer="wss"> WSS</label>
 </div>
+<label class="path-select">Centerline path <select id="centerlinePath"><option value="">Select path</option></select></label>
 <div class="planes" id="planeBrowser"><h3>Planes</h3></div>
 </div>
 </aside>
 <div class="card">
 <div class="bar"><h2>3D view</h2><div class="inline"><button class="action" id="focusPlane">Focus plane</button><button class="action" id="resetScene">Reset view</button></div></div>
-<div class="viewport"><canvas id="scene" tabindex="0" aria-label="Interactive case anatomy. Select a plane here or from the Browser."></canvas><div class="scale" id="scale" hidden></div><p id="layerLoad" class="small" hidden role="status"></p></div>
+<div class="viewport"><canvas id="scene" tabindex="0" aria-label="Interactive case anatomy. Select a centerline or plane here or from the Browser."></canvas><div class="scale" id="scale" hidden></div><p id="layerLoad" class="small" hidden role="status"></p></div>
 <div class="phase"><button class="action" id="play" aria-label="Play cardiac cycle">Play</button><label for="phase">Phase</label><input id="phase" type="range" min="0" value="0"><output id="phaseNumber" for="phase"></output></div>
 <div class="stage-foot small">Drag to rotate · Shift-drag to pan · Scroll to zoom</div>
 </div>
-<aside class="card inspector" aria-label="Plane inspection">
+<aside class="card inspector" aria-label="Selection details">
 <div class="bar"><h2 id="planeTitle">Measurement planes</h2><button id="toggleSlice" class="action" aria-expanded="true" aria-controls="sliceGroup">Hide 2D</button></div>
+<div class="pad" id="pathInspector" hidden>
+<div class="small" id="pathGroup"></div>
+<dl class="volumes"><dt>Displayed length</dt><dd id="pathLength"></dd></dl>
+<div id="pathPlanes" class="inline" aria-label="Planes on the selected path"></div>
+<p class="small" id="pathPlanesEmpty" hidden>No measurement planes on this path.</p>
+</div>
 <div class="pad" id="planeInspector">
 <div class="small" id="planeName"></div>
 <div class="small" id="planeCoordinates"></div>

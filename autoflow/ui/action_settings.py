@@ -34,14 +34,28 @@ class _RatioSpinBox(QtWidgets.QDoubleSpinBox):
         return super().valueFromText(text)
 
 
-class _SeedSpacingSpinBox(QtWidgets.QDoubleSpinBox):
-    def __init__(self, resolution):
+class _VoxelSpinBox(QtWidgets.QDoubleSpinBox):
+    """Edit native millimetres through a voxel-relative length or diameter."""
+    def __init__(self, mm_per_unit):
+        self._mm_per_unit = float(mm_per_unit)
         super().__init__()
+
+    def textFromValue(self, value):
+        return f"{value / self._mm_per_unit:.5g}"
+
+    def valueFromText(self, text):
+        value, ok = self.locale().toDouble(text.strip())
+        return value * self._mm_per_unit if ok else self.minimum()
+
+
+class _SeedSpacingSpinBox(_VoxelSpinBox):
+    def __init__(self, resolution):
+        super().__init__(min(resolution) if len(resolution) else 1.)
         self._automatic_spacing = tuple(VOLUME_SEED_GRID_VOXELS * float(value) for value in resolution)
         labels = tuple(f"{value:.7g}" for value in self._automatic_spacing)
         if labels:
             spacing = labels[0] if len(set(labels)) == 1 else " × ".join(labels)
-            self.setSpecialValueText(f"{spacing} mm")
+            self.setSpecialValueText(f"3× per axis ({spacing} mm)")
         else:
             self.setSpecialValueText("Auto")
 
@@ -87,7 +101,7 @@ def flag(key, label, visible=None):
 
 def _flow_display_setting(key):
     return key.startswith("streamline_params.") and key.split(".", 1)[1] in {
-        "display_style", "display_min_speed_cm_s", "line_width", "tube_radius",
+        "display_style", "display_min_speed_cm_s", "line_width", "tube_radius", "tube_diameter_voxels",
         "pathline_display_style", "pathline_display_min_speed_cm_s", "pathline_trail_duration_ms",
         "pathline_tube_radius", "pathline_color_mode", "pathline_color",
         "pathline_trail_length_mm", "pathline_visible_seed_fraction",
@@ -160,7 +174,11 @@ def _action_sections(action, ws):
         mode.help = "Per-frame 3D treats each phase independently. Cardiac-cycle 4D uses each component's largest volume in any one phase."
         volume = number("segmentation.transient_island_max_volume_mm3", "Maximum island volume (mm³)", 0, 1e6)
         volume.help = "For new model predictions. Removes eligible islands strictly below this physical volume. Zero disables cleanup."
-        return [("Segmentation cleanup", [mode, volume])]
+        engine = option("segmentation.joint_inference_engine", "Inference engine",
+                        ("TensorRT FP16", "tensorrt-fp16"), ("TensorRT FP32", "tensorrt-fp32"),
+                        ("PyTorch", "pytorch"))
+        engine.help = "For new complex-H5 predictions. The first TensorRT run builds a local CUDA engine. Its results can differ from PyTorch."
+        return [("Joint model", [engine]), ("Segmentation cleanup", [mode, volume])]
     if action == "regenerate_bgc":
         key = "input_state.metadata.bgc_regenerate_method"
         options = [("Joint model", "joint")] if supports_joint_model(ws) else []
@@ -292,8 +310,8 @@ def _action_sections(action, ws):
             number(p + "start_distance", "Start distance (mm)", visible=global_layout),
             number(p + "end_distance", "End distance (mm)", visible=global_layout),
             flag(p + "segmentation_filter", "Segmentation filter", visible=global_layout),
-            flag(p + "fov_boundary_filter", "Exclude planes at FOV boundary"),
-            number(p + "fov_boundary_max_fraction", "Maximum FOV contact fraction", 0, 1,
+            flag(p + "fov_boundary_filter", "Warn on FOV boundary contact"),
+            number(p + "fov_boundary_max_fraction", "FOV contact warning threshold", 0, 1,
                    visible=lambda v: v[p + "fov_boundary_filter"]),
             option(p + "smoothing_method", "Path smoothing", ("Radius adaptive (default)", "radius_adaptive"),
                    ("Savitzky-Golay (legacy)", "savgol"), ("None", "none")),
@@ -329,7 +347,8 @@ def _action_sections(action, ws):
             ("WSS", [number(d + "smoothing_iteration", "Surface smoothing iterations", 0, 100000, integer=True),
                      Field(d + "inward_distance", "Inward distance (mm or auto)", "optional_positive"),
                      flag(d + "parabolic_fitting", "Parabolic fitting"), flag(d + "no_slip_condition", "No-slip condition")]),
-            ("Pressure", [option(d + "pressure_method", "Relative pressure method", ("PPE", "ppe"), ("STE", "ste")),
+            ("Pressure", [option(d + "pressure_method", "Relative pressure method", ("PPE", "ppe"), ("STE", "ste"),
+                                 ("WLS (experimental)", "wls")),
                           number(d + "pressure_gradient_smoothing_sigma", "Gaussian σ (vox)"),
                           number(d + "pressure_gradient_support_erosion_iters", "Support erosion (vox)", 0, 100, integer=True)]),
             ("Vortex", [number(d + "vortex_smoothing_sigma", "Gaussian σ (vox)"),
@@ -342,11 +361,12 @@ def _action_sections(action, ws):
                      default=str(ws.input_state.metadata.get("flow_seed_counts", {}).get("streamlines", "Not generated")))
         return [("Basic", [
             option(f + "seed_region", "Seed region", ("Full FOV", "fov"), ("Inside segmented vessels", "segmentation"), ("Noise removed region", "noise_free")),
-            number(f + "grid_spacing_mm", "Seed spacing (mm)", 0, 1e4, visible=lambda v: not random(v)),
+            number(f + "grid_spacing_mm", "Seed spacing (× voxel)", 0, 1e4, visible=lambda v: not random(v)),
             number(f + "seed_count", "Seed count", 1, 2000000, integer=True, visible=lambda v: random(v) and not ratio(v)),
             number(f + "seed_ratio", "Seed ratio", .0001, 1, visible=ratio),
             number(f + "line_width", "Thickness (px)", .25, 20, visible=lambda v: v[f + "display_style"] == "lines"),
-            number(f + "tube_radius", "Thickness (mm)", .001, 1e4, visible=lambda v: v[f + "display_style"] == "tubes"),
+            number(f + "tube_diameter_voxels", "Tube diameter (× voxel)", .001, 100, visible=lambda v: v[f + "display_style"] == "voxel_tubes"),
+            number(f + "tube_radius", "Tube diameter (× voxel)", .001, 1e4, visible=lambda v: v[f + "display_style"] == "tubes"),
             info,
         ]), ("Advanced", [
             option(f + "seed_distribution", "Seed distribution", ("Random", "random"), ("Uniform grid", "uniform")),
@@ -357,7 +377,7 @@ def _action_sections(action, ws):
             option(f + "integration_backend", "Integration device", ("GPU preferred", "auto"), ("CPU (VTK)", "vtk"), ("GPU (CUDA)", "cuda")),
             number(f + "max_steps", "Maximum steps", 1, 200000, integer=True),
             number(f + "terminal_speed", "Integration terminal speed (m/s)"),
-            option(f + "display_style", "Display style", ("Thin lines", "lines"), ("Tubes", "tubes")),
+            option(f + "display_style", "Display style", ("Voxel-scaled tubes", "voxel_tubes"), ("Screen lines", "lines"), ("Fixed-mm tubes", "tubes")),
             number(f + "display_min_speed_cm_s", "Minimum display speed (cm/s)"),
         ])]
     if action == StepId.PLANE_STREAMLINES:
@@ -390,7 +410,7 @@ def _action_sections(action, ws):
                          number(f + 'pathline_trail_length_mm', 'Maximum trail length (mm)', 0, 10000, visible=lambda v: v[f + 'pathline_display_style'] == 'trails'),
                          number(f + 'pathline_visible_seed_fraction', 'Visible seed fraction', .001, 1.),
                          number(f + "pathline_tube_radius", "Tube radius (mm)", .001, 1e4, visible=lambda v: v[f + "pathline_display_style"] == "history"),
-                         option(f + "pathline_color_mode", "Color mode", ("Random per plane", "random_per_plane"), ("Per plane", "per_plane"), ("Per group", "per_group"), ("Uniform", "uniform"), ("Velocity", "velocity"), ("Particle age", "age")),
+                         option(f + "pathline_color_mode", "Color mode", ("Random per plane", "random_per_plane"), ("Per plane", "per_plane"), ("Per group", "per_group"), ("Fixed color", "uniform"), ("Velocity magnitude", "velocity"), ("Particle age", "age"), ("Tracked lifetime", "lifetime"), ("Direction (LR / AP / FH)", "direction")),
                          Field(f + "pathline_color", "Uniform color", "color", visible=lambda v: v[f + "pathline_color_mode"] == "uniform")])]
     if action == StepId.COMPUTE_PWV:
         foot = lambda v: v[w + "transit_time_method"] == "foot_to_foot"
@@ -517,6 +537,31 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             form.setLabelAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
             if self._input_settings:
                 form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapAllRows)
+            section_keys = {field.key for field in fields}
+            if "streamline_params.pathline_display_style" in section_keys or "streamline_params.grid_spacing_mm" in section_keys:
+                presets = QtWidgets.QComboBox()
+                presets.addItem("Choose a look…", {})
+                if "streamline_params.pathline_display_style" in section_keys:
+                    for name, head, fraction, length, duration in (
+                        ("Short dots", "dot", .10, 0., 100.), ("Sparse arrows", "arrow", .025, 9., 35.),
+                        ("Long comets", "dot", .10, 32., 110.), ("Dense arrows", "arrow", .15, 14., 65.)):
+                        presets.addItem(name, dict(pathline_display_style="trails", pathline_head_style=head,
+                            pathline_visible_seed_fraction=fraction, pathline_trail_length_mm=length,
+                            pathline_trail_duration_ms=duration, pathline_arrow_length_mm=3.))
+                else:
+                    voxel = min(workspace.resolution)
+                    for spacing, diameter in ((4., .20), (3., .10), (2., .10)):
+                        name = f"{spacing:g}× spacing · {diameter:g}× diameter"
+                        presets.addItem(name, dict(seed_distribution="uniform",
+                            grid_spacing_mm=0. if spacing == 3 else spacing * voxel,
+                            display_style="voxel_tubes", tube_diameter_voxels=diameter))
+                presets.activated.connect(lambda index, box=presets: self._apply_flow_preset(box, index))
+                form.addRow("Preset", presets)
+            if "streamline_params.pathline_integration_step_mm" in section_keys:
+                fine = QtWidgets.QPushButton("Sample every ½ voxel")
+                fine.setToolTip("Save more RK4 positions along each trajectory. Sets the output step to half the smallest voxel spacing and allows at least 4096 samples.")
+                fine.clicked.connect(self._set_fine_pathline_sampling)
+                form.addRow("Curve sampling", fine)
             for field in fields:
                 control, widget = self._make_control(field)
                 control.setObjectName(field.key)
@@ -651,6 +696,8 @@ class ActionSettingsDialog(QtWidgets.QDialog):
                 has_grid = self.workspace.data_loaded or self.workspace.flow_raw is not None
                 resolution = self.workspace.resolution if has_grid else ()
                 control = _SeedSpacingSpinBox(resolution)
+            elif field.key == "streamline_params.tube_radius":
+                control = _VoxelSpinBox(min(self.workspace.resolution) / 2.)
             else:
                 control = (QtWidgets.QSpinBox() if field.kind == "int" else
                            _RatioSpinBox() if compact_memory else QtWidgets.QDoubleSpinBox())
@@ -975,6 +1022,22 @@ class ActionSettingsDialog(QtWidgets.QDialog):
                 if path.parent.name.startswith("fold_"):
                     self.controls["segmentation.auto_model"].setEditText(str(path.parent.parent))
 
+    def _set_fine_pathline_sampling(self):
+        step = min(self.workspace.resolution) * .5
+        self.controls["streamline_params.pathline_integration_step_mm"].setText(f"{step:.7g}")
+        limit = self.controls["streamline_params.pathline_max_steps"]
+        limit.setValue(max(4096, limit.value()))
+
+    def _apply_flow_preset(self, box, index):
+        for key, value in box.itemData(index).items():
+            control = self.controls["streamline_params." + key]
+            if isinstance(control, QtWidgets.QComboBox):
+                control.setCurrentIndex(control.findData(value))
+            else:
+                control.setValue(value)
+        box.setCurrentIndex(0)
+        self._update_visibility()
+
     def set_values(self, values):
         for field in self.fields:
             control = self.controls[field.key]
@@ -1259,7 +1322,7 @@ class ActionSettingsMixin:
                 name = {StepId.COMPUTE_PLANE_METRICS: "Plane metrics", StepId.COMPUTE_DERIVED_METRICS: "Derived",
                         StepId.GENERATE_STREAMLINES: "Streamlines", StepId.PLANE_STREAMLINES: "Pathlines",
                         StepId.GENERATE_SKELETON: "Skeleton", StepId.GENERATE_GRAPH: "Graph",
-                        StepId.GENERATE_PLANES: "Planes", StepId.SEGMENT_AND_BGC: "Segmentation cleanup",
+                        StepId.GENERATE_PLANES: "Planes", StepId.SEGMENT_AND_BGC: "Segment & BGC",
                         StepId.REMOVE_NOISE: "Noise", StepId.UNWRAP_PHASE: "Unwrap",
                         StepId.RECONSTRUCT_DUAL_VENC: "Dual-VENC"}.get(key, key.label)
                 pages = action_sections(key, self.workspace)

@@ -874,8 +874,8 @@ def render_streamlines_video(
                 integration_backend=params.integration_backend))
         review_mesh = sl if capture_review else None
         sl = clip_flow_lines(sl, params.display_min_speed_cm_s)
-        if sl is not None and sl.n_lines and params.display_style == "tubes":
-            sl = sl.tube(radius=getattr(scene_object(ws, "streamlines_live"), "tube_radius", params.tube_radius), n_sides=12)
+        if sl is not None and sl.n_lines and params.display_style in {"tubes", "voxel_tubes"}:
+            sl = sl.tube(radius=getattr(scene_object(ws, "streamlines_live"), "tube_radius", params.render_tube_radius(ws.resolution)), n_sides=12)
         return tidx, sl, review_mesh
 
     worker_count = min(n_time, 8, max(1, os.cpu_count() or 1))

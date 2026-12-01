@@ -211,14 +211,11 @@ def filter_planes_by_branch_support(
     fov_boundary_max_fraction=None,
     voxel_centered=False,
 ):
-    """Drop branch-unsupported planes and, when requested, FOV-truncated ROIs.
+    """Filter for branch support and record optional FOV contact warnings.
 
-    A zero numerical flow value is not sufficient evidence that a plane is
-    invalid: a real vessel can have low or cancelling flow.  This helper only
-    rejects an unsupported plane from geometric cells, with an independent
-    optional FOV contact-length threshold on the temporal-union ROI. QC keeps the original local
-    plane index so callers can report stable diagnostics without renumbering
-    graph paths.
+    Geometric cell support determines eligibility. The FOV warning uses the
+    connected temporal-union ROI. QC records the original local plane index
+    for stable candidate diagnostics.
     """
     planes = list(planes or [])
     mask = _ensure_mask4d(mask4d)
@@ -306,8 +303,6 @@ def filter_planes_by_branch_support(
         valid = supported_phase_count > 0 if branch_available else True
         reason = "" if branch_available and valid else "no_branch_support" if branch_available else unavailable_reason
         fov = measure_fov_boundary_contact(region, plane, mask.shape[:3], spacing, grid_origin, fov_boundary_max_fraction)
-        if valid and fov["status"] == "excluded":
-            valid, reason = False, "fov_boundary_contact"
         record = {
             "plane_index": int(plane_index),
             "path_index": int(path_index),
@@ -510,17 +505,30 @@ def _points_in_polygon(points_xy, polygon_xy):
     polygon = np.asarray(polygon_xy, dtype=float).reshape(-1, 2)
     if len(points) == 0 or len(polygon) < 3:
         return np.zeros(len(points), dtype=bool)
-    point_x = points[:, 0]
-    point_y = points[:, 1]
+    # A ray can cross an edge only within its half-open vertical interval.
+    # Sorting once avoids comparing every cut cell with every contour vertex.
+    point_x, point_y = points.T
+    order = np.argsort(point_y)
+    stop_rows = np.searchsorted(point_y[order], polygon[:, 1])
+    start_rows = np.roll(stop_rows, 1)
+    first_row = np.minimum(start_rows, stop_rows)
+    counts = abs(stop_rows - start_rows)
+    offsets = np.r_[0, np.cumsum(counts)]
+    x0, y0 = np.roll(polygon, 1, axis=0).T
+    x1, y1 = polygon.T
     inside = np.zeros(len(points), dtype=bool)
-    previous = polygon[-1]
-    for current in polygon:
-        x0, y0 = float(previous[0]), float(previous[1])
-        x1, y1 = float(current[0]), float(current[1])
-        crosses = (y0 > point_y) != (y1 > point_y)
-        x_cross = (x1 - x0) * (point_y - y0) / (y1 - y0 + 1e-15) + x0
-        inside ^= crosses & (point_x < x_cross)
-        previous = current
+    start = 0
+    while start < len(polygon):
+        # Bound temporary pairs for dense or self-intersecting imported polygons.
+        limit = offsets[start] + 131072
+        stop = max(start + 1, np.searchsorted(offsets, limit, side="right") - 1)
+        edges = np.repeat(np.arange(start, stop), counts[start:stop])
+        rows = first_row[edges] + np.arange(offsets[start], offsets[stop]) - offsets[edges]
+        ids = order[rows]
+        x_cross = (x1[edges] - x0[edges]) * (point_y[ids] - y0[edges]) / (y1[edges] - y0[edges] + 1e-15) + x0[edges]
+        hits = ids[point_x[ids] < x_cross]
+        inside ^= (np.bincount(hits, minlength=len(points)) % 2).astype(bool)
+        start = stop
     return inside
 
 

@@ -65,7 +65,7 @@ def main():
     def imports():
         modules = ("numpy", "scipy", "pyamg", "skimage", "networkx", "pyvista", "vtk",
                    "h5py", "imageio_ffmpeg", "maxflow", "PySide6", "pyqtgraph", "pyvistaqt",
-                   "matplotlib", "nnunetv2", "nibabel", "nrrd", "pydicom", "torch", "cupy",
+                   "matplotlib", "nnunetv2", "nibabel", "nrrd", "pydicom", "torch", "cupy", "tensorrt", "onnx",
                    "dicom2h5.converter", "pudipflow", "gustflow", "spatiotemporal_labeler.app",
                    "autoflow.api", "autoflow.ui.app", "autoflow.rendering.jobs")
         return {name: str(importlib.import_module(name).__file__) for name in modules}

@@ -19,7 +19,12 @@
   "smoothing_polyorder": 2,
   "inter_time": 10,
   "render": {
-    "plane_size_mm": 20.0,
+    "plane_size_mm": 12.0,
+    "outline_style": "ring",
+    "material": "glass",
+    "fit_lumen": false,
+    "show_inner_contour": false,
+    "inner_content": "material",
     "selected_only": false,
     "default": {
       "plane_color": "yellow",

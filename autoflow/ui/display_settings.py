@@ -56,6 +56,11 @@ def saved_display_defaults():
         return display_defaults()
 
 
+def shared_image_cmap(settings, content):
+    """The image palette shared by the three plane-review slices, per scalar field."""
+    return settings.get("images", {}).get(str(content), {}).get("cmap", settings.get("image", {}).get("cmap", "auto"))
+
+
 def view_display(settings, name=None, content=None):
     result = merge_display(display_defaults(), settings)
     if content is not None:

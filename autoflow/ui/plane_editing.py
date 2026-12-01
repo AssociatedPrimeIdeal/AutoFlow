@@ -188,6 +188,9 @@ class PlaneEditingMixin:
         viewer.roi_edit_tools.layout().addWidget(viewer.btn_reset_plane_roi, 0, 0, 1, 3)
         viewer.btn_apply_plane_roi.hide()
         viewer.btn_cancel_plane_roi.hide()
+        if viewer._maximized_view not in (None, "axial"):
+            viewer._toggle_maximized_view(viewer._maximized_view)
+        viewer.refresh(update_plane=False)
         viewer._contour_tool_changed()
         viewer._edit_boundary = viewer._current_edit_boundary()
         viewer._edit_boundary_ready = True

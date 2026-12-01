@@ -370,3 +370,95 @@ def test_ste_medium_irregular_phantom_exact_pressure_and_factor_reuse(monkeypatc
         np.testing.assert_allclose(actual['relative_pressure_array'][...,phase][support[...,phase]],
                                    truth[support[...,phase]], rtol=3e-4, atol=3e-5)
     assert len(factors) == 1 and factors[0][0] > 12000 and factors[0][1] > 1024*1024
+
+
+def test_dynamic_lumen_phantom_storage_flow_and_two_plane_pressure(tmp_path):
+    from autoflow.algorithms.analytic_phantoms import save_analytic_phantom
+    from autoflow.algorithms.data.h5_loader import load_h5_data
+    from autoflow.algorithms.dynamic_lumen_phantom import create_dynamic_lumen_phantom
+    from autoflow.algorithms.metrics.plane_derived import augment_plane_metrics_with_derived
+    from autoflow.algorithms.metrics.plane_pressure import compute_plane_pressure_difference
+    from autoflow.algorithms.metrics.planes import compute_plane_metrics
+    from autoflow.core.models import PlaneData
+
+    path = save_analytic_phantom(tmp_path/'dynamic-lumen.h5', create_dynamic_lumen_phantom())
+    case = load_h5_data(str(path))
+    with h5py.File(path) as source:
+        truth = {key: value[()] for key, value in source['truth'].items()}
+        np.testing.assert_array_equal(case.flow, source['flow'][()])
+        np.testing.assert_array_equal(case.segmentation, source['segmask'][()])
+    assert case.rr == 800 and case.flow.shape == (21, 21, 25, 20, 3)
+    mask = case.segmentation > 0
+    assert mask[..., 5].sum() > mask[..., 15].sum()
+    np.testing.assert_allclose(truth['radius_mm'][[5,15]], [5.8,4.2])
+    flow_a, flow_b = truth['plane_flowrate_ml_s']
+    np.testing.assert_allclose(flow_a - flow_b, truth['storage_rate_ml_s'], atol=1e-12)
+    planes = [PlaneData(center=center-case.origin, normal=np.array([0., 0., 1.]))
+              for center in truth['plane_centers_world_mm']]
+    metrics = compute_plane_metrics(case.flow, mask, case.resolution, case.origin, planes,
+                                    RR=case.rr, flow_spacing=case.resolution)
+
+    def relative_rms(measured, reference):
+        return np.linalg.norm(np.asarray(measured)-reference) / np.linalg.norm(reference)
+
+    for index, metric in enumerate(metrics):
+        assert relative_rms(metric['area_mm2'], truth['plane_area_mm2'][index]) < 0.05
+        assert relative_rms(metric['flowrate_mL_s'], truth['plane_flowrate_ml_s'][index]) < 0.015
+    measured_storage = np.subtract(metrics[0]['flowrate_mL_s'], metrics[1]['flowrate_mL_s'])
+    assert relative_rms(measured_storage, truth['storage_rate_ml_s']) < 0.05
+    pressure = compute_pressure_gradient_metrics(mask, case.flow, case.resolution, case.rr)
+    field, support = pressure['relative_pressure_array'], pressure['pressure_gradient_support_mask']
+    augmented, _ = augment_plane_metrics_with_derived(metrics, planes, mask, case.resolution, case.origin,
+        relative_pressure_array=field, pressure_gradient_support_mask=support, field_spacing=case.resolution)
+    comparison = compute_plane_pressure_difference(planes, augmented, mask, case.resolution, case.origin,
+                                                   field, support, field_spacing=case.resolution)
+    assert all(comparison['valid_t'])
+    assert relative_rms(comparison['pressure_difference_Pa_t'], truth['plane_pressure_difference_pa']) < 0.05
+
+    from autoflow.algorithms.metrics.pressure_pair_methods import compute_velocity_pressure_difference
+    data = dict(flow=case.flow, mask=mask, spacing=case.resolution, origin=case.origin,
+                field_spacing=case.resolution, branches=None, labels3=None, labels4=None)
+    for method in ('advective', 'bernoulli', 'virtual_work'):
+        direct = compute_velocity_pressure_difference(planes, data, method, 1060., 4., case.rr)
+        reverse = compute_velocity_pressure_difference(planes[::-1], data, method, 1060., 4., case.rr)
+        assert direct['valid_t'] == [True]*20
+        np.testing.assert_allclose(np.negative(direct['pressure_difference_Pa_t']),
+                                   reverse['pressure_difference_Pa_t'], atol=1e-5)
+        if method == 'virtual_work':
+            assert relative_rms(direct['pressure_difference_Pa_t'], truth['plane_pressure_difference_pa']) < .05
+
+
+def test_oblique_virtual_work_pressure_and_missing_cut():
+    from autoflow.algorithms.metrics.pressure_pair_methods import compute_velocity_pressure_difference
+    from autoflow.core.models import PlaneData
+    spacing = np.ones(3)
+    mask = np.zeros((19, 19, 23, 4), bool)
+    mask[3:16, 3:16, 1:22, :] = True
+    flow = np.zeros(mask.shape+(3,), np.float32)
+    flow[..., 2] = np.array([30., 40., 30., 20.])
+    # Parallel oblique cuts of the same straight duct have equal transverse centroids.
+    normal = np.array([.2, 0., 1.])
+    normal /= np.linalg.norm(normal)
+    planes = [PlaneData(np.array([9.,9.,z]), normal.copy()) for z in (6.,16.)]
+    data = dict(flow=flow, mask=mask, spacing=spacing, origin=np.zeros(3), field_spacing=spacing,
+                branches=None, labels3=None, labels4=None)
+    result = compute_velocity_pressure_difference(planes, data, 'virtual_work', 1060., 4., 800.)
+    np.testing.assert_allclose(result['pressure_difference_Pa_t'], [5.3,0.,-5.3,0.], atol=.03)
+    mask[:,:,9:12] = False
+    result = compute_velocity_pressure_difference(planes, data, 'virtual_work', 1060., 4., 800.)
+    assert result['pressure_difference_Pa_t'] == [None]*4
+
+
+def test_wls_pressure_velocity_uncertainty_and_sparse_support():
+    spacing = np.array([1., 1.5, 2.])
+    mask = np.ones((7, 8, 9, 4), bool)
+    flow = np.zeros(mask.shape+(3,), np.float32)
+    flow[..., 2] = np.array([30.,40.,30.,20.])
+    result = compute_pressure_gradient_metrics(mask, flow, spacing, rr=800., pressure_method='wls')
+    field = result['relative_pressure_array']
+    np.testing.assert_allclose(field[3,4,2]-field[3,4,6], [4.24,0.,-4.24,0.], atol=.001)
+    mask[:] = False
+    mask[2:5,2:5,2:5,0] = True
+    result = compute_pressure_gradient_metrics(mask, flow, spacing, rr=800., pressure_method='wls')
+    assert not result['pressure_gradient_support_mask'].any()
+    assert build_workspace(AutoFlowConfig(pressure_method='wls')).derived_params.pressure_method == 'wls'

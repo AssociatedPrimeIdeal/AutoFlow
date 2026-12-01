@@ -1,0 +1,504 @@
+{
+  "methods": {
+    "wss": [
+      {
+        "title": [
+          "确定壁面与向内法向",
+          "Locate the wall and its inward normal"
+        ],
+        "body": [
+          "每个心动期取原生分割中所有非背景体素的并集，用带物理间距的有符号距离场提取零等值面。默认先以最小体素的一半为高斯平滑尺度，再对网格做 200 次 Taubin 平滑。用壁面两侧的短探针检查法向朝向。界面里用于中心线的 1 mm 网格不参与壁面导数计算。Taubin 论文给出了表面平滑方法，200 次是 AutoFlow 的设置。",
+          "At each cardiac phase, AutoFlow forms the union of the non-background labels on the native segmentation grid and extracts the zero surface of a signed distance field in physical coordinates. By default it smooths the field at half the smallest voxel spacing and applies 200 Taubin iterations to the mesh. Short probes on both sides check the inward normal. The wall is independent of the 1 mm centerline grid. The iteration count is an AutoFlow setting."
+        ],
+        "refs": [
+          "taubin"
+        ]
+      },
+      {
+        "title": [
+          "沿壁面法向取速度样本",
+          "Sample velocity along the wall normal"
+        ],
+        "body": [
+          "对每个壁面顶点 x，沿向内单位法向 n 在 x+h n 和 x+2h n 对原始速度场做三线性插值。h 默认取三个采集方向中最小的速度体素间距。投影到壁面切平面后保留两个切向自由度。默认无滑移将壁面值 u₀ 设为零；关闭后也在 x 处插值。",
+          "At each vertex x, sample the measured velocity at x+h n and x+2h n by trilinear interpolation, where n is the inward unit normal. By default h is the smallest acquired velocity spacing. Project each velocity onto the tangent plane, retaining its direction. With no-slip enabled, set the wall value u₀ to zero. With no-slip disabled, interpolate u₀ at x as well."
+        ],
+        "formula": "uᵢ = v(x+i h n) − [v(x+i h n) · n] n"
+      },
+      {
+        "title": [
+          "从切向速度求剪切应力",
+          "Differentiate tangential velocity"
+        ],
+        "body": [
+          "默认二次拟合按分量求壁面的一侧导数，乘动力黏度 μ 得到带方向的 WSS 向量。线性模式只需要第一层探针。用 m/s、m 和 Pa·s 代入下式，结果为 Pa。标量颜色显示向量的模。Stalder 等给出了 MRI 矢量 WSS 的测量依据，论文使用 B 样条求导，AutoFlow 在等距探针上求导。",
+          "The default quadratic fit takes a one-sided derivative of each tangential component. The linear fit needs only the first inward probe. Multiplication by dynamic viscosity μ gives a signed vector. Use m/s, m and Pa·s in these equations to obtain Pa. The scalar color map shows the vector magnitude. Stalder et al. estimated vector WSS with B-spline derivatives. AutoFlow uses the equally spaced samples shown here."
+        ],
+        "formula": "τquad = μ (−3u₀ + 4u₁ − u₂)/(2h)\nτlinear = μ (u₁ − u₀)/h",
+        "refs": [
+          "stalder"
+        ]
+      },
+      {
+        "title": [
+          "手算一个壁面顶点",
+          "Work through one wall vertex"
+        ],
+        "body": [
+          "示意值：h = 2 mm，μ = 4 mPa·s，同一切向分量的三个速度为 0、0.10、0.18 m/s。用二次公式得到壁面剪切率 55 s⁻¹，该分量的应力为 0.22 Pa。回看实测图时同时检查管腔边界和有效点。若探针途中离开重建管腔或所需速度缺失，该壁点标为无效。有限空间分辨率与分割偏移都会影响近壁斜率。",
+          "For an illustrative h of 2 mm, μ of 4 mPa·s and collinear samples of 0, 0.10 and 0.18 m/s, the quadratic estimate gives a wall shear rate of 55 s⁻¹ and a stress component of 0.22 Pa. On a measured map, inspect lumen coverage and valid vertices together. A probe leaving the lumen at a tested position or missing a required velocity invalidates that vertex. Spatial resolution and wall placement affect the slope."
+        ],
+        "refs": [
+          "petersson"
+        ]
+      }
+    ],
+    "pressure": [
+      {
+        "title": [
+          "从速度场得到压力梯度",
+          "Obtain the pressure gradient from velocity"
+        ],
+        "body": [
+          "计算采用不可压缩牛顿流体的动量方程。第一项来自同一位置随时间的速度变化，第二项来自血流沿空间变化的速度场运动，第三项表示黏性扩散。AutoFlow 默认 ρ = 1060 kg/m³，μ = 4 mPa·s，启用对流项。速度从 cm/s 换算为 m/s，间距从 mm 换算为 m。导出梯度的三个分量与模均用 Pa/m，GUI 图例用 kPa/m。",
+          "AutoFlow uses momentum balance for an incompressible Newtonian fluid. Local acceleration measures velocity change at a fixed location. Convective acceleration measures change along the direction of motion. The Laplacian accounts for viscous diffusion. Defaults are ρ = 1060 kg/m³ and μ = 4 mPa·s, with convection enabled. Convert cm/s to m/s and mm to m. The exported vector and magnitude use Pa/m. The GUI rescales PG to kPa/m."
+        ],
+        "formula": "g = ∇p = −ρ [∂v/∂t + (v · ∇)v] + μ ∇²v"
+      },
+      {
+        "title": [
+          "时空差分与有效区域",
+          "Check the derivative stencil"
+        ],
+        "body": [
+          "N 个均匀心动期的间隔 Δt = RR/(1000 N) 秒，RR 以 ms 输入。时间导数用前后两期的中心差分，首末期循环相接；单期按稳态处理。每个空间方向用该轴实际间距做中心差分和二阶差分。中心、六个空间邻点及中心位置前后两期的速度必须有限且有分割支持。额外腐蚀与平滑默认均为零。缺失区域应结合支持掩膜阅读。",
+          "For N equally spaced phases, Δt = RR/(1000 N) seconds when RR is supplied in ms. Central time differences wrap across the cardiac-cycle boundary. A single frame is treated as steady. Spatial first and second differences use the physical spacing of each axis. The center, its six spatial neighbors and its two temporal neighbors must carry finite velocity inside the segmentation. Additional erosion and smoothing default to zero. Inspect the support mask alongside the map."
+        ],
+        "formula": "∂v/∂t ≈ (vₜ₊₁ − vₜ₋₁)/(2Δt)"
+      },
+      {
+        "title": [
+          "由梯度重建相对压力",
+          "Reconstruct relative pressure"
+        ],
+        "body": [
+          "默认 PPE 在每对共享体素面的有效体素 i、j 之间取对应轴向梯度的均值。选择各点压力，使相邻压力差除以间距与面梯度的平方误差总和最小。每个六连通区域分别固定一个压力零点。Ebbers 与 Farnebäck 研究了在血管区域内求解压力泊松方程，下面是 AutoFlow 的笛卡尔体素离散。",
+          "The default pressure Poisson estimator (PPE) averages the axial gradient of each pair of valid face neighbors i and j. It solves for pressures whose face differences per unit distance best fit those averages, anchoring one pressure to zero per six-connected component. Ebbers and Farnebäck studied pressure Poisson reconstruction on the vessel domain. The face objective below describes AutoFlow’s Cartesian implementation."
+        ],
+        "formula": "minₚ Σfaces [(pⱼ−pᵢ)/h − (gᵢ,axis+gⱼ,axis)/2]²",
+        "refs": [
+          "ebbers"
+        ]
+      },
+      {
+        "title": [
+          "STE 的压力与辅助速度",
+          "How the Stokes estimator works"
+        ],
+        "body": [
+          "另一选项 STE 在交错网格上联合求解相对压力和无散辅助速度。压力位于体素中心，辅助速度分量位于体素面，在支持域边界设零。辅助速度是重建时使用的未知量，与输入的 MRI 血流速度分开。Švihlová 等给出 Stokes 估计的理论依据，Nolte 等评估了主动脉中的相对压力估计及其对测量条件的敏感性。",
+          "The Stokes estimator (STE) solves jointly for relative pressure and a divergence-free auxiliary velocity on a staggered grid. Pressure is cell-centered. Auxiliary velocity components live on faces and vanish on the support boundary. This auxiliary field is a reconstruction unknown separate from the measured blood velocity. Švihlová et al. derived the Stokes formulation. Nolte et al. evaluated relative pressure estimators in aortic flow."
+        ],
+        "refs": [
+          "svihlova",
+          "nolte"
+        ]
+      },
+      {
+        "title": [
+          "两切面压差的符号与单位",
+          "Read a two-plane pressure difference"
+        ],
+        "body": [
+          "每一期在有效切面样本上按面积加权求平均压力，再用先选切面的均值减去后选切面的均值。示例：同一参考域内，A、B 面均压分别为 350 和 150 Pa，先选 A 得 +200 Pa，约 +1.50 mmHg。交换选择顺序会翻转符号。若两面有效样本跨越不同参考域，该期显示缺失。梯度模丢失了方向，不能直接乘中心线长度得到上述压差。",
+          "At each phase, average pressure over valid samples on each plane using area weights. Subtract the last-selected plane’s mean from the first. For example, means of 350 and 150 Pa in one connected component give +200 Pa, about +1.50 mmHg, when A is selected first. Reversing the selection reverses the sign. A phase with mixed or disconnected pressure references is unavailable. Gradient magnitude alone omits the direction needed to infer a signed pressure drop."
+        ],
+        "formula": "ΔpAB = ⟨p⟩A − ⟨p⟩B     ·     1 mmHg ≈ 133.322 Pa"
+      }
+    ],
+    "input": [
+      {
+        "title": [
+          "先核对标定",
+          "Check calibration first"
+        ],
+        "body": [
+          "同一份速度数据会同时进入通量积分、空间求导和时延拟合。体素间距错误会改变切面面积与壁面采样距离；分量符号错误会改变通过切面的正向速度；RR 错误会改变每搏积分和压力梯度中的时间导数。先在已知解剖方向上检查速度，再进行派生测量。",
+          "The same velocity field feeds flux integration, spatial derivatives and transit-time fitting. A spacing error changes both plane areas and wall probe distances. A sign error changes projected velocity. An RR error changes beat volumes and the temporal pressure term. Check velocity against a known anatomical direction before deriving measurements."
+        ],
+        "refs": [
+          "consensus"
+        ]
+      }
+    ],
+    "segment": [
+      {
+        "title": [
+          "从标签到测量边界",
+          "From labels to measurement boundaries"
+        ],
+        "body": [
+          "分割来源可以是 H5 内嵌、外部导入或模型生成。核对掩膜与速度的空间配准，再滚动心动期检查边界。切面面积依赖分割与切面的交集，WSS 使用原生分割壁面，而骨架还要经过时间投票和拓扑处理。nnU-Net 论文说明自动分割框架，具体血管标签和权重由部署模型决定。",
+          "An embedded label map, an imported mask or a model prediction can define the lumen. Check registration against velocity and inspect the boundary through the cycle. The mask intersects the measurement plane for area, defines the native wall for WSS and feeds temporal voting for skeleton generation. The nnU-Net paper describes the framework. The deployed checkpoint determines the vessel labels it predicts."
+        ],
+        "refs": [
+          "nnunet"
+        ]
+      }
+    ],
+    "bgc": [
+      {
+        "title": [
+          "为什么要剔除稳定流动的体素",
+          "Why steady-flow outliers matter"
+        ],
+        "body": [
+          "静止组织的相位可用来估计背景偏移，但时间上变化很小的血流也可能进入候选集合。WRLS 拟合平滑空间场，ARTO 根据拟合残差的混合分布剔除离群点，再用保留的体素重拟合。复核时同时看静止组织残差和血管内部速度，避免把真实稳定流动拟合进校正场。",
+          "Static tissue provides a reference for phase offset, but nearly steady blood flow can enter the candidate set. WRLS fits a smooth spatial field. ARTO uses a mixture model of the fit residuals to reject outliers before refitting. Review residuals in static tissue and the corrected velocity inside vessels. The source describes WRLS with ARTO."
+        ],
+        "refs": [
+          "arto"
+        ]
+      }
+    ],
+    "unwrap": [
+      {
+        "title": [
+          "相位折返与双 VENC",
+          "Phase wraps and dual-VENC synthesis"
+        ],
+        "body": [
+          "LAP4D 利用三个空间维度及相邻心动期的信息处理折叠相位。双 VENC 合成是另一项可选计算：用高 VENC 与低 VENC 的速度差判定低 VENC 应加的修正量，可选 0、±2VENC低、±4VENC低。检查改动区域、血管边缘和收缩期峰值。单 VENC 主动脉示例仅演示通用流程。",
+          "LAP4D uses three spatial dimensions and the cardiac time axis to recover wrapped phase. Dual-VENC synthesis is a separate optional step. High- versus low-VENC velocity differences determine whether to add 0, ±2 VENC_low or ±4 VENC_low to the low-VENC measurement. Inspect changed voxels, vessel borders and systolic peaks. The LAP4D reference applies specifically to that unwrapping backend."
+        ],
+        "refs": [
+          "lap4d"
+        ]
+      }
+    ],
+    "noise": [
+      {
+        "title": [
+          "辨认掩膜和血管信号",
+          "Distinguish display support from vessel signal"
+        ],
+        "body": [
+          "速度模由三方向速度平方和开根号得到，逐期与幅度相乘得到 PC-MRA。幅度或速度很低时，血管都可能显得暗。时间筛选以平均幅度和速度模的时间标准差构建显示掩膜。关闭噪声叠加并对照幅度、速度和分割，可判断暗区来自低信号还是显示筛选。Bock 等描述了幅度加权和噪声筛选的思路。",
+          "Compute speed from all three velocity components and multiply it by magnitude per phase. Low magnitude or low speed can dim the angiogram. Temporal screening uses the time-mean magnitude and temporal standard deviation of speed to form display support. Toggle the noise overlay and compare magnitude, velocity and labels to identify why a region appears dark. Bock et al. describe magnitude weighting and noise masking."
+        ],
+        "formula": "PC-MRA(t) = M(t) √(vₓ² + vᵧ² + v_z²)",
+        "refs": [
+          "bock"
+        ]
+      }
+    ],
+    "skeleton": [
+      {
+        "title": [
+          "从细化到血管路径",
+          "From thinning to vessel paths"
+        ],
+        "body": [
+          "Lee 三维细化把二值管腔逐步缩到骨架。AutoFlow 再构建邻接图，把骨架上分叉点之间的样本排序成路径。流向筛选沿路径投影速度，评估血流是否支持该连接。发现分叉消失时，依次对照原分割、骨架与清理后的图，确定分支在哪一步丢失。",
+          "Lee’s 3D thinning reduces a binary lumen to a skeleton. AutoFlow then builds a neighborhood graph and orders the samples between junctions into paths. Its flow-based cleanup projects measured velocities along each candidate connection. If a branch disappears, compare the labeled lumen, skeleton and cleaned graph in sequence to identify the responsible step."
+        ],
+        "refs": [
+          "lee"
+        ]
+      }
+    ],
+    "smooth": [
+      {
+        "title": [
+          "弯曲处的拟合范围",
+          "Fit near a bend"
+        ],
+        "body": [
+          "按弧长重采样后，默认算法用局部管腔半径确定拟合范围。弯曲血管的切向随后决定切面方向。与原路径叠加时，同时检查曲线是否越过内侧壁以及分叉位置是否固定。可选 Savitzky–Golay 方法在滑动窗口中对坐标做局部多项式拟合，该文献适用于此选项。",
+          "The default fit uses local lumen radius to choose its neighborhood after arc-length resampling. The resulting tangent controls plane orientation. Overlay the original path to check both the inner wall of a bend and fixed junctions. The optional Savitzky–Golay method fits local polynomials to coordinates over a moving window."
+        ],
+        "refs": [
+          "savgol"
+        ]
+      }
+    ],
+    "placement": [
+      {
+        "title": [
+          "从沿程位置到切面",
+          "From path position to plane geometry"
+        ],
+        "body": [
+          "路径上指定的弧长或相对位置给出中心点，局部切向给出单位法向。对弯曲主动脉，同样的两切面直线距离可对应不同沿程间距。复核时先看两面是否位于目标分支，再检查法向与局部血管轴及轮廓的关系。",
+          "Arc length or a relative path position supplies the plane center. The local tangent supplies the unit normal. In a curved aorta, a straight-line separation and the corresponding along-vessel distance can differ. Check the branch first, then inspect the relationship between the normal, local vessel axis and contour."
+        ]
+      }
+    ],
+    "flow": [
+      {
+        "title": [
+          "斜切面的面积和通量",
+          "Area and flux on an oblique plane"
+        ],
+        "body": [
+          "每个相交体素贡献其与平面的相交多边形面积 Aᵢ，单位可由 mm² 换成 cm²。速度投影到正向单位法向 n 后按面积加权相加。示例：2 cm² 截面上均匀正向速度为 50 cm/s，则瞬时流量为 100 mL/s。它在一个心动周期上的时间积分才是每搏净体积。翻转法向会翻转有符号流量。",
+          "Each intersected voxel contributes its physical intersection area Aᵢ. Convert mm² to cm², project velocity onto the positive unit normal n, and sum the area-weighted projections. Uniform forward velocity of 50 cm/s through 2 cm² gives 100 mL/s at that instant. Integrating signed flow over the cycle gives net volume per beat. Reversing the normal reverses signed flux."
+        ],
+        "formula": "Q(t) = Σᵢ [vᵢ(t) · n] Aᵢ     ·     Vnet = ∫cycle Q(t) dt",
+        "refs": [
+          "consensus"
+        ]
+      }
+    ],
+    "tke": [
+      {
+        "title": [
+          "从复数信号衰减到速度离散度",
+          "From signal attenuation to velocity dispersion"
+        ],
+        "body": [
+          "兼容复数 H5 提供参考通道和三个速度编码通道。各方向用参考与编码幅度之比估计体素内速度标准差 σ；比值下限取 1。VENC 决定编码灵敏度 kᵥ。将 σ 换成 m/s 后，用三个方差之和乘以 ρ/2 得到 J/m³。只有普通速度而无可用 σ 或输入 TKE 时，该项不可用。",
+          "Compatible complex H5 inputs contain a reference and three directional encodes. For each direction the loader estimates intravoxel velocity dispersion from the reference-to-encoded magnitude ratio, floored at one. VENC determines the encoding sensitivity kᵥ. Convert σ to m/s and multiply the summed variances by ρ/2 for J/m³. Quantification requires supported dispersion data or supplied TKE."
+        ],
+        "formula": "kᵥ = π/VENC     ·     σ = √[2 ln(max(1, |Sref|/|Senc|))]/kᵥ",
+        "refs": [
+          "tke"
+        ]
+      }
+    ],
+    "vortex": [
+      {
+        "title": [
+          "从速度梯度辨认旋转",
+          "Identify rotation from the velocity gradient"
+        ],
+        "body": [
+          "旋度衡量局部转动，剪切流也可有非零旋度。Q 为正表示旋转张量的范数大于应变张量。λci 取速度梯度复特征值虚部的绝对值，表征局部旋绕速率。三者应结合有支持的空间导数和相应单位阅读，改变色阶只改变显示。Zhou 等阐述了用复特征值辨认旋绕的依据。",
+          "Vorticity measures local rotation and can be nonzero in shear flow. Positive Q means rotation exceeds strain by the tensor-norm criterion. Swirling strength λci is the absolute imaginary part of a complex velocity-gradient eigenvalue and describes a local swirling rate. Interpret each field on valid derivative support with its own units. Zhou et al. give the eigenvalue basis for swirling strength."
+        ],
+        "formula": "S = (A+Aᵀ)/2     ·     Ω = (A−Aᵀ)/2     ·     Aᵢⱼ = ∂vᵢ/∂xⱼ",
+        "refs": [
+          "zhou"
+        ]
+      }
+    ],
+    "pwv": [
+      {
+        "title": [
+          "读传播距离与时间斜率",
+          "Interpret the distance–time fit"
+        ],
+        "body": [
+          "各切面先提取同一种波形，再用波足或互相关估计到达时间。沿程距离用 m、时间用 s 时，时间对距离拟合直线的斜率单位为 s/m，倒数即 m/s。示例：传播 0.20 m 延迟 0.040 s，速度为 5 m/s。若时延接近原始采样间隔，需结合拟合残差和有效切面数阅读。Wentland 等综述了 MRI 渡越时间测量。",
+          "Extract the same waveform type at each plane, then use wave feet or cross-correlation to estimate arrival time. In a fit of time in seconds against distance in meters, the slope has units of s/m. Its reciprocal gives m/s. For example, 0.20 m in 0.040 s corresponds to 5 m/s. Compare fitted delay with the acquired phase spacing, fit residuals and valid-plane count. Wentland et al. review MRI transit-time methods."
+        ],
+        "formula": "t(s) = t₀ + s/PWV",
+        "refs": [
+          "pwv"
+        ]
+      }
+    ],
+    "stream": [
+      {
+        "title": [
+          "固定一期追踪流向",
+          "Trace flow at a fixed phase"
+        ],
+        "body": [
+          "在选定的心动期和种子区域内，沿局部速度方向积分。加密种子会增加轨迹数，减小积分步长会提高单条轨迹的采样密度。二维切片流线使用平面内速度，三维投影则把切片附近的三维轨迹投影到平面，两种叠加可能呈现不同的方向。",
+          "At a fixed cardiac phase, the tracer follows the local velocity from seeds in the selected domain. Denser seeding increases trajectory count. A smaller integration step samples each trajectory more closely. The 2D slice tracer uses in-plane velocity. The 3D projection overlay instead projects nearby segments of spatial tracks, so the two overlays can show different patterns."
+        ]
+      }
+    ],
+    "particles": [
+      {
+        "title": [
+          "跨心动期推进粒子",
+          "Advance particles through the cycle"
+        ],
+        "body": [
+          "同一粒子在 t 与 t+Δt 之间会经过不同位置，也会遇到不同时刻的速度。RK4 在每个时间步内多次插值得到速度并更新位置。时间插值按周期跨越最后一帧到第一帧。连续播种与单批播种对应不同释放时刻，改变拖尾长度只改变显示的轨迹区段。",
+          "A particle experiences changing position and changing velocity over a time step. RK4 samples the interpolated vector field several times per step before updating position. Time interpolation wraps from the last acquired frame to the first. Continuous and single-batch seeding define different release times. Trail duration sets the portion of each trajectory drawn on screen."
+        ]
+      }
+    ],
+    "dicom": [
+      {
+        "title": [
+          "核对速度的方向和量纲",
+          "Check the direction and scale"
+        ],
+        "body": [
+          "把同一心动期的幅度系列与速度系列配对后，检查 LR、AP、FH 三个分量和各自的 VENC。切面流量带符号。如果对应系列指向相反，即使速度模图看起来合理，沿法向的流量仍可能反向。",
+          "After matching magnitude and velocity series by cardiac phase, inspect LR, AP and FH components and their respective VENC values. A channel sign error can reverse signed plane flow while leaving a speed-magnitude image visually plausible."
+        ]
+      }
+    ],
+    "workspace": [
+      {
+        "title": [
+          "如何确认重算范围",
+          "Read the recomputation plan"
+        ],
+        "body": [
+          "工作区串联输入、分割、几何和分期测量。改动切面中心或法向后，该面原有的 ROI 与测量要按新几何复核。重跑前打开阶段计划，找出依赖发生变化的步骤，然后在测量面板核对结果是否已更新。",
+          "The workspace connects inputs, segmentation, geometry and phase-resolved measurements. Moving a plane center or changing its normal changes where its ROI and velocity are sampled. Inspect the stage plan for affected dependencies and check that the measurements update for that plane."
+        ]
+      }
+    ],
+    "edit": [
+      {
+        "title": [
+          "逐期检查轮廓传播",
+          "Verify propagated contours"
+        ],
+        "body": [
+          "先在基准期沿血管边缘修正轮廓，再决定把同一多边形复制到其他期，还是用幅度信息跟踪运动。两种操作在搏动或位移明显的血管上会得到不同的逐期面积。复核面积变化时，先回到异常期的切片，检查轮廓是否包含邻近血管。",
+          "Correct a reference-phase boundary before choosing between copying a polygon to other phases and tracking motion in magnitude images. These operations can give different phase areas in a moving or pulsating vessel. When area changes abruptly, inspect the original phase and check for inclusion of an adjacent vessel."
+        ]
+      }
+    ],
+    "display": [
+      {
+        "title": [
+          "理解调窗读数",
+          "Interpret the window readout"
+        ],
+        "body": [
+          "窗宽 WW 与窗位 WL 给出灰阶区间的宽度和中心。缩小 WW 能突出该范围内较小的信号差，但也会使更多像素达到黑或白。比较同层调窗时固定层号和心动期，比较相邻层时固定窗宽窗位。",
+          "Window width (WW) gives the width of the grayscale interval and window level (WL) its midpoint. Narrowing WW makes small differences inside that range more visible and clips more pixels to black or white. Hold slice and phase fixed to compare windowing. Hold WW and WL fixed to compare slices."
+        ],
+        "formula": "low = WL − WW/2     ·     high = WL + WW/2"
+      }
+    ],
+    "reports": [
+      {
+        "title": [
+          "读出一条测量的来源",
+          "Trace a measurement back to its source"
+        ],
+        "body": [
+          "从报告中的切面名称和期相返回对应测量，沿切面法向核对速度正负，再核对该期轮廓覆盖的截面。若 QC 标记了一段路径，可用三维视图检查它与测量面的空间关系。",
+          "Use the plane name and cardiac phase in the report to locate the corresponding measurement. Check the sign convention against its normal and inspect the area enclosed by the phase contour. For a flagged path, use the 3D view to locate it relative to the measured cut."
+        ]
+      }
+    ],
+    "quality": [
+      {
+        "title": [
+          "区分缺失值与测量零值",
+          "Distinguish a missing value from a measured zero"
+        ],
+        "body": [
+          "解读 QC 时先查看该项是否运行，以及它的输入、期相和有效区域。有效切面上的零净流量可以来自方向相反的流量抵消。完全缺少有效支持则不能给出数值。检查相关切面和上下游路径有助于定位流量不一致的来源。",
+          "Check whether the QC item ran and which input, phase and support it evaluated. A supported plane can have zero net flow through cancellation of opposing contributions. An empty support provides no measurement. Inspect the plane and its upstream and downstream branches when investigating flow inconsistency."
+        ],
+        "refs": [
+          "consensus"
+        ]
+      }
+    ],
+    "videos": [
+      {
+        "title": [
+          "帧率与采集期相",
+          "Distinguish playback frames from acquired phases"
+        ],
+        "body": [
+          "帧率控制播放时间，心动期来自采集。转台视频还改变相机角度。比较两个期相的血流或颜色时，尽量固定相机和色阶，并核对屏幕所示期相；提高导出帧率不会增加实际采样的心动期。",
+          "Frame rate controls playback time, while cardiac phases come from acquisition. An orbit also changes the camera angle. When comparing flow across phases, hold the camera and color range fixed and check the displayed phase. Increasing export frame rate adds no acquired cardiac samples."
+        ]
+      }
+    ],
+    "interfaces": [
+      {
+        "title": [
+          "确认实际生效的数值",
+          "Verify the effective settings"
+        ],
+        "body": [
+          "复现测量时要保存输入标定、选用的模块配置和显式覆盖值。尤其注意 RR 的 ms、速度的 cm/s、几何的 mm 与各输出的显示单位。对照结果文件中的参数再比较图像，可以避免把不同标定或单位当成算法差异。",
+          "To reproduce a measurement, retain input calibration, module settings and explicit overrides. Track RR in ms, velocity in cm/s, geometry in mm and the display units of derived fields. Compare recorded parameters before attributing differences between maps to the algorithm."
+        ]
+      }
+    ],
+    "phantoms": [
+      {
+        "title": [
+          "把误差定位到采样或估计",
+          "Locate sampling and estimation errors"
+        ],
+        "body": [
+          "先在同一离散网格上比较截面积、速度投影和流量，再看 WSS 或 PG 等导数量。斜切椭圆会检验面积权重和法向，窄管会检验壁面探针支持。同一连续解在粗、细网格上有不同的离散参考，比较时保留各自的体素间距。",
+          "Compare area, projected velocity and flux on the same sampled grid before interpreting derivative metrics such as WSS or PG. An oblique ellipse exercises area weighting and plane orientation. A narrow tube tests wall-probe support. Retain each grid’s spacing when comparing its discrete reference with the underlying continuous solution."
+        ]
+      }
+    ]
+  },
+  "citations": {
+    "stalder": [
+      "Stalder et al. (2008)",
+      "https://doi.org/10.1002/mrm.21778"
+    ],
+    "taubin": [
+      "Taubin (1995)",
+      "https://doi.org/10.1145/218380.218473"
+    ],
+    "petersson": [
+      "Petersson et al. (2012)",
+      "https://doi.org/10.1002/jmri.23610"
+    ],
+    "ebbers": [
+      "Ebbers & Farnebäck (2009)",
+      "https://doi.org/10.1002/jmri.21775"
+    ],
+    "svihlova": [
+      "Švihlová et al. (2016)",
+      "https://doi.org/10.1016/j.ijengsci.2015.11.002"
+    ],
+    "nolte": [
+      "Nolte et al. (2021)",
+      "https://doi.org/10.1016/j.media.2021.102195"
+    ],
+    "nnunet": [
+      "Isensee et al. (2021)",
+      "https://doi.org/10.1038/s41592-020-01008-z"
+    ],
+    "arto": [
+      "Pruitt et al. (2019)",
+      "https://doi.org/10.1002/mrm.27572"
+    ],
+    "lap4d": [
+      "Loecher et al. (2016)",
+      "https://doi.org/10.1002/jmri.25045"
+    ],
+    "bock": [
+      "Bock et al. (ISMRM 2007, 3138)",
+      "https://cds.ismrm.org/protected/07MProceedings/PDFfiles/03138.pdf"
+    ],
+    "lee": [
+      "Lee et al. (1994)",
+      "https://doi.org/10.1006/cgip.1994.1042"
+    ],
+    "savgol": [
+      "Savitzky & Golay (1964)",
+      "https://doi.org/10.1021/ac60214a047"
+    ],
+    "tke": [
+      "Dyverfeldt et al. (2006)",
+      "https://doi.org/10.1002/mrm.21022"
+    ],
+    "zhou": [
+      "Zhou et al. (1999)",
+      "https://doi.org/10.1017/S002211209900467X"
+    ],
+    "pwv": [
+      "Wentland et al. (2014)",
+      "https://doi.org/10.3978/j.issn.2223-3652.2014.03.04"
+    ],
+    "consensus": [
+      "Bissell et al. (2023)",
+      "https://doi.org/10.1186/s12968-023-00942-z"
+    ]
+  }
+}

@@ -180,6 +180,8 @@ def save_analytic_phantom(path, data):
             handle.create_dataset(key, data=data[source], compression='gzip', compression_opts=4)
         for key in ('resolution', 'origin', 'rr', 'venc'):
             handle[key] = data[key]
+        if data.get('phase_corrected'):
+            handle['PhaseCorrected'] = True
         handle['SpatialOrder'] = np.array(['LR', 'AP', 'FH'], dtype='S4')
         handle['VENCOrder'] = np.array(['LR', 'AP', 'FH'], dtype='S4')
         handle.attrs['autoflow_internal_spatial_order'] = 'XYZ'

@@ -12,7 +12,8 @@
   "seed_count": 1000,
   "grid_spacing_mm": 0.0,
   "integration_step_mm": null,
-  "display_style": "lines",
+  "display_style": "voxel_tubes",
+  "tube_diameter_voxels": 0.10,
   "display_min_speed_cm_s": 0.0,
   "render": {
     "cmap": "jet",

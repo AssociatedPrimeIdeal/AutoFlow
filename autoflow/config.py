@@ -175,7 +175,12 @@ DEFAULT_PLANE_LABEL_CFG = {
 }
 
 DEFAULT_PLANE_RENDER_CFG = {
-    "plane_size_mm": 20.0,
+    "plane_size_mm": 12.0,
+    "outline_style": "ring",
+    "material": "glass",
+    "fit_lumen": False,
+    "show_inner_contour": False,
+    "inner_content": "material",
     "selected_only": False,
     "default": {
         "plane_color": "yellow",
@@ -447,7 +452,8 @@ DEFAULT_CONFIG_BUNDLE: Dict[str, Dict[str, Any]] = {
         "seed_count": 1000,
         "grid_spacing_mm": 0.0,
         "integration_step_mm": None,
-        "display_style": "lines",
+        "display_style": "voxel_tubes",
+        "tube_diameter_voxels": .10,
         "display_min_speed_cm_s": 0.0,
         "render": {
             **copy.deepcopy(DEFAULT_METRIC_RENDER_STYLES["streamlines"]),
@@ -465,15 +471,17 @@ DEFAULT_CONFIG_BUNDLE: Dict[str, Dict[str, Any]] = {
         "rng_seed": 0,
         "tube_radius": 0.25,
         "color": "deepskyblue",
-        "color_mode": "per_plane",
+        "color_mode": "uniform",
         "temporal_cache_mb": 512.0,
         "seed_region": "segmentation",
         "seed_distribution": "uniform",
-        "grid_spacing_mm": 1.0,
+        "grid_spacing_mm": .8,
         "integration_step_mm": None,
         "display_style": "trails",
         "display_min_speed_cm_s": 0.0,
         "trail_duration_ms": 100.0,
+        "trail_length_mm": 0.0,
+        "visible_seed_fraction": .10,
     },
     "derived": {
     },
@@ -844,17 +852,17 @@ def _pathline_model_payload(config_bundle: Dict[str, Dict[str, Any]]) -> Dict[st
         "pathline_rng_seed": pick("rng_seed", "pathline_rng_seed", 0),
         "pathline_tube_radius": pick("tube_radius", "pathline_tube_radius", 0.25),
         "pathline_color": pick("color", "pathline_color", "deepskyblue"),
-        "pathline_color_mode": pick("color_mode", "pathline_color_mode", "random_per_plane"),
+        "pathline_color_mode": pick("color_mode", "pathline_color_mode", "uniform"),
         "pathline_temporal_cache_mb": pick("temporal_cache_mb", "pathline_temporal_cache_mb", 512.0),
         "pathline_seed_region": pick("seed_region", "pathline_seed_region", "segmentation"),
         "pathline_seed_distribution": pick("seed_distribution", "pathline_seed_distribution", "uniform"),
-        "pathline_grid_spacing_mm": pick("grid_spacing_mm", "pathline_grid_spacing_mm", 1.0),
+        "pathline_grid_spacing_mm": pick("grid_spacing_mm", "pathline_grid_spacing_mm", .8),
         "pathline_integration_step_mm": pick("integration_step_mm", "pathline_integration_step_mm", None),
         "pathline_display_style": pick("display_style", "pathline_display_style", "trails"),
         "pathline_display_min_speed_cm_s": pick("display_min_speed_cm_s", "pathline_display_min_speed_cm_s", 0.0),
-        "pathline_trail_duration_ms": pick("trail_duration_ms", "pathline_trail_duration_ms", 50.0),
-        "pathline_trail_length_mm": pick('trail_length_mm', 'pathline_trail_length_mm', 16.0),
-        "pathline_visible_seed_fraction": pick('visible_seed_fraction', 'pathline_visible_seed_fraction', .05),
+        "pathline_trail_duration_ms": pick("trail_duration_ms", "pathline_trail_duration_ms", 100.0),
+        "pathline_trail_length_mm": pick('trail_length_mm', 'pathline_trail_length_mm', 0.0),
+        "pathline_visible_seed_fraction": pick('visible_seed_fraction', 'pathline_visible_seed_fraction', .10),
         "pathline_head_style": pick('head_style', 'pathline_head_style', 'dot'),
         "pathline_arrow_length_mm": pick('arrow_length_mm', 'pathline_arrow_length_mm', 3.0),
     }
@@ -881,15 +889,44 @@ def _feature_render_cfg(module_cfg: Dict[str, Any]) -> Dict[str, Any]:
     return dict(render_cfg) if isinstance(render_cfg, dict) else {}
 
 
+def migrate_plane_material(cfg):
+    """Translate the retired amber material and fill in saved display settings."""
+    if cfg.get("material") == "lumen":
+        cfg["material"] = "glass"
+    if cfg.get("inner_content") == "amber":
+        cfg["inner_content"] = "outline"
+
+
 def _plane_render_cfg(render_cfg: Dict[str, Any]) -> Dict[str, Any]:
     resolved = copy.deepcopy(DEFAULT_PLANE_RENDER_CFG)
-    cfg = render_cfg if isinstance(render_cfg, dict) else {}
+    cfg = dict(render_cfg) if isinstance(render_cfg, dict) else {}
+    migrate_plane_material(cfg)
     size_mm = float(cfg.get("plane_size_mm", resolved["plane_size_mm"]))
     if not math.isfinite(size_mm) or not 1.0 <= size_mm <= 200.0:
         raise ValueError("planes.render.plane_size_mm must be between 1 and 200 mm")
     selected_only = cfg.get("selected_only", resolved["selected_only"])
     if not isinstance(selected_only, bool):
         raise ValueError("planes.render.selected_only must be a boolean")
+    style = cfg.get("outline_style", resolved["outline_style"])
+    if style not in ("ring", "diamond", "square"):
+        raise ValueError("planes.render.outline_style must be ring, diamond or square")
+    material = cfg.get("material", "glass")
+    if material not in ("glass", "magnitude", "speed"):
+        raise ValueError("Unknown plane material")
+    fit = cfg.get("fit_lumen", resolved["fit_lumen"])
+    if not isinstance(fit, bool):
+        raise ValueError("planes.render.fit_lumen must be a boolean")
+    show_inner = cfg.get("show_inner_contour", False)
+    if not isinstance(show_inner, bool):
+        raise ValueError("planes.render.show_inner_contour must be a boolean")
+    content = cfg.get("inner_content", "material")
+    if not ((type(content) is int and 0 <= content <= 27) or content in ("material", "outline")):
+        raise ValueError("Unknown planes.render.inner_content")
+    resolved["inner_content"] = content
+    resolved["show_inner_contour"] = show_inner
+    resolved["fit_lumen"] = fit
+    resolved["material"] = material
+    resolved["outline_style"] = style
     resolved["plane_size_mm"] = size_mm
     resolved["selected_only"] = selected_only
     default_cfg = cfg.get("default", {}) if isinstance(cfg.get("default"), dict) else {}
@@ -1220,7 +1257,7 @@ def bundle_to_autoflow_kwargs(config_bundle: Dict[str, Dict[str, Any]]) -> Dict[
         "pathline_rng_seed": int(pathline_cfg["pathline_rng_seed"]),
         "pathline_tube_radius": float(pathline_cfg["pathline_tube_radius"]),
         "pathline_color": str(pathline_cfg["pathline_color"] or "deepskyblue"),
-        "pathline_color_mode": (str(pathline_cfg["pathline_color_mode"] or "random_per_plane").strip().lower() if str(pathline_cfg["pathline_color_mode"] or "random_per_plane").strip().lower() in {"uniform", "per_plane", "random_per_plane", "per_group", "velocity", "age"} else "random_per_plane"),
+        "pathline_color_mode": (str(pathline_cfg["pathline_color_mode"] or "uniform").strip().lower() if str(pathline_cfg["pathline_color_mode"] or "uniform").strip().lower() in {"uniform", "per_plane", "random_per_plane", "per_group", "velocity", "age", "lifetime", "direction"} else "uniform"),
         "pathline_temporal_cache_mb": max(0.0, float(pathline_cfg["pathline_temporal_cache_mb"])),
         "pressure_method": str(derived_cfg.get("pressure_method", "ppe") or "ppe"),
         "force_recompute_seg": bool(config_bundle.get("segmentation", {}).get("force_recompute_auto_cache", False)),
@@ -1229,6 +1266,7 @@ def bundle_to_autoflow_kwargs(config_bundle: Dict[str, Dict[str, Any]]) -> Dict[
         "autoseg_model": str(config_bundle.get("segmentation", {}).get("auto_model", "") or ""),
         "autoseg_checkpoint": str(config_bundle.get("segmentation", {}).get("auto_checkpoint", "auto") or "auto"),
         "autoseg_folds": str(config_bundle.get("segmentation", {}).get("auto_folds", "single") or "single"),
+        "joint_inference_engine": config_bundle.get("segmentation", {}).get("joint_inference_engine", "tensorrt-fp16"),
         "autoseg_device": str(config_bundle.get("segmentation", {}).get("auto_device", "auto") or "auto"),
         "autoseg_prediction_mode": str(config_bundle.get('segmentation', {}).get('auto_prediction_mode', 'all')),
         "autoseg_gpu_memory_limit_gb": float(config_bundle.get("segmentation", {}).get("auto_gpu_memory_limit_gb", 24.0)),

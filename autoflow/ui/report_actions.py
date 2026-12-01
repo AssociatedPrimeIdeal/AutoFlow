@@ -57,6 +57,7 @@ class ReportActionsMixin:
         signature = review_signature(workspace)
         preview = self._report_preview_dir()
         candidate = workspace.copy_for_task()
+        prepared_pathlines = self.scene.prepared_report_pathlines() if self.scene is not None else {}
 
         def generate(progress, log):
             pending = getattr(candidate, "_preprocess_qc_inputs", None)
@@ -65,7 +66,7 @@ class ReportActionsMixin:
                 # Work on the copy so opening a report cannot advance the case.
                 self.pipeline.generate_segmentation_preprocess_qc(candidate)
             progress({'stage': 'report', 'message': 'Writing QC report…'})
-            snapshot = build_report_snapshot(candidate)
+            snapshot = build_report_snapshot(candidate, _prepared_pathlines=prepared_pathlines)
             try:
                 target = Path(self.pipeline._output_dir(candidate)) / "analysis_report.html"
                 return Path(save_report_html(snapshot, target)), False

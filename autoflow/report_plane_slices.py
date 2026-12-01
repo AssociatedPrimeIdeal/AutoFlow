@@ -51,15 +51,21 @@ def plane_review_slices(ws, plane, frames, size=104):
     fov = max(24., 3.1 * radius)
     local = center + directions * fov
     coords = np.moveaxis(local / np.asarray(ws.resolution), -1, 0)
+    previous_grid = None
     for t, frame in enumerate(frames):
         check_cancelled()
         if not isinstance(frame, dict) or not frame.get("ids"):
             result.append(None)
             continue
-        shape = np.asarray(frame["shape"])
-        ijk = np.floor(local / frame["spacing"] - frame["offset"] + .5).astype(int)
-        inside = np.all((ijk >= 0) & (ijk < shape), axis=-1)
-        ids = ijk[..., 0] + shape[0] * (ijk[..., 1] + shape[1] * ijk[..., 2])
+        # The oblique sampling points are fixed for this plane. Recompute their
+        # voxel IDs only if a frame actually uses a different measurement grid.
+        grid_key = (tuple(frame["shape"]), tuple(frame["spacing"]), tuple(np.atleast_1d(frame["offset"])))
+        if grid_key != previous_grid:
+            shape = np.asarray(frame["shape"])
+            ijk = np.floor(local / frame["spacing"] - frame["offset"] + .5).astype(int)
+            inside = np.all((ijk >= 0) & (ijk < shape), axis=-1)
+            ids = ijk[..., 0] + shape[0] * (ijk[..., 1] + shape[1] * ijk[..., 2])
+            previous_grid = grid_key
         roi = (inside & np.isin(ids, frame["ids"])).astype(np.uint8)
         roi[(roi == 1) & np.isin(ids, frame["excluded"])] = 2
         cells = roi.reshape(-1, 4)

@@ -1,5 +1,7 @@
 # Windows portable application
 
+New portable builds include the CUDA 13 TensorRT runtime and ONNX for complex-H5 joint inference. TensorRT FP16 is the default. FP32 and PyTorch are available in the Segment & BGC settings. Each TensorRT precision builds a local engine on first use.
+
 ## Status
 
 Automatic GitHub Windows builds and Releases are disabled. Pushes and pull requests run Linux regression tests only; no Windows Actions artifact or numbered release is generated automatically. Existing published packages remain downloadable, and local Windows builds remain supported. The portable build provides the full GUI, DICOM conversion, 3D and 4D nnUNet inference, segmentation review in SpatioTemporal Labeler, traditional and learned phase unwrapping, metrics, and video export. PUDIP-Flow and GUST-Flow retain their Experimental status. The supplied `build-check.json` records whether CUDA execution was tested on the build host.

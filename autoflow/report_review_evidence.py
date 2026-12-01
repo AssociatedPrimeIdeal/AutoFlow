@@ -116,7 +116,7 @@ def _pcmra_assets(workspace, resources):
     # with it. Plane metrics and quantitative mesh vertices are independent.
     strides = np.ones(3, dtype=int)
     dimensions = np.asarray(flow.shape[:3])
-    while np.prod((dimensions + strides - 1) // strides) > 525_000:
+    while np.prod((dimensions + strides - 1) // strides) > 750_000:
         strides[np.argmax(dimensions / strides)] += 1
     region = tuple(slice(None, None, int(step)) for step in strides)
     count = flow.shape[3]
@@ -135,6 +135,7 @@ def _pcmra_assets(workspace, resources):
         chunk = Frame()
         resources[f"corrFrame{phase}"] = chunk.pack([chunk.add(image, "u1") for image in images])
     return {"count": count, "shape": ((dimensions + strides - 1) // strides).tolist(),
+            "nativeShape": dimensions.tolist(), "strides": strides.tolist(),
             "resolution": (strides * workspace.resolution).tolist(), "afterDelta": raw is not None,
             "before": not corrected or raw is not None, "after": corrected,
             "afterTitle": "Current PC-MRA" if workspace.uses_dual_venc_reconstruction() else "Corrected PC-MRA"}
@@ -172,7 +173,12 @@ def _style(workspace, key, fallback):
             "config": {"render": {"opacity": style["opacity"], "line_width": style.get("line_width", 1)}}}
 
 
-def _pathline_frames(workspace, count, resources, plane_indices):
+def pathline_frame_settings(workspace, launch, color):
+    """Inputs to temporal clipping/colouring, rechecked when a report worker starts."""
+    return (int(launch), workspace.time_count(), float(workspace.rr), color, workspace.streamline_params.to_dict())
+
+
+def _pathline_frames(workspace, count, resources, plane_indices, prepared_pathlines=None):
     from .algorithms.flow_display import pathline_display, pathline_fixed_color
 
     params = workspace.streamline_params
@@ -182,26 +188,36 @@ def _pathline_frames(workspace, count, resources, plane_indices):
             continue
         launch, mesh = next(iter(cache.items()))
         if mesh is not None and mesh.n_points:
-            sources.append((index, launch, mesh, pathline_fixed_color(workspace, index)))
+            color = pathline_fixed_color(workspace, index)
+            prepared = prepared_pathlines.get(index) if prepared_pathlines is not None else None
+            frames = None
+            if prepared is not None:
+                source, settings, cached_frames = prepared
+                if source is mesh and settings == pathline_frame_settings(workspace, launch, color):
+                    frames = cached_frames
+            sources.append((index, launch, mesh, color, frames))
     if not sources:
         return {"available": [], "info": []}
     for phase in range(count):
         check_cancelled()
         frame = Frame()
         rows = []
-        for index, launch, mesh, color in sources:
-            result = pathline_display(mesh, ((phase - launch) % count) / count,
-                style=params.pathline_display_style, trail_duration_ms=params.pathline_trail_duration_ms,
-                rr_ms=workspace.rr, minimum_cm_s=params.pathline_display_min_speed_cm_s, color=color,
-                seed_fraction=params.pathline_visible_seed_fraction, trail_length_mm=params.pathline_trail_length_mm,
-                head_style=params.pathline_head_style, arrow_length_mm=params.pathline_arrow_length_mm)
+        for index, launch, mesh, color, frames in sources:
+            if frames is not None:
+                result = frames[phase]
+            else:
+                result = pathline_display(mesh, ((phase - launch) % count) / count,
+                    style=params.pathline_display_style, trail_duration_ms=params.pathline_trail_duration_ms,
+                    rr_ms=workspace.rr, minimum_cm_s=params.pathline_display_min_speed_cm_s, color=color,
+                    seed_fraction=params.pathline_visible_seed_fraction, trail_length_mm=params.pathline_trail_length_mm,
+                    head_style=params.pathline_head_style, arrow_length_mm=params.pathline_arrow_length_mm)
             rows.append([index, frame.mesh(result, workspace.origin, "Velocity", alpha="PathlineRGBA")])
         resources[f"pathFrame{phase}"] = frame.pack(rows)
     return {"available": list(range(count)), "info": [{"index": index, "color": color}
-                                                        for index, _, _, color in sources]}
+                                                        for index, _, _, color, _ in sources]}
 
 
-def build_review_evidence(workspace, status, plane_indices):
+def build_review_evidence(workspace, status, plane_indices, *, prepared_pathlines=None):
     """Use current mesh caches and native fields, without running analysis stages."""
     resources = {}
     count = workspace.time_count()
@@ -235,7 +251,7 @@ def build_review_evidence(workspace, status, plane_indices):
                 resources[f"{key}Frame{phase}"] = chunk.pack(row)
                 available.append(phase)
         meta[key] = {"available": available, **(_style(workspace, data_key, fallback) if available else {})}
-    meta["path"] = _pathline_frames(workspace, count, resources, plane_indices)
+    meta["path"] = _pathline_frames(workspace, count, resources, plane_indices, prepared_pathlines)
     available = []
     tke = workspace.derived.tke_array if status.get("tke") == "complete" else None
     if tke is not None:

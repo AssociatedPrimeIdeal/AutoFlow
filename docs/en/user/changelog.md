@@ -6,6 +6,16 @@ Pushes to `main` or `dev` publish the next patch version after Linux/Windows reg
 
 ## Unreleased
 
+The plane context menu now offers a method submenu under **Calculate Pressure Difference**. Choose the reconstructed field, advective pressure difference, modified Bernoulli or experimental local virtual work to calculate the ordered pair and open its curve in Measurements. The reconstructed-field option also supports experimental WLS in the GUI, CLI and Python.
+
+The full phantom generator now includes `dynamic-lumen.h5`, a 20-phase moving-wall tube with reference pressure, cross-sectional area, flow and segment storage for two fixed measurement planes.
+
+The stage menus now let users select individual steps. Right-click a configurable action to open its parameters. New grouped mask, skeleton, graph and fork layers start at 50% opacity.
+
+The 3D marker offers six animals with a fixed patient-left heart, a labelled cube and a compass. Both direction models show camera-linked edge and Near/Far labels. Import static VTP, STL, PLY, OBJ and GLB models from the marker menu. Plane Appearance now has one content menu with Default and all available 2D View fields. Selecting a field displays its fill and smoothed contour. New planes have a fixed rim with automatic lumen fit and inner contour off. Visible overlays update on demand as the displayed phase changes. Plane details open expanded and the cycle summary appears above the curve with Net flow first.
+
+Freehand contour editing shows the pen tip and current stroke on the measurement slice. Speed-coloured overlays share the image legend slot during editing. Streamline geometry presets express spacing and tube diameter in voxels with jet as the default colormap. Pathlines add anatomical direction colouring and a half-voxel sampling shortcut for smooth turns.
+
 The shared plane plan disables automatic measurements for LTS, RTS, SSS and StrS. Enable the labels in a custom plan to place their measurement planes.
 
 Automatic basic metrics use a square-root rule based on the number of plane-phase evaluations, with a serial threshold for small workloads. **Basic Metrics → Maximum processes** overrides the default limit of the available logical CPU count. Skeleton generation keeps each phase of the 1 mm group masks contiguous for component filtering.

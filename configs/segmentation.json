@@ -30,6 +30,7 @@
   "auto_checkpoint": "auto",
   "auto_folds": "single",
   "auto_device": "auto",
+  "joint_inference_engine": "tensorrt-fp16",
   "auto_prediction_mode": "all",
   "auto_gpu_memory_limit_gb": 24.0,
   "auto_ram_memory_limit_gb": 64.0,

@@ -39,6 +39,21 @@ def _resample(points, spacing, *, closed=False, max_points=384):
     return _clean_points(out)
 
 
+def rounded_display_boundary(points, corner_mm):
+    """Round mask-derived corners for the display, with a physical trim limit."""
+    curve = _clean_points(points)
+    if len(curve) > 1 and np.allclose(curve[0], curve[-1]):
+        curve = curve[:-1]
+    if len(curve) < 3 or corner_mm <= 0:
+        return curve
+    delta = np.roll(curve, -1, axis=0) - curve
+    length = np.linalg.norm(delta, axis=1)
+    trim = delta * np.minimum(.25, corner_mm / np.maximum(length, 1e-12))[:, None]
+    start, end = curve - np.roll(trim, 1, axis=0), curve + trim
+    t = np.linspace(0., 1., 5)[None, :, None]
+    return ((1-t)**2 * start[:, None] + 2*t*(1-t) * curve[:, None] + t**2 * end[:, None]).reshape(-1, 2)
+
+
 def spline_contour(anchors, spacing, *, closed):
     """Interpolate physical plane coordinates through the control points."""
     points = _clean_points(anchors)

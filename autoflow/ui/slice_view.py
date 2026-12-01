@@ -540,7 +540,8 @@ class SliceView(QtWidgets.QFrame):
             self.streamline_items[name] = (line, arrows)
         self.segmentation_boundaries = []
         self.contour_items = []
-        self.draft_stroke_item = pg.PlotCurveItem(pen=pg.mkPen("#ffd43b", width=2.0))
+        self.draft_stroke_item = pg.PlotCurveItem(pen=pg.mkPen("#ffdf67", width=2.5), antialias=True)
+        self._drawing_contour = False
         self.draft_stroke_item.setZValue(45)
         self.draft_stroke_item.hide()
         self.view_box.addItem(self.draft_stroke_item, ignoreBounds=True)
@@ -767,7 +768,10 @@ class SliceView(QtWidgets.QFrame):
             item.setOpacity(float(opacity))
 
     def set_contours(self, contours):
+        if contours is getattr(self, "_shown_contours", None) and contours is not None:
+            return
         self.clear_contours()
+        self._shown_contours = contours
         for points, color, width, dashed in contours or []:
             points = np.asarray(points, dtype=float).reshape(-1, 2)
             if len(points) < 2:
@@ -776,7 +780,7 @@ class SliceView(QtWidgets.QFrame):
             item = pg.PlotCurveItem(
                 points[:, 0],
                 points[:, 1],
-                pen=pg.mkPen(str(color), width=float(width), style=style),
+                pen=pg.mkPen(str(color), width=float(width), style=style), antialias=True,
             )
             item.setZValue(36)
             item._contour_role = "manual" if str(color).lower() == "#ffd43b" else "roi"
@@ -784,6 +788,24 @@ class SliceView(QtWidgets.QFrame):
             self.contour_items.append(item)
 
     def eventFilter(self, watched, event):
+        box = self.view_box
+        if (watched is self.plot.viewport() and box.contour_editable and box.contour_mode == "freehand"
+                and event.type() in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseMove,
+                                     QtCore.QEvent.MouseButtonRelease)):
+            kind = event.type()
+            scene_pos = self.plot.mapToScene(event.position().toPoint())
+            point = box.contour_point(scene_pos)
+            if kind == QtCore.QEvent.MouseButtonPress and event.button() == QtCore.Qt.LeftButton and not event.modifiers() and point is not None:
+                self._drawing_contour = True
+                box.contourStrokeStarted.emit(box.plane, point.x(), point.y())
+                return True
+            if self._drawing_contour:
+                if point is not None:
+                    box.contourStrokeMoved.emit(box.plane, point.x(), point.y())
+                if kind == QtCore.QEvent.MouseButtonRelease and event.button() == QtCore.Qt.LeftButton:
+                    self._drawing_contour = False
+                    box.contourStrokeFinished.emit(box.plane)
+                return True
         if (event.type() in (QtCore.QEvent.Type.ShortcutOverride, QtCore.QEvent.Type.KeyPress)
                 and self.view_box.contour_editable and self.view_box.contour_mode != "freehand"
                 and event.key() == QtCore.Qt.Key.Key_Backspace):
@@ -796,6 +818,11 @@ class SliceView(QtWidgets.QFrame):
     def set_contour_editing(self, enabled, mode="freehand"):
         self.view_box.contour_editable = bool(enabled)
         self.view_box.contour_mode = mode
+        self._drawing_contour = False
+        if enabled:
+            self.plot.viewport().setCursor(QtCore.Qt.CrossCursor)
+        else:
+            self.plot.viewport().unsetCursor()
         if not enabled:
             self.clear_contour_draft()
 
@@ -812,6 +839,8 @@ class SliceView(QtWidgets.QFrame):
 
     def set_contour_draft(self, stroke):
         stroke = np.asarray(stroke, dtype=float).reshape(-1, 2)
+        if self.view_box.contour_mode == "freehand":
+            self.set_contour_anchors(stroke[-1:])
         if len(stroke) >= 2:
             self.draft_stroke_item.setData(stroke[:, 0], stroke[:, 1])
             self.draft_stroke_item.show()
@@ -824,6 +853,7 @@ class SliceView(QtWidgets.QFrame):
         self.contour_anchor_item.hide()
 
     def clear_contours(self):
+        self._shown_contours = None
         for item in self.contour_items:
             self.view_box.removeItem(item)
         self.contour_items.clear()

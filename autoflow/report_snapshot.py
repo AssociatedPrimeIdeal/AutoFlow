@@ -112,7 +112,7 @@ def _extracted_paths(workspace):
 
 
 def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, quality_report=None,
-                          include_spatial=True, spatial_limits=None):
+                          include_spatial=True, spatial_limits=None, _prepared_pathlines=None):
     """Copy bounded evidence from one revision without recomputing analysis."""
     from .report_spatial import build_spatial_context, unavailable_spatial_context
     from .task_control import TaskCancelled, check_cancelled
@@ -139,8 +139,8 @@ def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, qual
         metric = selected_metric(workspace, index) if state == "current" else None
         slices = []
         if metric:
-            metric = copy.deepcopy(metric)
-            cut_cells = metric.pop("review_cut_cells_t", None)
+            cut_cells = metric.get("review_cut_cells_t")
+            metric = copy.deepcopy({key: value for key, value in metric.items() if key != "review_cut_cells_t"})
             if include_spatial and cut_cells:
                 from .report_plane_slices import plane_review_slices
                 slices = plane_review_slices(workspace, plane, cut_cells)
@@ -192,7 +192,8 @@ def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, qual
     if include_spatial:
         from .report_review_evidence import build_review_evidence
         payload["review_assets"] = build_review_evidence(
-            workspace, payload["metric_output_status"], {plane["index"] for plane in planes})
+            workspace, payload["metric_output_status"], {plane["index"] for plane in planes},
+            prepared_pathlines=_prepared_pathlines)
         try:
             payload["spatial_context"] = build_spatial_context(
                 workspace, quality, selected_plane_ids=selected, limits=spatial_limits)

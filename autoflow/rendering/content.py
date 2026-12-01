@@ -7,6 +7,64 @@ from ..config import METRIC_CMAPS, METRIC_DATA_KEYS
 from .style import configured_metric_style
 
 
+CONTENT_LABELS = [
+    "Flow LR (cm/s)", "Flow AP (cm/s)", "Flow FH (cm/s)",
+    "Magnitude", "PC-MRA", "Speed (cm/s)",
+    "WSS (Pa)", "TKE (J/m³)",
+    "Pressure Grad LR (kPa/m)", "Pressure Grad AP (kPa/m)", "Pressure Grad FH (kPa/m)", "|Pressure Grad| (kPa/m)",
+    "Relative Pressure (Pa)",
+    "Vorticity Magnitude (s⁻¹)", "Q-Criterion (s⁻²)", "Swirling Strength λci (s⁻¹)",
+    "Corr Low LR (rad)", "Corr Low AP (rad)", "Corr Low FH (rad)",
+    "Corr High LR (rad)", "Corr High AP (rad)", "Corr High FH (rad)",
+    "Wrap Mask (any component)", "Wrap Count LR", "Wrap Count AP", "Wrap Count FH",
+    "Unwrapped − Wrapped Speed (cm/s)", "Through-plane Flow (cm/s)",
+]
+
+
+def content_label(ws, key):
+    label = CONTENT_LABELS[key]
+    if key in (0, 1, 2, 5) and ws.needs_dual_venc_reconstruction():
+        return f"HV {label}"
+    return label
+
+
+def available_content_keys(ws, plane_index=None):
+    """Only expose acquired data and derived fields that actually exist."""
+    available = set()
+    if ws.flow_raw is not None:
+        available.update((0, 1, 2, 5))
+    if ws.mag_raw is not None:
+        available.add(3)
+    if ws.pcmra_array is not None:
+        available.add(4)
+    derived = ws.derived
+    if derived.wss_volume is not None or any(surf is not None for surf in derived.wss_surfaces):
+        available.add(6)
+    if derived.tke_array is not None or derived.tke_volume is not None:
+        available.add(7)
+    if derived.pressure_gradient_array is not None:
+        available.update(range(8, 12))
+    for key, field in ((12, "relative_pressure_array"), (13, "vorticity_magnitude"),
+                       (14, "q_criterion_array"), (15, "swirling_strength_array")):
+        if getattr(derived, field) is not None:
+            available.add(key)
+    for first, field in ((16, "correction_raw"), (19, "correction_high_raw")):
+        value = getattr(ws, field, None)
+        if value is not None and np.asarray(value).ndim == 5 and np.asarray(value).shape[-1] == 3:
+            available.update(range(first, first + 3))
+    unwrap = ws.phase_unwrap_result or {}
+    if unwrap.get("wrap_mask") is not None:
+        available.add(22)
+    if unwrap.get("wrap_count") is not None:
+        available.update((23, 24, 25))
+    if unwrap.get("flow_unwrapped") is not None and unwrap.get("flow_wrapped") is not None:
+        available.add(26)
+    idx = plane_index
+    if ws.flow_raw is not None and idx is not None and 0 <= int(idx) < len(ws.planes):
+        available.add(27)
+    return sorted(available)
+
+
 class ScalarContentSource:
     def __init__(self, workspace):
         self.workspace = workspace

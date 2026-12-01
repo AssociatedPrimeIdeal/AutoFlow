@@ -8,7 +8,7 @@ FLOW_HELP = {
     'seed_region': 'Choose the domain in which trajectories may be seeded and integrated. Full FOV uses finite velocity samples; segmentation uses the vessel mask; Noise removed region uses the noise-removal keep mask independently of segmentation.',
     'seed_distribution': 'Uniform grid places seeds on a physical grid. Random samples seeds within the selected domain. Grid spacing controls the uniform count; count/ratio settings apply only to Random.',
     'surface_grid_3d': 'Use acquisition spacing for 3D segmentation meshes, or inspect segmentation on the 1 mm skeleton grid. This setting applies to the scene surfaces only.',
-    'grid_spacing_mm': 'The automatic spacing is three voxels per axis, shown in millimetres in LR × AP × FH order. Enter a positive value to set the same spacing on all axes. Enter 0 to restore automatic spacing. Smaller spacing creates more trajectories and takes longer.',
+    'grid_spacing_mm': 'Auto uses three native voxels on each axis. Manual spacing is a multiple of the smallest voxel dimension and is isotropic in millimetres. Enter 0 to restore automatic spacing. Smaller spacing creates more trajectories and takes longer.',
     'seed_mode': 'For Random seeding, choose an explicit count or a fraction of eligible voxels. Uniform-grid counts are determined by spacing and support.',
     'seed_count': 'Number of random seeds requested in the selected domain. The actual supported count is displayed after generation.',
     'seed_ratio': 'Fraction of eligible voxels used as random seeds. The minimum seed count is also applied. This has no effect on uniform-grid seeding.',
@@ -17,10 +17,11 @@ FLOW_HELP = {
     'integration_step_mm': 'Integration step measured in physical millimetres. Auto uses the tracer default. This is independent of the spacing between seeds. Smaller steps can improve tracing detail at increased cost.',
     'max_steps': 'Maximum integration steps for a trajectory. Increasing it can extend trajectories until another stopping condition is reached, at increased computation cost.',
     'terminal_speed': 'Stop integration when velocity falls below this threshold, in metres per second (m/s). This changes the generated trajectories. It differs from the display-only speed threshold in cm/s.',
-    'display_style': 'Thin lines uses Thickness in screen pixels. Tubes uses Thickness as a physical circular tube radius in millimetres. Each style retains its own separate value.',
+    'display_style': 'Voxel-scaled tubes use a diameter relative to the smallest voxel spacing. Screen lines use pixels. Fixed-mm tubes retain their saved physical radius.',
+    'tube_diameter_voxels': 'Tube diameter divided by the smallest native voxel spacing. The default is 0.10 voxel.',
     'display_min_speed_cm_s': 'Hide visible segments below this speed, in centimetres per second (cm/s). Zero disables the filter. Existing trajectories are reused; integration is unchanged.',
     'line_width': 'Screen stroke thickness in pixels, used by Thin lines. A 1 px stroke stays approximately 1 pixel wide when zooming. It does not set a physical diameter. This setting is independent of Tube radius.',
-    'tube_radius': 'Physical radius of the 3D circular tube surface, in millimetres, used only by Tubes. Radius 1 mm means diameter 2 mm. The tube grows on screen when the scene is zoomed in. This is a display setting, not vessel size or an integration parameter.',
+    'tube_radius': 'Displayed tube diameter as a multiple of the smallest native voxel dimension. The configuration stores physical radius in mm. The tube grows on screen when the scene is zoomed in. This is a display setting, not vessel size or an integration parameter.',
     'pathline_seed_region': 'Seed time-dependent pathlines inside the segmentation or inside the selected plane contour. A contour is resolved separately for each launch phase.',
     'pathline_seed_distribution': 'Random seeds use count/ratio controls; Uniform grid uses physical grid spacing inside the selected plane domain.',
     'pathline_grid_spacing_mm': 'Physical spacing in millimetres between uniform plane seeds.',
@@ -34,7 +35,7 @@ FLOW_HELP = {
     'pathline_visible_seed_fraction': 'Fraction of launch sites shown, with every release cohort retained for the selected sites. At least one site remains visible. Selection stays fixed during playback; full raw trajectories remain cached.',
     'pathline_head_style': 'Dot is the default. Arrow follows the current measured velocity, with its tip at the current particle position. Stationary particles remain dots. This reuses cached trajectories.',
     'pathline_arrow_length_mm': 'Physical arrow-head symbol length in millimetres; it does not scale or change the measured velocity. Old caches without velocity vectors must be regenerated for arrows.',
-    'pathline_color_mode': 'Assign stable random colours by persistent plane identity, or use the ordered plane/group palette, a uniform colour, velocity or particle age. Colours do not change during playback; manual overrides take priority.',
+    'pathline_color_mode': 'Assign stable random colours by persistent plane identity, or use the ordered plane/group palette, a uniform colour, speed, particle age, total tracked duration or anatomical direction (red LR, green AP, blue FH). Colours do not change during playback; manual overrides take priority.',
 }
 
 SHARED_HELP = {
@@ -100,8 +101,8 @@ SHARED_HELP = {
     'inward_distance': 'Physical inward probing distance in millimetres, or auto, for sampling the near-wall velocity profile.',
     'parabolic_fitting': 'Fit a parabolic near-wall velocity profile when estimating wall shear stress.',
     'no_slip_condition': 'Apply the no-slip wall condition during wall shear stress estimation.',
-    'fov_boundary_filter': 'Exclude measurement planes whose ROI contacts the image field-of-view boundary beyond the configured perimeter fraction.',
-    'fov_boundary_max_fraction': 'Maximum allowed fraction of ROI perimeter touching the image boundary. This is a perimeter ratio, not an area fraction.',
+    'fov_boundary_filter': 'Warn when a generated plane reaches the configured FOV contact fraction. The plane is measured on the visible ROI.',
+    'fov_boundary_max_fraction': 'Warn when the fraction of the outer ROI perimeter on the image boundary reaches this threshold.',
     'segmentation_filter': 'Require geometric segmentation support for the requested vessel or branch.',
     'scene_visible': 'Show the PWV plane layout in the 3D scene.',
 }

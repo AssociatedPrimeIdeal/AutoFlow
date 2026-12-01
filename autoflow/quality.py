@@ -656,9 +656,7 @@ def build_quality_report(workspace, source_path="", run_context=None):
     else:
         seg = np.asarray(segmentation)
         binary = seg > 0
-        component_labels, component_count = ndi_label(binary)
-        component_sizes = np.bincount(component_labels.reshape(-1))[1:]
-        retained_components = int(np.count_nonzero(component_sizes > 0))
+        retained_components = int(ndi_label(binary)[1])
         seg_status = "fail" if not np.any(binary) else ("warn" if retained_components > 8 else "pass")
         label_values = [int(x) for x in np.unique(seg) if int(x) > 0]
         volume_mm3 = float(np.count_nonzero(binary) * np.prod(np.ones(3) if fine_segmentation is not None else resolution)) if geometry_ok else None
