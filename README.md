@@ -34,7 +34,7 @@ Noise removal offers `magnitude_temporal` and `magnitude_local_velocity`. Basic 
 
 ### Windows
 
-Automatic Windows builds and GitHub Releases are disabled. CI runs Linux regression tests only. Existing packages remain available from [GitHub Releases](https://github.com/AssociatedPrimeIdeal/AutoFlow/releases). Download the complete ZIP or all archive parts with the supplied joiner, extract to a short ASCII path, and double-click `AutoFlow.exe`. See [Windows download instructions](docs/en/user/windows-portable.md) and [local build instructions](docs/en/developer/windows-packaging.md). The package includes the application code and locked Linux segmentation models, without bundled documentation.
+After Linux CI passes on a push to `dev`, GitHub Actions builds and verifies the Windows x64 portable package and publishes the next numbered release. Download it from [GitHub Releases](https://github.com/AssociatedPrimeIdeal/AutoFlow/releases). Download the complete ZIP or all archive parts with the supplied joiner, extract to a short ASCII path, and double-click `AutoFlow.exe`. See [Windows download instructions](docs/en/user/windows-portable.md) and [local build instructions](docs/en/developer/windows-packaging.md). The package includes the application code and locked Linux segmentation models, without bundled documentation.
 
 ### Python
 

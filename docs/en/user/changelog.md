@@ -2,7 +2,7 @@
 
 [GitHub Releases](https://github.com/AssociatedPrimeIdeal/AutoFlow/releases) contains the changelog for each published version and its downloadable files. Each automatic application release lists non-merge commits since the preceding version, links each change to its commit, and includes a full code comparison.
 
-Pushes to `main` or `dev` publish the next patch version after Linux/Windows regression tests and Windows portable verification pass. Pull requests and manual CI runs only build and verify. Publication failures stay in drafts until a successful retry.
+Pushes to `dev` publish the next numbered Windows release after Linux regression tests and Windows portable verification pass. Pull requests, manual CI runs and pushes to `main` run the Linux tests only. Publication failures stay in drafts until a successful retry.
 
 ## Unreleased
 

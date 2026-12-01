@@ -131,7 +131,7 @@ Details are in [GUI](../user/gui.md), [Viewer display](../features/viewer-displa
 | OUT-09 | **Export Rotating 3D View Video…**. | Check screen/patient axis, direction, angle, speed and rotation duration. Decode first/middle/last frames; verify state restoration and preservation of an existing file after cancellation. |
 | OUT-10 | Saved workspace/results and output compatibility. | Verify analysis exports, JSON/H5/NPZ schemas, label grids/provenance and snapshot restoration of appearance/selection/measurement controls. |
 | OUT-11 | CLI case/batch and public Python API. | Run a single case and mixed batch, inspect progress, exit status, skip/retry behavior, stale and partial outputs, requested metrics/media and public results from `run_case`, `run_batch`, `build_workspace` and GUI launch. |
-| OUT-12 | Packaging and installed entry points. | Check startup, package version, dependencies, model discovery, GUI/CLI command smoke and optional connector/backend availability on the target platform. |
+| OUT-12 | Packaging and installed entry points. | Check startup, package version, dependencies, model discovery, GUI/CLI command smoke and optional connector/backend availability on the target platform. For a dev push, verify that Linux CI passes before the Windows build and that the resulting release contains the verified package for the triggering commit. |
 
 Details are in [QC](../features/quality-control.md), [Reports](../features/reports.md), [Videos](../features/videos.md), [Outputs](../user/outputs.md), [CLI](../user/cli.md) and [Python API](../user/python-api.md).
 

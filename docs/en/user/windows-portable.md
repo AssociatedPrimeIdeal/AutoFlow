@@ -4,7 +4,7 @@ New portable builds include the CUDA 13 TensorRT runtime and ONNX for complex-H5
 
 ## Status
 
-Automatic GitHub Windows builds and Releases are disabled. Pushes and pull requests run Linux regression tests only; no Windows Actions artifact or numbered release is generated automatically. Existing published packages remain downloadable, and local Windows builds remain supported. The portable build provides the full GUI, DICOM conversion, 3D and 4D nnUNet inference, segmentation review in SpatioTemporal Labeler, traditional and learned phase unwrapping, metrics, and video export. PUDIP-Flow and GUST-Flow retain their Experimental status. The supplied `build-check.json` records whether CUDA execution was tested on the build host.
+A push to `dev` starts Linux regression tests. After they pass, GitHub Actions builds the Windows x64 package, verifies the GUI and publishes a numbered GitHub Release. You can also build the package locally. The portable build provides the full GUI, DICOM conversion, 3D and 4D nnUNet inference, segmentation review in SpatioTemporal Labeler, traditional and learned phase unwrapping, metrics, and video export. PUDIP-Flow and GUST-Flow retain their Experimental status. The supplied `build-check.json` records whether CUDA execution was tested on the build host.
 
 ## Download and launch
 

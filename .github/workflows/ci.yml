@@ -17,7 +17,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/dev' }}
 
 jobs:
   test:
@@ -91,3 +91,12 @@ jobs:
           QT_QPA_PLATFORM: "offscreen"
           VTK_DEFAULT_OPENGL_WINDOW: ${{ runner.os == 'Linux' && 'vtkEGLRenderWindow' || 'vtkOSOpenGLRenderWindow' }}
         run: python -m pytest tests/test_smoke_phantoms.py tests/test_pressure_gradient_phantom.py -v --tb=short -ra
+
+  windows-release:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/windows-portable.yml
+    with:
+      publish: true
