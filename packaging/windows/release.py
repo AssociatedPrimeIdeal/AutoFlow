@@ -126,7 +126,7 @@ def release_notes(repo, commit, version, previous):
             "Download the ZIP, or every `.zip.partNNN` file together with "
             "`release-manifest.json` and `Join-Portable.ps1`. For split downloads, run "
             "`Join-Portable.ps1`. Extract the ZIP and launch `AutoFlow.exe`.\n\n"
-            "Linux/Windows regression tests and portable verification passed.\n\n"
+            "Linux regression tests and Windows portable verification passed.\n\n"
             f"Source: https://github.com/{repo}/commit/{commit}\n\n{marker(commit)}\n")
 
 
