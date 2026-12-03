@@ -23,8 +23,12 @@ class H5CaseSelectDialog(QtWidgets.QDialog):
 
         case_group = QtWidgets.QGroupBox("Cases")
         case_layout = QtWidgets.QVBoxLayout(case_group)
-        self.list_cases = QtWidgets.QListWidget()
-        self.list_cases.currentRowChanged.connect(self._on_case_changed)
+        self.list_cases = QtWidgets.QTreeWidget()
+        self.list_cases.setRootIsDecorated(False)
+        self.list_cases.setHeaderLabels(["H5 group", "VENC (cm/s)", "Phases", "Segmentation"])
+        self.list_cases.header().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
+        self.list_cases.currentItemChanged.connect(
+            lambda item, _previous: self._on_case_changed(self.list_cases.indexOfTopLevelItem(item)))
         case_layout.addWidget(self.list_cases)
         splitter.addWidget(case_group)
 
@@ -40,7 +44,7 @@ class H5CaseSelectDialog(QtWidgets.QDialog):
         form.addRow("Data Group", self.label_case_group)
         form.addRow("Output Name", self.label_case_output)
         splitter.addWidget(info_group)
-        splitter.setSizes([380, 480])
+        splitter.setSizes([540, 320])
 
         buttons = SemanticButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
@@ -49,10 +53,20 @@ class H5CaseSelectDialog(QtWidgets.QDialog):
 
     def _populate_cases(self):
         self.list_cases.clear()
+        def format_venc(values):
+            return " / ".join(f"{v:g}" for v in values) or "—"
         for case in self._cases:
-            self.list_cases.addItem(case.display_name or case.output_name or case.input_path)
+            preview = case.metadata.get("preview", {})
+            dual = case.metadata.get("dual_venc", {})
+            venc = format_venc(preview.get("venc", []))
+            if dual.get("lv_venc") and dual.get("hv_venc"):
+                venc = f"LV {format_venc(dual['lv_venc'])} · HV {format_venc(dual['hv_venc'])}"
+            self.list_cases.addTopLevelItem(QtWidgets.QTreeWidgetItem([
+                str(case.source_group or "/"), venc, str(preview.get("frames") or "—"),
+                "Embedded" if case.metadata.get("has_embedded_segmentation") else "None",
+            ]))
         if self._cases:
-            self.list_cases.setCurrentRow(0)
+            self.list_cases.setCurrentItem(self.list_cases.topLevelItem(0))
 
     def _on_case_changed(self, row):
         if row < 0 or row >= len(self._cases):

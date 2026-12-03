@@ -2,11 +2,11 @@
 
 import numpy as np
 
-from .h5_metadata import _coerce_h5_numeric_array, _read_h5_value
+from .h5_metadata import _coerce_h5_numeric_array, _read_h5_value_from_scopes
 
 
-def _coerce_venc_array(group):
-    venc_value = _read_h5_value(group, "VENC", "venc", default=None)
+def _coerce_venc_array(group, *fallback_scopes):
+    venc_value = _read_h5_value_from_scopes((group, *fallback_scopes), "VENC")
     if venc_value is not None:
         arr = _coerce_h5_numeric_array(venc_value, np.array([150.0, 150.0, 150.0], dtype=float))
         if arr.size == 1:

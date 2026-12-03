@@ -305,10 +305,7 @@ class OrthoDisplayMixin:
             self._display_axis_font = QtGui.QFont(QtWidgets.QApplication.font())
             self._display_axis_font.setPointSize(font_size)
             self._style_colorbar_axis(self.colorbar_item.axis)
-        editing = self._roi_transaction is not None
         for name, view in self.slice_views.items():
-            if editing and name != "axial":
-                continue
             state = self.display_state(name)
             if not state["colorbars"]["velocity"]:
                 continue
@@ -320,10 +317,8 @@ class OrthoDisplayMixin:
                     spec = (style["quantity"], style["cmap"], tuple(clim))
                     if spec not in specs:
                         specs.append(spec)
-        if editing:
-            specs = specs[:1]
         old = getattr(self, "_velocity_bar_specs", None)
-        bar_style = (cfg["colorbars"]["width"], font_size, cfg["view"]["background"], editing)
+        bar_style = (cfg["colorbars"]["width"], font_size, cfg["view"]["background"])
         if getattr(self, "_velocity_bar_style", None) != bar_style:
             old = None
             self._velocity_bar_style = bar_style
@@ -342,15 +337,10 @@ class OrthoDisplayMixin:
                 bar.axis.setLabel("Total speed (cm/s)" if quantity == "total" else "In-plane speed (cm/s)")
                 self._style_colorbar_axis(bar.axis)
                 widget.addItem(bar)
-                if editing:
-                    widget.setMinimumWidth(self.colorbar_widget.minimumWidth())
-                    widget.setMaximumWidth(self.colorbar_widget.maximumWidth())
-                    self._velocity_colorbar_layout.addWidget(widget, 0, 0, 1, 2, QtCore.Qt.AlignHCenter)
-                else:
-                    self._velocity_colorbar_layout.addWidget(widget, 1 + index // 2, index % 2)
+                self._velocity_colorbar_layout.addWidget(widget, 1 + index // 2, index % 2)
                 self._velocity_bars.append(widget)
             self._velocity_bar_specs = specs
-        self.colorbar_widget.setVisible(not (editing and specs) and cfg["colorbars"]["background"] and self._current_volume is not None and self._maximized_view is None)
+        self.colorbar_widget.setVisible(cfg["colorbars"]["background"] and self._current_volume is not None and self._maximized_view is None)
         layout_key = (cfg["colorbars"]["width"], font_size, cfg["guides"]["values"])
         if getattr(self, "_colorbar_layout_key", None) != layout_key:
             self._colorbar_layout_key = layout_key

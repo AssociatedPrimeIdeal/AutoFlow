@@ -132,8 +132,7 @@ def default_label_plane_rules():
     rules = {}
     for name in names:
         placements = default_label_placements(name)
-        count = 0 if name in {"ARCH", "HA", "SMA", "LTS", "RTS", "SSS", "StrS"} else sum(
-            len(spec["fractions"]) if spec["position"]=="fractions" else 1 for spec in placements)
+        count = 0 if name in {"ARCH", "HA", "SMA", "LTS", "RTS", "SSS", "StrS"} else sum(placement_count(spec) for spec in placements)
         rules[name] = {**LABEL_LAYOUT_DEFAULTS, "plane_mode":"landmark", "plane_count":count,
                        "spacing_ratio":1/3 if count==2 else .3, "placements":placements}
     rules["LCarotid"]["when_labels_present"] = {
@@ -154,10 +153,18 @@ def _validate_label_names(name, field, labels):
         raise ValueError(f"{name}.{field} must contain distinct, non-empty label names")
 
 
+def placement_count(spec):
+    if spec["position"] == "fractions":
+        return len(spec["fractions"])
+    if spec["position"] == "fixed_spacing":
+        return spec["count"]
+    return 1
+
+
 def _validate_placement(name, placement, *, allow_fallback=True):
     fields = {"anchor","position","offset_mm","fractions","level","path_selection","scope",
               "fallback","when_connected_to","otherwise_level","fraction_reference","inlet_selection","outlet_selection","connection_fallback","fraction_range",
-              "reference_labels"}
+              "reference_labels", "count", "spacing_mm"}
     if not isinstance(placement,dict) or set(placement)-fields:
         raise ValueError(f"Invalid placement fields for {name}")
     anchor=placement.get("anchor")
@@ -184,10 +191,10 @@ def _validate_placement(name, placement, *, allow_fallback=True):
             not supports_connection_flow_fallback(name, anchor)):
         raise ValueError(f"{name}: connection_fallback is unavailable for this label and anchor")
     position=placement.get("position")
-    if not isinstance(position,str) or position not in {"near","fractions","random","before_end","after_start"}:
-        raise ValueError(f"{name} placement position must be near, fractions, random, before_end or after_start")
-    if anchor == "portal_common_trunk" and (name != "PV" or position not in {"fractions", "random"}):
-        raise ValueError(f"{name}: portal_common_trunk requires PV and fractions or random positioning")
+    if not isinstance(position,str) or position not in {"near","fractions","random","before_end","after_start","fixed_spacing"}:
+        raise ValueError(f"{name} placement position must be near, fractions, random, before_end, after_start or fixed_spacing")
+    if anchor == "portal_common_trunk" and (name != "PV" or position not in {"fractions", "random", "fixed_spacing"}):
+        raise ValueError(f"{name}: portal_common_trunk requires PV and fractions, random or fixed_spacing positioning")
     if anchor == "portal_inlet" and (name not in {"SMV", "SV"} or position not in {"near", "fractions"}):
         raise ValueError(f"{name}: portal_inlet requires SMV or SV and near or fractions positioning")
     if anchor == "ba_lpca_anterior_entry" and (name != "LPCA" or position not in {"fractions", "random"}):
@@ -210,7 +217,17 @@ def _validate_placement(name, placement, *, allow_fallback=True):
         raise ValueError(f"{name} fraction_reference requires fractions or random on a label path and flow_start or flow_end")
     if "fraction_range" in placement and position != "random":
         raise ValueError(f"{name}: fraction_range requires position=random")
-    if position == "random":
+    if position != "fixed_spacing" and {"count", "spacing_mm"} & placement.keys():
+        raise ValueError(f"{name}: count and spacing_mm require position=fixed_spacing")
+    if position == "fixed_spacing":
+        count, spacing = placement.get("count"), placement.get("spacing_mm")
+        if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 100000:
+            raise ValueError(f"{name}: fixed spacing requires a plane count from 1 to 100000")
+        if isinstance(spacing, bool) or not isinstance(spacing, (float, int)) or not math.isfinite(spacing) or spacing <= 0:
+            raise ValueError(f"{name}: fixed spacing requires positive spacing in mm")
+        if {"offset_mm", "fractions"} & placement.keys():
+            raise ValueError(f"{name}: fixed spacing uses count and spacing_mm")
+    elif position == "random":
         bounds = placement.get("fraction_range", [0.1, 0.9])
         if (not isinstance(bounds, list) or len(bounds) != 2
                 or any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in bounds)

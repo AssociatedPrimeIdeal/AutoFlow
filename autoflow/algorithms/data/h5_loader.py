@@ -18,6 +18,7 @@ from .correction_cache import (
 from .dual_venc import _load_legacy_dual_venc_h5
 from .input_parameters import apply_input_parameters, normalize_input_parameters
 from .h5_metadata import (
+    _case_segmentation_dataset,
     _coerce_h5_scalar_float,
     _coerce_h5_text_array,
     _coerce_h5_triplet,
@@ -26,6 +27,7 @@ from .h5_metadata import (
     _find_h5_dataset_from_scopes,
     _read_h5_value_from_scopes,
     _resolve_h5_data_group,
+    _stored_patient_grid,
 )
 from .normalization import (
     _flow_looks_like_phase_radians,
@@ -78,17 +80,16 @@ def load_h5_data(
         phase_is_corrected = len(corrected_text) == 1 and corrected_text[0].lower() in {"true", "yes", "1"}
         if phase_is_corrected:
             cfg.enabled = cfg.write_cache = reuse_existing_corr = False
-        VENC = _coerce_venc_array(group)
-        if VENC.shape == (3,) and group is not handle:
-            root_venc = _coerce_venc_array(handle)
-            if np.allclose(VENC, np.array([150.0, 150.0, 150.0], dtype=float)) and not np.allclose(root_venc, VENC):
-                VENC = root_venc
-        resolution = _coerce_h5_triplet(
-            _read_h5_value_from_scopes(scopes, "Resolution", default=np.array([1, 1, 1], dtype=float)),
-            default=np.array([1.0, 1.0, 1.0], dtype=float),
-            name="Resolution",
-            repeat_scalar=True,
-        )
+        VENC = _coerce_venc_array(*scopes)
+        image = _find_h5_dataset(group, "img_complex", "flow", "img")
+        stored_grid = _stored_patient_grid(group, image.shape[:3]) if image is not None else None
+        if stored_grid is None:
+            resolution = _coerce_h5_triplet(
+                _read_h5_value_from_scopes(scopes, "Resolution"), default=np.ones(3),
+                name="Resolution", repeat_scalar=True,
+            )
+        else:
+            resolution = stored_grid.spacing
         stored_origin = _read_h5_value_from_scopes(scopes, "Origin")
         origin_convention = _coerce_h5_text_array(
             _read_h5_value_from_scopes(scopes, "OriginConvention"),
@@ -125,13 +126,18 @@ def load_h5_data(
             # Do not overwrite caches tied to unchanged H5 acquisition metadata.
             cfg.write_cache = False
 
-        image = _find_h5_dataset(group, "img_complex", "flow", "img")
-        if image is not None and image.ndim >= 3 and min(image.shape[:3]) > 0:
+        normalized_grid = None
+        if stored_grid is not None:
+            if "resolution" in parameter_overrides:
+                stored_grid = stored_grid.with_spacing(stored_grid.shape, resolution)
+            normalized_grid = stored_grid.reoriented(spatial_order, target_spatial_order)
+            origin = normalized_grid.origin
+        elif image is not None and image.ndim >= 3 and min(image.shape[:3]) > 0:
             source_grid = GridSpec.axis_aligned(image.shape[:3], resolution, origin, axes=spatial_order)
             if stored_origin is not None and origin_convention == "stored_voxel_center":
                 origin = source_grid.canonical_origin()
 
-        seg_ds = _find_h5_dataset_from_scopes(scopes, "segmask", "segmentation", "seg")
+        seg_ds = _case_segmentation_dataset(handle, group)
         source_has_segmentation = seg_ds is not None
         if seg_ds is not None and bool(ignore_embedded_segmentation):
             seg_ds = None
@@ -148,6 +154,7 @@ def load_h5_data(
 
         meta = {
             "source_group": group_name,
+            "h5_group_count": len(candidate_names),
             "autoflow_source_path": str(handle.attrs.get("autoflow_source_path", "")),
             "source_has_segmentation": source_has_segmentation,
             "phase_is_corrected": phase_is_corrected,
@@ -159,6 +166,9 @@ def load_h5_data(
             "ignore_embedded_segmentation": bool(ignore_embedded_segmentation),
             "input_parameter_overrides": parameter_overrides,
         }
+
+        if normalized_grid is not None:
+            meta["native_affine_ras"] = normalized_grid.affine.tolist()
 
         if seg_ds is not None and seg_ds.name + "_geometry1mm" in handle:
             meta["geometry_cache_dataset"] = seg_ds.name + "_geometry1mm"
@@ -200,11 +210,14 @@ def load_h5_data(
                 loaded.source_group = group_name
                 loaded.metadata = dict(loaded.metadata or {})
                 loaded.metadata["input_parameter_overrides"] = parameter_overrides
+                loaded.metadata["h5_group_count"] = len(candidate_names)
                 loaded.metadata["source_has_segmentation"] = source_has_segmentation
                 loaded.metadata["phase_is_corrected"] = phase_is_corrected
                 if phase_is_corrected:
                     for report in loaded.metadata["background_phase_correction"].values():
                         report.update(applied=True, corr_source="already_corrected", skipped_reason="")
+                if normalized_grid is not None:
+                    loaded.metadata["native_affine_ras"] = normalized_grid.affine.tolist()
                 loaded.metadata["origin_convention_raw"] = origin_convention
                 loaded.metadata["origin_mm_raw"] = meta["origin_mm_raw"]
                 loaded.metadata.setdefault("h5_layout", "complex_img")
@@ -390,6 +403,7 @@ def load_h5_data(
                 config=cfg,
                 progress_callback=_progress_prefix(progress_callback, "h5_"),
                 cached_corr=cached_corr,
+                wrapped_input=flow_is_phase_radians,
                 **({} if correction_exclusion is None else {"excluded_voxels": correction_exclusion}),
             )
             corr_report["cache_name"] = "corr"

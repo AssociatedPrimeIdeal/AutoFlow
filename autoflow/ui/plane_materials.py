@@ -6,6 +6,7 @@ from matplotlib import colormaps
 
 from ..algorithms.surfaces import _extract_surface
 
+
 def _paint(mesh, rgb, alpha):
     colors = np.empty((mesh.n_points, 4), dtype=np.uint8)
     colors[:, :3] = rgb
@@ -87,7 +88,7 @@ def _sample_overlay(lumen, frame, ws, content):
     return _paint(image, rgb, np.uint8(finite) * 240)
 
 
-def plane_material(ws, plane, outline, material, region, rim_color=None, *, scalar_frame=None):
+def plane_material(ws, plane, outline, material, region, rim_color=None, *, scalar_frame=None, display_scale=1.0):
     cfg = ws.render_settings.get("plane_render_cfg", {})
     show_inner = cfg.get("show_inner_contour", False)
     selection = cfg.get("inner_content", "material")
@@ -95,7 +96,8 @@ def plane_material(ws, plane, outline, material, region, rim_color=None, *, scal
     center = np.asarray(plane.center) + np.asarray(ws.origin)
     normal = np.asarray(plane.normal, dtype=float)
     normal = normal / max(np.linalg.norm(normal), 1e-12)
-    rim = np.asarray(outline.points, dtype=float)
+    base_rim = np.asarray(outline.points, dtype=float)
+    rim = base_rim if display_scale == 1.0 else center + (base_rim - center) * display_scale
     lumen = None
     if region is not None and region.n_cells:
         lumen = _extract_surface(region).triangulate().clean()
@@ -105,14 +107,14 @@ def plane_material(ws, plane, outline, material, region, rim_color=None, *, scal
                 smoothing = ws.render_settings.get("viewer_display", {}).get("contours", {}).get("smoothing", .8)
                 lumen = _smooth_lumen_surface(lumen, smoothing * min(ws.resolution))
             # Enclose the actual ROI, including eccentric or oblique cuts.
-            r = rim - center
+            r = base_rim - center
             inward = np.cross(normal, np.roll(r, -1, axis=0) - r)
             limits = np.einsum("ij,ij->i", r, inward)
             if cfg.get("fit_lumen", False) and np.all(abs(limits) > 1e-8):
                 scale = max(1., 1.12 * np.max(((measured_points - center) @ inward.T) / limits))
-                rim = center + r * scale
+                rim = center + r * (scale * display_scale)
             else:
-                # Honour a user-specified aperture even for off-centre ROIs.
+                # Honour the visible aperture even for off-centre ROIs.
                 for vertex, axis in zip(rim, inward):
                     axis = axis * np.sign(np.dot(center-vertex, axis))
                     if lumen.n_points and np.any((lumen.points-vertex) @ axis < -1e-7):

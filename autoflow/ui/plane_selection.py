@@ -3,7 +3,7 @@
 from PySide6 import QtCore, QtWidgets
 
 from ..core.models import ObjectKind
-from .pressure_comparisons import PAIR_METHODS, PressureComparisonMixin
+from .pressure_comparisons import PAIR_METHODS, PAIR_METHOD_HELP, PressureComparisonMixin
 
 
 class PlaneSelectionMixin(PressureComparisonMixin):
@@ -102,6 +102,7 @@ class PlaneSelectionMixin(PressureComparisonMixin):
         for method in PAIR_METHODS:
             action = pressure.addAction(self._pressure_method_label(method))
             action.setData(method)
+            action.setToolTip(PAIR_METHOD_HELP[method])
             if available_pair:
                 reason = self._pressure_pair_unavailable(pair, method)
                 action.setEnabled(not reason)

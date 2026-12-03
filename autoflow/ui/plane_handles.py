@@ -3,7 +3,7 @@
 import numpy as np
 import pyvista as pv
 from vtkmodules.vtkInteractionWidgets import vtkHandleWidget, vtkSphereHandleRepresentation
-from vtkmodules.vtkRenderingCore import vtkBillboardTextActor3D, vtkTextActor
+from vtkmodules.vtkRenderingCore import vtkBillboardTextActor3D
 
 
 class PlaneDragHandles:
@@ -70,18 +70,6 @@ class PlaneDragHandles:
             label.UseBoundsOff()
             self.renderer.AddActor(label)
             self.axis_labels.append(label)
-        self.help = vtkTextActor()
-        self.help.SetInput("Drag a cyan center to move\nDrag orange endpoints in the lower 2D views to rotate\nDone to save | Esc to cancel")
-        self.help.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
-        self.help.SetPosition(0.02, 0.97)
-        prop = self.help.GetTextProperty()
-        prop.SetFontSize(14)
-        prop.SetVerticalJustificationToTop()
-        prop.SetColor(1, 1, 1)
-        prop.SetBackgroundColor(0.04, 0.06, 0.08)
-        prop.SetBackgroundOpacity(0.75)
-        self.help.PickableOff()
-        self.scene._hud_renderer.AddViewProp(self.help)
         plotter._autoflow_plane_widget_dispatch = self.dispatch
 
     def _start(self, callback):
@@ -146,7 +134,6 @@ class PlaneDragHandles:
             widget.SetInteractor(None)
         for actor in self.labels + self.axis_labels + [actor for actor, _ in self.guides]:
             self.renderer.RemoveActor(actor)
-        self.scene._hud_renderer.RemoveViewProp(self.help)
         self.handles.clear()
         self.labels.clear()
         self.axis_labels.clear()

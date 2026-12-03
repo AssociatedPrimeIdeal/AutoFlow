@@ -175,7 +175,7 @@ DEFAULT_PLANE_LABEL_CFG = {
 }
 
 DEFAULT_PLANE_RENDER_CFG = {
-    "plane_size_mm": 12.0,
+    "plane_size_mm": 24.0,
     "outline_style": "ring",
     "material": "glass",
     "fit_lumen": False,

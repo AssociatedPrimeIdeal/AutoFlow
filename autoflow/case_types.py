@@ -307,8 +307,8 @@ class LoadedCase:
 
     @property
     def grid(self):
-        from .grid import GridSpec
-        return GridSpec.axis_aligned(self.mag.shape[:3], self.resolution, self.origin)
+        from .grid import native_grid
+        return native_grid(self.mag.shape[:3], self.resolution, self.origin, self.metadata)
 
 
 @dataclass

@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 from ...config import DEFAULT_SKELETON_LABEL_MAP
 from .channels import (
-    _ensure_nnunet_mag_flow, _nnunet_spatial_affine, _ordered_mapping_values,
+    _ensure_nnunet_mag_flow, _nnunet_spatial_affine, _nnunet_export_affine, _ordered_mapping_values,
     _parse_nnunet_label_map, _parse_nnunet_temporal_channel, _prepare_nnunet_inputs,
 )
 from .io import _sanitize_nnunet_artifact_token
@@ -36,6 +36,7 @@ def generate_nnunet_4d_auto_segmentation(
     num_processes_preprocessing=0,
     num_processes_segmentation_export=None,
     artifact_prefix="",
+    native_affine_ras=None,
     runner=None,
     progress_callback=None,
     grouped_preprocessing=None,
@@ -133,4 +134,5 @@ def generate_nnunet_4d_auto_segmentation(
         progress_callback, t_total_start, origin=origin, python_executable=inference_python,
         gpu_memory_limit_gb=gpu_memory_limit_gb, ram_memory_limit_gb=ram_memory_limit_gb,
         prediction_mode=prediction_mode, device_plan=device_plan,
+        artifact_affine=_nnunet_export_affine(mag.shape[:3], native_affine_ras),
     )

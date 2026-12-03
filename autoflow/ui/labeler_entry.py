@@ -14,7 +14,7 @@ def save_sidecar(mask, destination):
     header = {'space': 'right-anterior-superior', 'space directions':
               np.vstack((affine[:3, :3].T, [np.nan]*3)) if original.ndim == 4 else affine[:3, :3].T,
               'space origin': affine[:3, 3], 'kinds': ['domain']*3 + (['list'] if original.ndim == 4 else []),
-              'encoding': 'gzip'}
+              'space units': ['mm'] * 3, 'encoding': 'gzip'}
     labels = mask.header.get('SpatioTemporalLabelerLabels')
     if labels:
         header['SpatioTemporalLabelerLabels'] = labels
@@ -23,6 +23,39 @@ def save_sidecar(mask, destination):
         temporary = Path(directory)/destination.name
         nrrd.write(str(temporary), original, header=header, index_order='F')
         os.replace(temporary, destination)
+
+
+class ActiveHistoryMixin:
+    """Keep the AutoFlow-launched Labeler on its active mask or image when undoing."""
+
+    def _active_history_index(self, stack):
+        image, active_mask = self.active_image, self.active_mask
+        for index in range(len(stack) - 1, -1, -1):
+            command = stack[index]
+            mask = getattr(command, "mask", None)
+            if mask is not None:
+                if mask is active_mask and image is not None and image.compatible_with(mask):
+                    return index
+            elif image is not None and getattr(command, "image", None) is image:
+                return index
+        return None
+
+    def undo(self):
+        index = self._active_history_index(self._undo_stack)
+        if index is not None:
+            self._undo_stack.append(self._undo_stack.pop(index))
+            super().undo()
+
+    def redo(self):
+        index = self._active_history_index(self._redo_stack)
+        if index is not None:
+            self._redo_stack.append(self._redo_stack.pop(index))
+            super().redo()
+
+    def _update_enabled_state(self):
+        super()._update_enabled_state()
+        self.undo_action.setEnabled(self._active_history_index(self._undo_stack) is not None)
+        self.redo_action.setEnabled(self._active_history_index(self._redo_stack) is not None)
 
 
 def main():
@@ -50,7 +83,10 @@ def main():
                                      f'{options.save_sidecar}\n{exc}\nRetry Save after fixing the destination.')
                 return False
         return saved
-    MainWindow._save_specific_mask = save
+    class AutoFlowLabelerWindow(ActiveHistoryMixin, MainWindow):
+        _save_specific_mask = save
+
+    labeler.MainWindow = AutoFlowLabelerWindow
     return labeler.main(rest)
 
 

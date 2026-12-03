@@ -1,7 +1,7 @@
 """Plane measurements and explicit reasons for unavailable samples."""
 
 import numpy as np
-from ..core.plane_state import metric_family, metric_validity
+from ..core.plane_state import metric_family, metric_validity, selected_metric
 
 _FLOW_CURVES = [
     ("flowrate_signed_mL_s", "Flowrate (mL/s)"),
@@ -26,6 +26,38 @@ PLANE_CYCLE_OPTIONS = [
 ]
 
 
+def remember_unsampled_curves(workspace, index, updated, reason):
+    """Keep only missing display series outside committed measurements and exports."""
+    plane = workspace.planes[index]
+    previous = selected_metric(workspace, index, current_only=False) or {}
+    history = dict(getattr(plane, "_previous_display_curves", {}))
+    for key, _label in _DERIVED_CURVES:
+        if updated.get(key) is not None:
+            history.pop(key, None)
+        elif previous.get(key) is not None:
+            history[key] = {
+                key: previous[key],
+                "stale_reason": previous.get("stale_reason") or reason,
+                "velocity_revision": previous.get("velocity_revision", 0),
+                "sample_valid_t": previous.get("sample_valid_t", []),
+                "wss_wall_valid_sample_count_t": previous.get("wss_wall_valid_sample_count_t"),
+            }
+    plane._previous_display_curves = history
+
+
+def previous_curve_metric(workspace, index, key=None):
+    previous = selected_metric(workspace, index, current_only=False) or {}
+    if not 0 <= index < len(workspace.planes):
+        return previous
+    history = getattr(workspace.planes[index], "_previous_display_curves", {})
+    if key is not None:
+        if previous.get(key) is None and key in history:
+            return dict(history[key], _historical_curve=True)
+        return previous
+    return {**{k: record[k] for k, record in history.items()},
+            **{k: value for k, value in previous.items() if value is not None}}
+
+
 def measurement_options(metric):
     metric = metric or {}
     return _FLOW_CURVES + [(key, label) for key, label in _DERIVED_CURVES if metric.get(key) is not None]
@@ -38,10 +70,10 @@ def measurement_unavailable_reason(workspace, plane_index, metric, key):
     preview = bool(metric and metric.get('_preview'))
     original = metric if preview else plane.metrics or metric or {}
     if not metric or (not preview and original and metric_validity(plane, original) != 'current'):
-        return 'Flow preview is updating. Done fixes the plane and updates its measurements.'
+        return 'Flow preview is updating. Apply fixes the plane and updates its measurements.'
     family = metric_family(key)
     if preview and family:
-        return 'Derived plane measurements update after Done.'
+        return 'Derived plane measurements update after applying the draft.'
     stale = workspace.input_state.metadata.get('stale_metric_families', [])
     if family and (family in stale or original.get('field_validity', {}).get(family) == 'stale'):
         return f'{family.upper()} results are stale. Run Hemodynamics → Advanced Metrics, then update plane metrics.'
@@ -62,6 +94,8 @@ def measurement_unavailable_reason(workspace, plane_index, metric, key):
     values = np.asarray(value, dtype=float).reshape(-1)
     if values.size and np.any(np.isfinite(values)):
         return ''
+    if family == 'wss' and 'wss_wall_valid_sample_count_t' in metric:
+        return 'No valid wall samples on this plane in any phase. Check the contour and WSS surface coverage.'
     if family == 'pressure':
         counts = metric.get('relative_pressure_valid_cell_count_t' if key.startswith('relative_pressure_')
                             else 'pressure_gradient_valid_cell_count_t', [])

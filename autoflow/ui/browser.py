@@ -2,12 +2,33 @@
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .theme import interface_accent, theme_colors
+
 
 VIEW_KEY_ROLE = int(QtCore.Qt.UserRole) + 21
 
 
+class _ContextStackItem(QtWidgets.QWidgetItem):
+    """Ask the active page for its height during the parent layout pass."""
+
+    def hasHeightForWidth(self):
+        page = self.widget().currentWidget()
+        return page is not None and page.hasHeightForWidth()
+
+    def heightForWidth(self, width):
+        return self.widget().heightForWidth(width)
+
+    def minimumHeightForWidth(self, width):
+        return self.heightForWidth(width)
+
+
 class ContextStack(QtWidgets.QStackedWidget):
     """Size the inspector from the active page, rather than its longest page."""
+
+    def add_to(self, layout):
+        self.setParent(layout.parentWidget())
+        layout.addItem(_ContextStackItem(self))
+        self.show()
 
     def sizeHint(self):
         page = self.currentWidget()
@@ -15,6 +36,13 @@ class ContextStack(QtWidgets.QStackedWidget):
 
     def minimumSizeHint(self):
         return QtCore.QSize(0, 0)
+
+    def heightForWidth(self, width):
+        page = self.currentWidget()
+        if page is None:
+            return 0
+        height = page.heightForWidth(width)
+        return height if height >= 0 else page.sizeHint().height()
 
 
 class BrowserDelegate(QtWidgets.QStyledItemDelegate):
@@ -40,6 +68,10 @@ class BrowserDelegate(QtWidgets.QStyledItemDelegate):
             painter.drawPath(path)
             painter.drawEllipse(QtCore.QPointF(3, 12), 1.5, 1.5)
             painter.drawEllipse(QtCore.QPointF(13, 4), 1.5, 1.5)
+        elif kind == 'segmentation':
+            painter.drawRoundedRect(QtCore.QRectF(2, 2, 12, 12), 2, 2)
+            painter.drawLine(4, 8, 12, 8)
+            painter.drawLine(8, 4, 8, 12)
         elif kind == 'flow':
             for y, end in ((4, 12), (8, 14), (12, 10)):
                 painter.drawLine(QtCore.QPointF(2, y), QtCore.QPointF(end, y))
@@ -91,17 +123,35 @@ class BrowserDelegate(QtWidgets.QStyledItemDelegate):
         self.initStyleOption(styled, index)
         styled.features &= ~QtWidgets.QStyleOptionViewItem.HasCheckIndicator
         text = str(index.siblingAtColumn(1).data() or '').lower()
+        kind = 'layers'
+        tone = None
         if text in {'path', 'branch', 'skeleton', 'graph', 'analysis branch', 'connection'}:
-            kind = 'path'
+            kind, tone = 'path', 'geometry'
         elif text == 'plane':
-            kind = 'plane'
+            kind, tone = 'plane', 'edit'
         elif text == 'flow':
-            kind = 'flow'
+            kind, tone = 'flow', 'measure'
+        elif text == 'segmentation':
+            kind, tone = 'segmentation', 'measure'
         elif text in {'aux', 'metric'}:
             kind = 'volume'
+            tone = 'review' if text == 'metric' else None
+        group = index.parent()
+        while group.isValid() and group.parent().isValid():
+            group = group.parent()
+        if group.isValid():
+            group_name = str(group.data() or '')
+            for prefix, title in (('segmask', 'Segmentation'), ('skeleton', 'Skeleton'),
+                                  ('graph', 'Graph'), ('forks', 'Forks')):
+                if styled.text == f'{prefix}_{group_name}':
+                    styled.text = title
+                    break
         else:
-            kind = 'layers'
-        styled.icon = self._icon(kind, option.palette.color(QtGui.QPalette.Text))
+            styled.font.setWeight(QtGui.QFont.Weight.DemiBold)
+            styled.backgroundBrush = QtGui.QBrush(QtGui.QColor(theme_colors(styled.widget)['inset']))
+        color = (QtGui.QColor(interface_accent(tone, styled.widget)) if tone
+                 else option.palette.color(QtGui.QPalette.Text))
+        styled.icon = self._icon(kind, color)
         styled.decorationSize = QtCore.QSize(16, 16)
         styled.features |= QtWidgets.QStyleOptionViewItem.HasDecoration
         widget = styled.widget

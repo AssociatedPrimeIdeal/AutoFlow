@@ -67,6 +67,11 @@ def case_output_id(case, entrypoint):
     path = os.path.normcase(os.path.realpath(source))
     identity = (entrypoint, path, str(getattr(case, "source_group", "") or "").strip("/"),
                 case_venc_mode(case))
+    # A DICOM re-import can supersede a legacy conversion of the same folder.
+    # Bind calibrated results separately so old measurements and masks survive.
+    preview = metadata.get("preview") or {}
+    if metadata.get("dicom_source_directory") and preview.get("stored_affine_ras") is not None:
+        identity += (preview.get("shape"), preview["stored_affine_ras"])
     return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode("utf8")).hexdigest()
 
 

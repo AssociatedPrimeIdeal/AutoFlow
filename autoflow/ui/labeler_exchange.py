@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
+import re
 from pathlib import Path
 import shutil
 import time
@@ -38,11 +39,26 @@ class LabelerExchangeSession:
 LABELER_FEATURES = ("mag", "flow_x", "flow_y", "flow_z", "pcmra")
 
 
-def labeler_sidecar_path(source):
+def labeler_sidecar_path(source, source_group=None, *, group_count=None):
     path = Path(source) if source else None
     if path is None or path.suffix.lower() not in {'.h5', '.hdf5'}:
         return None
-    return path.with_name(path.stem + '_segmentation.seq.nrrd')
+    group = str(source_group or "").strip("/")
+    # Restored workspaces can predate group_count in the loader metadata.
+    if group_count is None and path.is_file():
+        import h5py
+        from ..algorithms.data.h5_metadata import _discover_h5_data_group_names
+        try:
+            with h5py.File(path, "r") as handle:
+                group_count = len(_discover_h5_data_group_names(handle))
+        except OSError:
+            pass
+    suffix = ""
+    if (group_count is None and group) or (group_count is not None and group_count > 1):
+        readable = re.sub(r"[^A-Za-z0-9_-]+", "_", group).strip("_")[:40] or ("group" if group else "root")
+        digest = hashlib.sha256(group.encode("utf-8")).hexdigest()[:12]
+        suffix = f"__{readable}-{digest}"
+    return path.with_name(f"{path.stem}{suffix}_segmentation.seq.nrrd")
 
 
 def labeler_features(additional=()):
@@ -88,17 +104,15 @@ def _array_digest(array):
     return digest.hexdigest()
 
 
-def _save_nrrd_sequence(path, volume, resolution, origin):
+def _save_nrrd_sequence(path, volume, grid):
     """Write float32 XYZT, raw/little-endian, without copying a full 4D field."""
-    spacing = np.asarray(resolution, dtype=float).reshape(3)
-    translation = np.asarray(origin, dtype=float).reshape(3)
     vector = lambda values: "(" + ",".join(f"{value:.17g}" for value in values) + ")"
-    directions = " ".join(vector(row) for row in np.diag(spacing)) + " none"
+    directions = " ".join(vector(row) for row in grid.affine[:3, :3].T) + " none"
     header = "\n".join((
         "NRRD0005", "type: float", "dimension: 4", "space: right-anterior-superior",
         "sizes: " + " ".join(str(value) for value in volume.shape),
         "space directions: " + directions, "kinds: domain domain domain list",
-        "endian: little", "encoding: raw", "space origin: " + vector(translation), "", "",
+        "endian: little", "encoding: raw", 'space units: "mm" "mm" "mm"', "space origin: " + vector(grid.origin), "", "",
     ))
     with open(path, "wb") as stream:
         stream.write(header.encode("ascii"))
@@ -123,9 +137,10 @@ def export_labeler_exchange(directory, metadata, mag, flow, segmentation, resolu
     manifest_path = directory / "exchange.json"
     metadata = dict(metadata)
     metadata.pop("features", None)
-    metadata.update(schema_version=4,
-                    resolution=[float(value) for value in resolution],
-                    origin=[float(value) for value in origin],
+    from ..algorithms.segmentation.io import _export_grid
+    grid = _export_grid(segmentation.shape[:3], resolution, origin, metadata.get("affine"))
+    metadata.update(schema_version=5, affine=grid.affine.tolist(),
+                    resolution=grid.spacing.tolist(), origin=grid.origin.tolist(),
                     mag_shape=list(mag.shape), flow_shape=list(flow.shape),
                     segmentation_shape=list(segmentation.shape))
     # PC-MRA depends on both inputs; component images only on their own channel.
@@ -146,7 +161,7 @@ def export_labeler_exchange(directory, metadata, mag, flow, segmentation, resolu
     if not isinstance(saved_digests, dict):
         saved_digests = {}
     same_label_context = all(saved.get(key) == metadata.get(key)
-                             for key in ("source_id", "resolution", "origin", "segmentation_shape"))
+                             for key in ("source_id", "affine", "resolution", "origin", "segmentation_shape"))
     reuse_labels = same_label_context and label_path.is_file() and saved.get("seed_digest") == seed_digest
     if same_label_context and label_path.is_file() and not reuse_labels:
         try:
@@ -180,11 +195,11 @@ def export_labeler_exchange(directory, metadata, mag, flow, segmentation, resolu
         with task_scope(token), tempfile.TemporaryDirectory(prefix=".autoflow_labeler_", dir=directory) as temp_dir:
             temporary = Path(temp_dir) / path.name
             if is_label:
-                save_segmentation_file(temporary, volume, resolution=resolution, origin=origin,
+                save_segmentation_file(temporary, volume, affine=grid.affine,
                                        provenance={"source": "autoflow_spatiotemporal_labeler_exchange",
                                                    "created_at": segmentation_timestamp()})
             else:
-                _save_nrrd_sequence(temporary, volume, resolution, origin)
+                _save_nrrd_sequence(temporary, volume, grid)
             check_cancelled()
             os.replace(temporary, path)
         return path.name

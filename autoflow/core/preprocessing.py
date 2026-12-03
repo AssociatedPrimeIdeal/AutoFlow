@@ -214,6 +214,9 @@ def preprocessing_output(workspace, directory, kind, arrays, provenance):
             for key, value in arrays.items():
                 check_cancelled()
                 handle.create_dataset(key, data=value, compression="lzf", shuffle=True)
+            if workspace.input_state.metadata.get("native_affine_ras") is not None:
+                from ..grid import workspace_grid
+                handle["StoredAffineRAS"] = workspace_grid(workspace).affine
             handle.attrs["Resolution"] = workspace.resolution
             handle.attrs["Origin"] = workspace.origin
             handle.attrs["SpatialOrder"] = CANONICAL_AXES

@@ -346,8 +346,11 @@ class GeometryEditingMixin:
         draft = self._geometry_draft
         if draft is None:
             return
-        self._geometry_mesh('nodes', draft.points[sorted(draft.nodes)] if draft.nodes else [], size=9)
-        self._geometry_mesh('edges', draft.points, draft.edges[sorted(draft.edge_ids)] if draft.edge_ids else [], width=5)
+        selection_color = "#ffb347"
+        self._geometry_mesh("nodes", draft.points[sorted(draft.nodes)] if draft.nodes else [],
+                            color=selection_color, size=9)
+        self._geometry_mesh("edges", draft.points, draft.edges[sorted(draft.edge_ids)] if draft.edge_ids else [],
+                            color=selection_color, width=5)
         self._geometry_undo.setEnabled(bool(draft.undo_stack))
         self._geometry_redo.setEnabled(bool(draft.redo_stack))
         self._geometry_undo.setToolTip(('Undo '+draft.undo_stack[-1][0] if draft.undo_stack else 'Undo')+' (Ctrl+Z)')
@@ -566,14 +569,13 @@ class GeometryEditingMixin:
         self._edit_info_label.setToolTip(title)
         self._edit_panel.show()
         self.ortho_viewer.set_selected_plane(None)
-        self._sync_image_preset()
         self.steps_group.hide()
         self._geometry_splitter_sizes = self.mid_splitter.sizes()
         self._geometry_bottom_visible = self.mid_splitter.widget(1).isVisible()
         self.mid_splitter.widget(1).hide()
         self.workflow_tabs.setEnabled(False)
         self.btn_delete_obj.setEnabled(False)
-        controls = [getattr(self, name, None) for name in ('btn_add_plane', 'btn_edit_plane', 'check_plane_unlocked')]
+        controls = [getattr(self, name, None) for name in ('btn_add_plane', 'btn_edit_plane')]
         controls += getattr(self, '_input_case_actions', [])
         self._geometry_locked_controls = [(control, control.isEnabled()) for control in controls if control is not None]
         for control, _ in self._geometry_locked_controls:
@@ -609,7 +611,6 @@ class GeometryEditingMixin:
         self._geometry_draft = None
         self._geometry_source = None
         self._selected_plane_index = -1
-        self._sync_image_preset()
         self._update_geometry_edit_actions()
         self._restore_edit_visibility()
         self.scene.sync_from_workspace()

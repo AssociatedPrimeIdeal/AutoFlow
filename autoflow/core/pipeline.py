@@ -1246,12 +1246,41 @@ class PipelineEngine:
         ws.remove_object_by_data_key("noise_region")
         ws.clear_streamlines()
         ws.clear_pathlines()
-        for plane in ws.planes:
-            if plane.metrics:
-                plane.metrics = dict(plane.metrics, validity="stale", stale_reason="Working velocity changed")
-        ws.derived.plane_metrics = [dict(plane.metrics) for plane in ws.planes]
-        for result in ws.derived.pwv_results:
-            result.update(validity="stale", stale_reason="Working velocity changed")
+        meta = ws.input_state.metadata
+        old_revision = int(meta.get("velocity_revision", 0))
+        meta["velocity_revision"] = old_revision + 1
+        derived = ws.derived
+        stale_families = set(meta.get("stale_metric_families", []))
+        for name, present in (("wss", bool(derived.wss_surfaces) or derived.wss_volume is not None),
+                              ("pressure", derived.pressure_gradient_array is not None or derived.relative_pressure_array is not None),
+                              ("vortex", derived.vorticity_array is not None)):
+            if present or name in derived.artifact_signatures:
+                stale_families.add(name)
+        meta["stale_metric_families"] = sorted(stale_families)
+        for index, plane in enumerate(ws.planes):
+            previous = plane.metrics or (derived.plane_metrics[index] if index < len(derived.plane_metrics) else {})
+            if previous:
+                plane.metrics = dict(previous, validity="stale", stale_reason="Working velocity changed",
+                                     velocity_revision=previous.get("velocity_revision", old_revision))
+        for record in derived.pwv_results:
+            record.update(validity="stale", stale_reason="Working velocity changed")
+        # Keep reviewed curve values and independent source TKE. Discard the
+        # previous velocity-derived fields so displays and exports cannot reuse them.
+        qc = dict(derived.plane_qc)
+        if any(p.metrics for p in ws.planes):
+            qc.update(validity="stale", stale_reason="Working velocity changed")
+        ws.derived = DerivedResults(
+            plane_metrics=[dict(plane.metrics) for plane in ws.planes],
+            plane_qc=qc, plane_pressure_comparisons=derived.plane_pressure_comparisons,
+            pwv_results=derived.pwv_results, pwv_planes=derived.pwv_planes,
+            tke_array=derived.tke_array, tke_volume=derived.tke_volume,
+            artifact_signatures={k: v for k, v in derived.artifact_signatures.items() if k == "tke"},
+            pixelwise_export={k: v for k, v in derived.pixelwise_export.items()
+                              if k in {"tke", "tke_time", "spacing", "origin"}},
+        )
+        for key in ("pwv_planes", "wss_surface_live", "pressure_gradient_volume", "relative_pressure_volume",
+                    "vorticity_magnitude_volume", "q_criterion_volume", "swirling_strength_volume"):
+            ws.remove_object_by_data_key(key)
         ws.analysis_revision += 1
 
     @staticmethod
@@ -1476,24 +1505,30 @@ class PipelineEngine:
             current = ws.flow_high if side == "hv" else ws.flow_low if side == "lv" else ws.flow_raw
             venc = np.asarray(info[side + "_venc"] if dual else ws.venc, dtype=np.float32)
             if phase is None or (dual and current is None):
-                ws.phase_unwrap_result = {"skipped": True, "reason": "wrapped_phase_unavailable"}
-                ws.pipeline.mark_done(StepId.UNWRAP_PHASE, skipped=True)
+                if "flow_unwrapped" not in ws.phase_unwrap_result:
+                    ws.phase_unwrap_result = {"skipped": True, "reason": "wrapped_phase_unavailable"}
+                    ws.pipeline.mark_done(StepId.UNWRAP_PHASE, skipped=True)
                 return StepResult(StepId.UNWRAP_PHASE, True, True,
                                   f"Phase unwrapping skipped: wrapped phase unavailable for {side.upper()}")
             result = self._unwrap_encoding(ws, phase, current, venc)
             if isinstance(result, StepResult):
-                if result.skipped:
-                    if "flow_unwrapped" not in ws.phase_unwrap_result:
-                        ws.phase_unwrap_result = {"skipped": True, "reason": "empty_mask"}
+                if result.skipped and "flow_unwrapped" not in ws.phase_unwrap_result:
+                    ws.phase_unwrap_result = {"skipped": True, "reason": "empty_mask"}
                     ws.pipeline.mark_done(StepId.UNWRAP_PHASE, skipped=True)
                 return result
+            result["phase_wrapped"] = phase
+            result["venc_cm_s"] = venc
             results[side] = result
         check_cancelled()
         result = results[sides[-1]]
-        result["target"] = target
+        result["target"] = target if dual else (info.get("selected_mode") or "selected")
         result["active"] = True
         if target == "both":
-            result["mask_used_lv"] = results["lv"]["mask_used"]
+            # The visible overlays use HV. Preserve the full LV result using
+            # flat keys supported by workspace snapshot serialization.
+            for key in ("phase_wrapped", "phase_unwrapped", "flow_unwrapped", "venc_cm_s",
+                        "wrap_count", "wrap_mask", "mask_used"):
+                result[key + "_lv"] = results["lv"][key]
             result["encodings"] = {side: {"statistics": value.get("statistics", {}),
                                             "elapsed_sec": value.get("elapsed_sec")}
                                     for side, value in results.items()}
@@ -1513,6 +1548,8 @@ class PipelineEngine:
                 ws.flow_input = np.array(ws.flow_raw if ws.flow_raw is not None else
                                          ws.phase_wrapped * (np.asarray(ws.venc) / np.pi), dtype=np.float32)
             ws.flow_raw = result["flow_unwrapped"]
+            self._mark_velocity_downstream_pending(ws)
+        result["velocity_revision"] = ws.input_state.metadata["velocity_revision"]
         ws.phase_unwrap_result = result
         ws.remove_object_by_data_key("phase_wrap_mask")
         ws.remove_object_by_data_key("phase_wrap_count")
@@ -1565,8 +1602,6 @@ class PipelineEngine:
             backend_weightmask = np.asarray(pcmra * confidence[..., None], dtype=np.float32)
             mask = np.broadcast_to(confidence[..., None] > 0, phase_shape).copy()
         if not np.any(mask):
-            ws.phase_unwrap_result = {"skipped": True, "reason": "empty_mask"}
-            ws.pipeline.mark_done(StepId.UNWRAP_PHASE, skipped=True)
             return StepResult(StepId.UNWRAP_PHASE, True, True, "Phase unwrapping skipped: mask is empty")
         params = {
             "tfc": bool(getattr(cfg, "tfc", True)),
@@ -1619,6 +1654,7 @@ class PipelineEngine:
             self._invalidate_dual_venc_reconstruction(ws)
         else:
             ws.flow_raw = np.asarray(ws.flow_input, dtype=np.float32).copy()
+            self._mark_velocity_downstream_pending(ws)
         ws.pipeline.completed.pop(StepId.UNWRAP_PHASE.value, None)
         ws.pipeline.skipped.pop(StepId.UNWRAP_PHASE.value, None)
         ws.phase_unwrap_result["active"] = False
@@ -2314,7 +2350,8 @@ class PipelineEngine:
                 )
         for payload in plane_pixelwise:
             payload["measurement_noise"] = dict(ws.measurement_noise_result)
-        metrics = [dict(metric, measurement_noise=dict(ws.measurement_noise_result), roi_geometry_source=geometry.source,
+        metrics = [dict(metric, velocity_revision=int(ws.input_state.metadata.get("velocity_revision", 0)),
+                        measurement_noise=dict(ws.measurement_noise_result), roi_geometry_source=geometry.source,
                         roi_spacing_mm=geometry.spacing.tolist(), roi_geometry_policy=QUANTITATIVE_POLICY)
                    for metric in metrics]
         metrics = [stamp_metric(plane, metric, i) for i, (plane, metric) in enumerate(zip(ws.planes, metrics))]
@@ -2323,7 +2360,7 @@ class PipelineEngine:
         generated_qc = dict(ws.derived.plane_qc or {})
         generated_layout = generated_qc.get("plane_layout", generated_qc)
         if isinstance(generated_layout, dict) and (
-                generated_layout.get("plane_mode") == "manual"
+                generated_layout.get("plane_mode") in {"manual", "imported"}
                 or any(key in generated_layout for key in ("paths", "failure_policy", "errors"))):
             qc = dict(qc or {})
             plane_layout = dict(generated_layout)
@@ -2362,13 +2399,84 @@ class PipelineEngine:
         payload = build_plane_records(ws)
         save_planes_json(ws, out_path, source_path=source_path, payload=payload)
         save_planes_h5(ws, os.path.join(out_dir, "planes.h5"), source_path=source_path, payload=payload)
+        if ws._defer_preprocess_qc and ws.paths.output_case_id:
+            from ..plane_io import save_case_plane_recovery
+            save_case_plane_recovery(os.path.join(out_dir, "plane_recovery.json"), ws, payload)
         return out_path
+
+    def restore_case_plane_recovery(self, ws, log, *, progress_callback=None):
+        """Reopen the committed plane geometry for this GUI case on the loaded grid."""
+        path = os.path.join(self._output_dir(ws, reserve=False), "plane_recovery.json")
+        if not ws.paths.output_case_id or not os.path.isfile(path):
+            return
+        from ..plane_io import restore_case_plane_records
+
+        try:
+            payload = load_plane_position_payload(path)
+            if payload.get("schema") != "autoflow.plane_recovery.v1" or payload.get("case_id") != ws.paths.output_case_id:
+                return
+            candidate = ws.copy_for_task()
+            paths = [np.asarray(points, dtype=float).reshape(-1, 3) for points in payload["paths"]]
+            if any(len(points) < 2 or not np.all(np.isfinite(points)) for points in paths):
+                raise ValueError("Saved centerlines contain invalid points.")
+            candidate.centerline_paths = paths
+            candidate.path_info = payload["path_info"]
+            planes = restore_case_plane_records(payload, candidate, keep_path_indices=True)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            log(f"Saved planes could not be restored: {exc}")
+            return
+        if not planes:
+            return
+        for index in range(len(paths)):
+            info = candidate.path_info[index] if index < len(candidate.path_info) else {}
+            group = str(info.get("group_name") or "")
+            candidate.add_object(name=f"path {index}", kind=ObjectKind.BRANCH,
+                data_key=self._group_data_key("smooth_path", group, index), group_name=group,
+                browser_color=candidate.skeleton_params.browser_color_for_group(group),
+                color=candidate.skeleton_params.scene_color_for_group(group, "path"), line_width=3)
+        self._install_plane_layout(candidate, planes, {"plane_mode": "restored", "source_file": path}, write_output=False)
+        ws.__dict__.update(vars(candidate))
+        log(f"Restored {len(planes)} saved planes and their centerlines.")
+        try:
+            self._measure_restored_planes(ws, progress_callback)
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            log(f"Saved planes were restored. Their measurements could not be updated: {exc}")
+
+    def _measure_restored_planes(self, ws, progress_callback, *, save=False):
+        if ws.has_flow() and not ws.needs_dual_venc_reconstruction():
+            metrics, _, _ = self._compute_plane_metrics_internal(
+                ws, save=save, include_derived=False, use_multithread=ws.derived_params.use_multithread,
+                progress_callback=progress_callback)
+            if metrics:
+                ws.pipeline.mark_done(StepId.COMPUTE_PLANE_METRICS)
 
     def _step_import_plane_positions(self, ws, *, write_output=True):
         if not ws.data_loaded:
             raise ValueError("Load the target data before placing planes from a file")
         source = str(ws.plane_gen_params.positions_file).strip()
         payload = load_plane_position_payload(source)
+        if ws.plane_gen_params.import_mode == "restore":
+            from ..plane_io import restore_case_plane_records
+            if any(not isinstance(record, dict) or "roi_edit_operations" not in record and "roi_polygon_uv_mm" not in record
+                   for record in payload["planes"]):
+                raise ValueError("Choose the case's planes.json results file to restore saved contours.")
+            if any(int(record.get("path_index", -1)) >= 0 for record in payload["planes"]):
+                if not (ws.centerline_paths_smooth or ws.centerline_paths) and ws.segmask_raw is not None:
+                    self._step_generate_graph(ws, write_output=False)
+            planes = restore_case_plane_records(payload, ws)
+            if not planes:
+                raise ValueError("The saved results contain no planes.")
+            qc = {"plane_mode": "restored", "source_file": source}
+            self._install_plane_layout(ws, planes, qc, write_output=False)
+            from ..task_control import report_progress
+            self._measure_restored_planes(ws, report_progress, save=write_output)
+            if write_output:
+                self._save_planes_json(ws)
+                save_plane_positions(ws, os.path.join(self._output_dir(ws), "plane_positions.json"),
+                                     source_path=str(ws.paths.flow_path or ""))
+            return StepResult(StepId.GENERATE_PLANES, True, False, f"Restored {len(planes)} planes from {source}")
         imported, report = project_planes_to_workspace(
             payload, ws, mapping_mode=ws.plane_gen_params.import_mode, return_report=True)
         if not imported:

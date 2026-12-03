@@ -6,7 +6,7 @@
 
 ## 1　打开病例，核对输入 · Input & QC
 
-启动 **AutoFlow.exe** 或运行 `autoflow-gui`。点 **Open case → Load H5** 选择 H5 文件，或点 **Load DICOM** 选择一次采集的 DICOM 目录。载入后先核对期相数、体素大小、速度方向、VENC 和 RR，再决定是否需要外部分割。如果手里已有掩膜，点 **Import Segmentation…** 载入它。
+启动 **AutoFlow.exe** 或运行 `autoflow-gui`。点 **Open case → Load H5** 选择 H5 文件，或点 **Load DICOM** 选择一次采集的 DICOM 目录。载入后从标题栏核对病例和采集组，在底部时间轴核对期相数，再确认体素大小、速度方向、VENC 和 RR。如果手里已有掩膜，点 **Import Segmentation…** 载入它。
 
 [![主动脉 · 载入后核对期相、VENC 和分割。](handbook-images/aorta-input.webp)](handbook-images/aorta-input.webp)
 
@@ -28,9 +28,9 @@
 
 | 控件 | 怎么用 |
 | --- | --- |
-| **Open H5… / Import DICOM…** | 空工作区中的两个入口。也可以把 H5 文件或 DICOM 目录拖到窗口。H5 包含多个数据组时，在预览中选择本次处理的组。 |
+| **Open H5… / Import DICOM…** | 可从空工作区打开或拖入 H5 文件和 DICOM 目录。多组 H5 按组列出 VENC、时相数和分割；打开后在标题栏核对当前组及双 VENC 模式。 |
 | **LV / HV / DV** | 双 VENC H5 中，LV 单独分析低 VENC，HV 单独分析高 VENC，DV 用两套编码重建。在预览里核对两套 VENC。 |
-| **Load DICOM** | 先选原始目录和转换目标，再核对序列、方向及时间信息。已有与源目录匹配的转换时可以直接重开。转换得到的病例沿用以下流程。 |
+| **Load DICOM** | 选原始 DICOM 目录和 H5 目标。新转换保留患者坐标，可直接重开。若已有旧版转换，重新导入同一目录会生成单独的 .geometry-v2.h5；旧标注仍在原文件。 |
 | **Import Segmentation…** | 选与本病例对应的 NIfTI 或 NRRD 掩膜。3D 掩膜供各期共用，4D 掩膜还要匹配期相数。导入后在切片上检查方向、覆盖范围和相位对齐。 |
 | **Settings → Results Folder…** | 选择默认结果根目录。在最后一步的导出页可核对当前病例路径。 |
 | **File → Clear Workspace / Exit** | 前者清空当前病例以便重新开始，后者退出应用。先完成或取消当前任务和编辑草稿。 |
@@ -72,8 +72,8 @@
 
 | 控件 | 怎么用 |
 | --- | --- |
-| **阶段主按钮 / 旁边的箭头** | 单击主按钮运行本阶段。先点箭头可查看每一项的状态或勾选范围。**Run** 要计算，**Reuse** 沿用当前结果，**Skip** 给出跳过原因。 |
-| **Actions / Step settings** | 单独运行一个步骤，或打开该步骤的设置。支持设置的动作可右键进入；找到对应参数后再决定是否运行。 |
+| **阶段主按钮 / 旁边的箭头** | 单击主按钮运行本阶段。顶部状态显示已选步骤数或当前就绪状态；点主按钮的箭头查看每一项的状态或勾选范围。**Run** 要计算，**Reuse** 沿用当前结果，**Skip** 给出跳过原因。 |
+| **快捷动作 / Actions** | 本阶段常用动作直接放在上方工具条。窗口变窄时，放不下的动作可从 Actions 找到。右键点击可配置的动作打开该步骤的设置，例如选择去噪方法或调整布面参数。Actions 里的 **Step parameters** 也可打开对应设置。 |
 | **Basic / Advanced** | 先在 Basic 选方法；Advanced 显示该方法的细项。灰色或未出现的选项通常依赖所选方法、数据类型或上一步的结果。 |
 | **Save / Save and run / Cancel / Restore defaults** | 依次为保存到当前工作区、保存并立即运行、放弃草稿、把所选配置目录的默认值读入草稿。旧结果标为过期时需要重算。 |
 | **Rerun Stage** | 显式重跑适用步骤。Prepare Case 仍会复用已有分割和背景校正；要重算背景场，用 **Regenerate BGC…**。 |
@@ -100,7 +100,8 @@
 | --- | --- |
 | **Segment & BGC** | 复数 H5 可用 Dataset7020 联合模型分别补齐缺失的分割和校正，已有的有效结果会被复用。普通 mag + flow 或 DICOM 转换输入按可用条件走传统校正，缺掩膜时导入外部分割。 |
 | **Regenerate BGC…** | 想重拟合背景场时，打开本项，选择联合模型或可用的 **WRLS + ARTO / MSAC**，再运行。**Exclude segmented vessels** 在拟合时排除分割区域。核对更新后的速度再进行下游计算。 |
-| **Edit Segmentation…** | 打开分割面板。已有分割且已安装 Labeler 时还会启动外部编辑器。选一个标签，用可见性、Opacity、**Change…** 检查其叠加位置和颜色。**Import…** 切换到外部掩膜，**Save…** 导出当前掩膜以供复用。 |
+| **Edit Segmentation…** | 打开分割面板。已有分割且已安装 Labeler 时还会启动外部编辑器。在 **Labels** 表中选中标签，双击 **Name** 改名，双击 **Color** 或选中色块后按 Enter 打开选色器。用 **Add label…** 新建未占用的 ID，新标签先显示为 0 个体素。用可见性和 Opacity 检查叠加。展开 **Provenance** 查看可用的来源记录。**Import…** 切换到外部掩膜，**Save…** 导出当前掩膜以供复用。 |
+| **Save Active Segmentation** | 需要叠回原始图像时，选 NIfTI - active label grid 以保留当前标签网格。选 NIfTI - 1 mm editing grid 将保存重采样掩膜，细小标签可能消失。 |
 | **Open in SpatioTemporal Labeler** | 用 PC-MRA 和当前掩膜打开编辑器。按需追加幅度或速度分量，逐期修改标签，保存并回到 AutoFlow 核对活动分割。 |
 | **Post-process Segmentation…** | 去除小孤岛。Per-frame 3D 各期分别判断；Cardiac-cycle 4D 看跨期连通分量在单期的最大体积。先预览受影响标签和期相，再应用；0 mm³ 关闭体积清理。 |
 | **Apply / Rebuild** | 在分割面板应用当前的清理选项并重建相应分割。掩膜改变后重新检查骨架和测量。 |
@@ -537,16 +538,20 @@
 
 若只要给一条路径增加一组切面，右键该路径选 **Generate Planes…**，设 Plane count。展开 **Advanced Parameters**，用 Start margin / End margin（mm）留出两端；Even spacing 自动等分，Fixed spacing 使用输入间距。看预览后点 **Generate**。
 
-要复用已有切面，在 **Plane positions file → Choose…** 选坐标 JSON。两次采集已经配准时可用 **World (mm)**；局部几何一致而原点不同时可用 **Local (mm)**；按对应路径的相对位置映射用 **Relative centerline**。点 **Save and run** 后，用目标数据重新检查轮廓和测量；清空该文件字段可恢复自动布面。
+按血管布面时，在表中点 **Edit…** 编辑相应血管的起点和位置，少用的范围、端点和过滤选项可在 **Advanced** 展开。 同一血管可添加多条布面记录。例如 PV 可保留 20%、50%、80% 的百分比规则，再点 **Add placement**，选择同一主干和 **Fixed spacing**，填 **Planes = 2**、**Distance (mm) = 5**。一次运行请求五个切面，固定间距的两个从起点沿血管量 5 mm 和 10 mm。重复或越界位置会记录在 QC 中。
+
+在目标病例中右键 **Place planes**，在 **Placement method** 里选 **From coordinate file**，然后选择坐标 JSON。**World (mm)** 用于已配准的采集，**Local (mm)** 用于局部几何一致但原点不同的采集，**Relative centerline** 按对应中心线上的相对位置映射。点 **Save and run** 替换当前切面，并用目标病例的分割和速度场计算基础指标。完成后，在 **Review & Export → View QC Report** 查看面积、流量和速度。切面没有有效 ROI 时，检查坐标映射和分割，或在目标病例画轮廓后点 **Apply**。要恢复自动布面，切回相应的布面方式即可。
+
+重开同一采集时，AutoFlow 会从病例结果目录恢复已提交的切面、手绘轮廓和中心线链接，并按当前载入的流速重算基础测量。要恢复旧版的 `planes.json`，在 **Coordinates** 选 **Restore saved results (same case)**。要在另一病例重新布面，选 World、Local 或 Relative centerline。
 
 
 **Generate Planes**
 
 | 界面参数 | 位置 | 含义与用法 | 字段 |
 | --- | --- | --- | --- |
-| Plane positions file | Basic | 指向已有切面坐标 JSON，留空启用自动布面。 | `positions_file` |
+| Placement method | Basic | 选择按标签或路径规则自动布面，或选 From coordinate file 复用已保存的位置和法向。 | `plane_mode` / `positions_file` |
+| Plane positions file | Basic | 选用 From coordinate file 时，在此选择切面坐标 JSON。 | `positions_file` |
 | Coordinates | Basic | 选择世界坐标、局部坐标或目标中心线上的相对位置映射。 可选 World (mm)、Local (mm)、Relative centerline。 | `import_mode` |
-| Mode | Basic | 按标签方案布面或沿路径按指定数目、间距与锚点生成。 可选 By label (default)、Uniform、Fixed step、From junction、Evenly spaced (legacy)、Fixed spacing (legacy)。 | `plane_mode` |
 | Plane config | Basic | 选择包含完整标签布面规则的方案文件。 | `label_rules_file` |
 | Per-label measurements | Basic | 为各血管选锚点、路径、距离或比例与数量；用编辑窗口核对生成位置。 | `label_rules` |
 | Plane count (-1 = all) | Basic | 路径上请求的切面数量；支持的模式中 −1 表示使用所有可用位置。 | `plane_count` |
@@ -583,9 +588,9 @@
 | 控件 | 怎么用 |
 | --- | --- |
 | **Add Plane** | 在光标位置、指定物理坐标、选中路径上或距已有切面一定距离处放置切面。检查中心、法向和路径归属；手工切面需补上测量轮廓。 |
-| **Edit plane** | 在右侧解锁选中切面，拖青色中心平移，拖下方视图的橙色端点旋转。**Along path / Move freely** 切换沿中心线或自由移动；也可在 **Center LR / AP / FH (mm)** 输入中心，在 **Normal LR / AP / FH** 输入非零法向。**Locked to path** 约束路径弧长位置。观察测量切片是否垂直于血管。**Snap to centerline** 吸附中心线，**Reset draft** 重置此次草稿。 |
+| **Edit plane** | 在右侧解锁选中切面，拖青色中心平移，拖下方视图的橙色端点旋转。**Along path / Move freely** 切换沿中心线或自由移动；也可在 **Center LR / AP / FH (mm)** 输入中心，在 **Normal LR / AP / FH** 输入非零法向。**Locked to path** 约束路径弧长位置。在 2D View 看实时流量，在右栏查看其他测量和拖动提示，当前时相看底部时间轴。观察测量切片是否垂直于血管。**Snap to centerline** 吸附中心线，**Reset draft** 重置此次草稿。 |
 | **Flip normal** | 反转切面正方向。比较前向、反向和净流量前，先确定不同切面的正向约定一致。 |
-| **Done / Cancel / Esc** | Done 提交修改，Cancel 放弃切面草稿。**Undo / Redo** 可回退或恢复编辑；**Cancel plane calculation** 用于停止正在运行的切面计算。 |
+| **Apply / Cancel / Esc** | Apply 提交修改，Cancel 放弃切面草稿。**Undo / Redo** 可回退或恢复编辑；**Cancel plane calculation** 用于停止正在运行的切面计算。 |
 | Browser 中重命名、删除或多选 | 选中对应对象再执行。重命名便于在曲线和报告中追踪；删除前核对所选范围。 |
 
 </details>
@@ -597,9 +602,9 @@
 
 *主动脉 · 在测量切片上检查轮廓，在右侧选择工具和期相范围。*
 
-选中切面，第一幅测量切片显示真实切面及定量 ROI，其余两幅用于定位。点 **Edit contour**。**Freehand** 按住拖动绘制闭环，或用一笔修改旧边界；**Spline** 依次点击锚点；**Livewire** 沿图像边缘跟踪，点击固定节点。缩放检查轮廓是否跨入相邻血管。
+选中切面，第一幅测量切片显示真实切面及定量 ROI，其余两幅用于定位。编辑时拖动任一切片的青色中心可移动切面。从主测量切片的中心手柄以外按住左键拖动可画轮廓。**Contour tools** 选择其他描画工具，**Adjust plane** 展开中心、法向和沿中心线的位置。**Freehand** 按住拖动绘制闭环，或用一笔修改旧边界；**Spline** 依次点击锚点；**Livewire** 沿图像边缘跟踪，点击固定节点。缩放检查轮廓是否跨入相邻血管。
 
-**Undo / Redo** 调整本次编辑，**Reset contour** 重置轮廓。只改一帧时选当前期；**All phases** 把同一轮廓复制到各期，**Track phases** 依据图像跟踪位置和面积变化。跟踪后逐期检查，手工期相和低置信度帧需留意。在主窗口点右侧 **Done**，把轮廓与切面修改一起提交；用 **Cancel / Esc** 放弃草稿。提交后等该切面的测量更新。
+**Undo / Redo** 调整本次编辑，**Reset contour** 重置轮廓。**All phases** 默认选中，同一轮廓会复制到各期。只改一帧时选 **Current phase**，**Track phases** 依据图像跟踪位置和面积变化。跟踪后逐期检查，手工期相和低置信度帧需留意。在主窗口点右侧 **Apply**，把轮廓与切面修改一起提交；用 **Cancel / Esc** 放弃草稿。提交后等该切面的测量更新。
 
 </details>
 
@@ -675,7 +680,7 @@
 | `smoothing_window` | int | `15` | 路径 Savitzky–Golay 平滑窗口的采样点数。 | `autoflow/algorithms/planes.py` |
 | `smoothing_polyorder` | int | `2` | 路径平滑多项式阶数，应小于窗口长度。 | `autoflow/algorithms/planes.py` |
 | `inter_time` | int | `10` | 几何处理前沿路径插值的倍率。 | `autoflow/algorithms/planes.py` |
-| `render.plane_size_mm` | float | `12.0` | 切面外框的显示尺寸（mm），只改变标记和拾取范围。 | `autoflow/algorithms/planes.py` |
+| `render.plane_size_mm` | float | `24.0` | 切面外框的显示尺寸（mm）。编辑时，当前切面的 3D 外框临时放大至 1.5 倍。测量区域按切面轮廓计算。 | `autoflow/ui/viewer.py` |
 | `render.outline_style` | string | `"ring"` | 切面标记的外框形状。 | `autoflow/algorithms/planes.py` |
 | `render.material` | enum | `"glass"` | 切面标记的材质样式，改变三维外观。 | `ui/plane_materials.py` |
 | `render.fit_lumen` | bool | `false` | 让显示标记按管腔范围调整大小。 | `autoflow/algorithms/planes.py` |
@@ -717,8 +722,9 @@
 | `<label>.plane_mode` | enum | `landmark` in shipped plans | detailed JSON / GUI Mode | Execute connection/path placements; explicitly saved old global-layout plans remain compatible | `autoflow/algorithms/landmark_planes.py` |
 | `<label>.placements` | non-empty array | label-specific shipped list | JSON / GUI structured Edit dialog | Declared connection/path and position specifications | `autoflow/plane_rules.py` |
 | `placements[].anchor` | enum | required | same | label_branch, label_reference_branch, flow_inlet_branch, flow_outlet_branch, portal_inlet (SMV/SV) and portal_common_trunk (PV); saved portal_branch, multi-branch label_trunk, label_reference; legacy label_connections, label_longest, label_level, label_terminal and named anchors pulmonary_split, portal_confluence, pv_first_split, portal_trunk, vertebral_confluence, pca_split, left_carotid_split, right_carotid_split, sinus_confluence, aortic_origin, arch_route remain supported | `autoflow/algorithms/landmark_planes.py` |
-| `placements[].position` | enum | required | same | near, fractions, random, after_start or before_end. Random draws one position after resolving the branch; it preserves the anatomical anchor and branch-selection policy. Start/end offsets require a path-property anchor and reliable flow orientation | `autoflow/plane_rules.py`, `autoflow/algorithms/landmark_planes.py` |
+| `placements[].position` | enum | required | same | near, fractions, random, after_start, before_end or fixed_spacing. Random draws one position after resolving the branch; it preserves the anatomical anchor and branch-selection policy. Start/end offsets require a path-property anchor and reliable flow orientation | `autoflow/plane_rules.py`, `autoflow/algorithms/landmark_planes.py` |
 | `placements[].offset_mm` | nonnegative finite float | 5 | same | near-boundary offset inside the target label; configurable engineering distance | same |
+| `placements[].count` / `placements[].spacing_mm` | positive integer / positive mm | required for fixed_spacing | Plane plan JSON, GUI Fixed spacing | Place at 1×, 2×, … count× spacing along the resolved interval | `autoflow/plane_rules.py`, `autoflow/algorithms/landmark_planes.py` |
 | `placements[].fractions` | non-empty array of finite floats in (0,1) | required for fractions | same | Positions within the selected label-clipped branch; stop at its first fork | same |
 | `placements[].fraction_range` | two finite floats | `[0.1, 0.9]` for random | JSON, GUI Positions / range (%) | Lower and upper sampling bounds. Require `0 < lower < upper < 1` and `position=random`. A random placement declares one plane | `autoflow/plane_rules.py`, `autoflow/algorithms/landmark_planes.py` |
 | `placements[].fraction_reference` | optional enum | unset | JSON / GUI Position | `flow_start` or `flow_end`, only with fractions or random on branch, saved route or legacy label-level, terminal or longest anchors; measures each fraction from that flow reference and requires reliable direction | `autoflow/plane_rules.py`, `autoflow/algorithms/landmark_planes.py` |
@@ -774,9 +780,11 @@
 
 *主动脉 · 选中切面的实测周期曲线。*
 
-**Basic Metrics** 计算切面面积、速度、净流量、前向和反向流量及周期汇总。净流量使用沿切面法向的有符号速度；先核对正向、单位和周期是否完整。**Maximum processes** 限制并行进程，小任务可能串行。选中切面后切换曲线或固定汇总项目；插值阶数改变曲线的显示。缺失或过期的值显示为不可用。
+**Basic Metrics** 计算切面面积、速度、净流量、前向和反向流量及周期汇总。净流量使用沿切面法向的有符号速度；先核对正向、单位和周期是否完整。**Maximum processes** 限制并行进程，小任务可能串行。选中切面后切换曲线或固定汇总项目；插值阶数改变曲线的显示。缺失或过期的值显示为不可用。固定在 Cycle summary 的 Net flow 和 Peak velocity 会从 Plane details 中省略；关闭 Measurements 或取消固定后可在 Plane details 查看。
 
-依次选择两个切面，右键打开 **Calculate Pressure Difference** 子菜单，直接选择压差方法开始计算。结果显示在 Measurements 面板。重建压力场要求两个切面共享压力参考域。
+依次选择两个切面，右键打开 **Calculate Pressure Difference** 子菜单，直接选择压差方法开始计算。结果显示在 Measurements 面板。重建压力场要求两个切面共享压力参考域。压差读数和曲线统一使用 mmHg，Copy summary 同时提供 Pa 和 mmHg。缺相位时显示有效时相数；展开 **Distance details** 查看中心线距离或距离未能计算的原因。
+
+**Local virtual work (experimental)** 从两切面之间连通血管段的 4D Flow 速度估计 `P(A) − P(B)`，计算包含时间加速度、对流和黏性项。它直接输出各心动时相的切面压差，可以在未重建全局压力场时使用。需要原生速度网格上的分割和两端可用的速度采样。不满足这些条件的时相显示为不可用。
 
 
 **Basic Metrics**
@@ -799,7 +807,7 @@
 
 | 选项 | 何时用、看什么 |
 | --- | --- |
-| **WSS** | 看管壁剪切应力。先确认管壁分割，设定黏度和向内采样距离，核对壁面覆盖和单位。 |
+| **WSS** | 设定黏度和向内采样距离后核对壁面覆盖。切面某一相没有有效壁面采样时，WSS 曲线在该相断开；查看采样点数及有效时相数。有效的 0 Pa 会保留。 |
 | **TKE** | 看湍流动能。需要输入提供 TKE 或可推导它的信号信息。仅有 mag + flow 的病例可继续做其他指标。 |
 | **Pressure** | 选择相对压力求解方法，查看压力梯度、相对压力场及有效域内的压降。 |
 | **Vortex** | 按需计算涡量幅值、Q 准则或旋涡强度。在体数据图层中检查，注意所选量和单位。 |
@@ -831,7 +839,7 @@
 
 *主动脉 · 设置 PWV 血管组、路径范围和时延方法。*
 
-用 **Add group** 新建测量组，**Choose vessels…** 指定血管，**Remove selected** 删除所选组。选择路径，设定起止范围、切面间距及波形。**Foot-to-foot** 比较不同位置的波脚到达时间，**Cross-correlation** 通过波形互相关估时延。运行后同时检查参与拟合的切面、波形和距离–时间关系。有效切面过少或时序信息不足时，先处理这些条件。
+用 **Add vessels…** 选择一组血管，双击表格中的 **Vessels** 可以改选，**Remove selected** 删除所选组。**Basic** 设置切面间距与到达时间方法。波形、起止范围、拟合和显示设置在 **Advanced**。
 
 
 **Set up PWV**
@@ -942,10 +950,10 @@
 
 | 位置或控件 | 操作和效果 |
 | --- | --- |
-| **Browser / Appearance** | 点击对象查看详情，眼睛图标切换可见性，Ctrl/Shift 多选以调整共有属性。用 **Choose color…** 选色，**Auto** 恢复自动范围，**Layout…** 调三维色条；改颜色、透明度、色图或 Window/Level 后，在相同相位复核对比度。 |
+| **Browser / Appearance** | 用类别图标辨认切面、路径和图层。点击对象查看详情，悬停看完整名称，眼睛图标切换可见性，Ctrl/Shift 多选以调整共有属性。右栏随窗口伸缩，也可拖分隔条调宽；外观与编辑共用同一滚动栏。用 **Choose color…** 选色，**Auto** 恢复自动范围，**Layout…** 调三维色条；改颜色、透明度、色图或 Window/Level 后，在相同相位复核对比度。 |
 | **Content / 3D Render** | 选择幅度、PC-MRA、速度分量、速度幅值、解缠差图或已计算物理量。选中切面可看 Through-plane Flow。**3D Render** 将当前量加入三维场景，可选体绘制、MIP 或正交切片。 |
 | **Display → Image / Overlays / View / Flow** | 分别管切片插值和窗宽窗位、标签与轮廓、十字线与方位、二维流线及三维轨迹的切片投影。需要原始灰度图时可先关叠加层。**Save defaults** 保存以后沿用的显示偏好，**Restore defaults** 恢复出厂设置。 |
-| **Previous / Next、Play / Pause、时间滑块** | 在真实采集期之间切换或播放，同时核对切片、三维图层和曲线游标。用 **Playback → Target playback rate** 设置期望帧率。上方的 **3D overview / Plane review** 切换侧重三维或切面复核的布局。 |
+| **Previous / Next、Play / Pause、时间滑块** | 在真实采集期之间切换或播放，同时核对切片、三维图层和曲线游标。用 **Playback → Target playback rate** 设置期望帧率。默认使用 **Plane review**，2D View 固定在 Browser 和 3D 视图之间，选中或编辑切面时保持布局。用 **3D overview / Plane review** 手动调整两块视图的宽度和 2D 切片排布。 |
 | **View → Reset Camera / Toggle Axes / White BG / Dark BG** | 找回整体视野、显示坐标轴或切换背景。方向标用于确认观察方向；可在其菜单选择样式或轴向。 |
 | **Plane content / Fit lumen / Plane outline** | Default 显示固定外框和平面。其余选项沿用 2D View 中当前可用的指标名和单位。选择指标即显示平滑内轮廓和填色。Show inner contour 可隐藏或恢复叠加，Fit lumen 可让外框包住管腔。播放和切相时按需更新。Colormap 与 2D View 对同一指标的设置同步。 |
 | **Settings → Viewer Display Settings… / 3D Background Color…** | 调整切片显示或三维背景。观察同一对象时，先确认改的是二维切片还是三维图层。 |
@@ -1298,7 +1306,7 @@
 
 ## 5　复核并导出 · Review & Export
 
-点 **View QC Report**。在 **Overview** 找到需要复核的问题，在 **Processing** 查触发问题的步骤，再到 **3D Review** 对照对应血管、切面及曲线。若需修正，回到相应阶段编辑并重算，再导出。用 **Open folder** 检查本病例的结果目录。
+打开 **Review & Export**，也可以用 Browser 的 **… → Review & Export** 直达。点 **View QC Report**。黄色标记报告区，蓝色标记切面导出，青绿色标记视频。在 **Overview** 找到需要复核的问题，在 **Processing** 查触发问题的步骤，再到 **3D Review** 对照对应血管、切面及曲线。若需修正，回到相应阶段编辑并重算，再导出。用 **Open folder** 检查本病例的结果目录。
 
 [![主动脉 · 在本病例的导出页选择报告、坐标、测量或视频。](handbook-images/aorta-export.webp)](handbook-images/aorta-export.webp)
 
@@ -1317,10 +1325,12 @@
 
 | 控件 | 怎么用 |
 | --- | --- |
-| **QC Marks and Notes** | 在程序中定位问题并记复核说明。选定当前问题后用 **Mark selected issue reviewed** 记录已查看。 |
+| **阶段问题提示** | 点击当前操作阶段显示的问题，查看证据和空间位置。选定当前问题后用 **Mark selected issue reviewed** 记录已查看。 |
 | **Refresh QC / Generate full segmentation QC** | 前者刷新当前质控，后者按需生成逐标签、逐期的详细证据。Warning 表示需复核，Error 可沿 Processing 回查失败步骤。 |
-| **Open Batch QC…** | 打开已有批量报告；筛选病例后可用 **Pass / 1** 通过并前进，**Not passed / 2** 保留当前病例以便写备注。浏览器保留该批次的人工判断。用 **Planes changed** 找出需再看的病例。要合并已审报告可用 **Select visible / Clear / Merge selected** 选择、清空或合并所选病例。 |
-| **Export QC Report / Export Analysis Report…** | 前者保存 `quality_report.json`；后者选择目标和报告内容，生成 `analysis_report.html`。需要某切面的截图时先选中该面。分享含视频的报告时保留配套媒体及相对目录。 |
+| **批量 HTML 报告** | 用浏览器打开已有批量报告；筛选病例后可用 **Pass / 1** 通过并前进，**Not passed / 2** 保留当前病例以便写备注。浏览器保留该批次的人工判断。用 **Planes changed** 找出需再看的病例。要合并已审报告可用 **Select visible / Clear / Merge selected** 选择、清空或合并所选病例。 |
+| **QC Results (JSON)… / Analysis Report (HTML)…** | 前者保存 `quality_report.json`；后者选择目标和报告内容，生成 `analysis_report.html`。需要某切面的截图时先选中该面。分享含视频的报告时保留配套媒体及相对目录。 |
+| **File → Save Workspace / Save Workspace As…** | 首次保存选择 `.aflow` 文件，之后 Ctrl+S 更新该文件。用 **Open Workspace…** 恢复病例、分割、切面和已保存的测量。 |
+| **File → Save Segmentation As…** | 将当前标签另存为 H5、NIfTI、NPY 或 NPZ。 |
 | **Default folder… / Open folder** | 修改默认结果根目录或打开当前病例结果目录。 |
 
 </details>
@@ -1334,12 +1344,12 @@
 
 | 按钮 | 怎么用、会得到什么 |
 | --- | --- |
-| **Plane Measurements…** | 导出切面测量。确认测量已更新后，选保存位置写出当前有效测量的 `plane_metrics.json`。 |
-| **Export Planes…** | 导出可复用的位置与法向。选中了几个切面就导出这些，未选中时导出全部。跨病例复用时在目标病例重新确定轮廓和数值。 |
-| **Generate QC videos…** | 为已计算且当前可用的图层生成质控视频并关联报告。某个高级指标没有视频时，先确认是否计算过该指标。 |
-| **Export videos…** | 选择切面、WSS、TKE、压力梯度或流线等视频系列，核对已生成的数据、画幅和 FPS。 |
-| **Current 3D view…** | 按当前可见图层、相机、颜色和范围录制。选 FPS、分辨率及 **Cardiac cycles**，从当前期相开始。 |
-| **Rotating 3D view…** | 设 **Rotation axis**（屏幕或患者轴）、**Direction**、**Angle**、**Rotation speed**。例如 360°、30°/s 旋转一圈约需 12 秒，Duration 显示实际编码帧数与时长。**Hide lower-left orientation marker** 控制导出视频中的方向标。 |
+| **Plane Measurements (JSON)…** | 导出切面测量。确认测量已更新后，选保存位置写出当前有效测量的 `plane_metrics.json`。 |
+| **Plane Coordinates (JSON)…** | 导出可复用的位置与法向。选中了几个切面就导出这些，未选中时导出全部。跨病例复用时在目标病例重新确定轮廓和数值。 |
+| **QC Videos (MP4)…** | 为已计算且当前可用的图层生成质控视频并关联报告。某个高级指标没有视频时，先确认是否计算过该指标。 |
+| **Metric Videos (MP4)…** | 选择切面、WSS、TKE、压力梯度或流线等视频系列，核对已生成的数据、画幅和 FPS。 |
+| **Current 3D View (MP4)…** | 按当前可见图层、相机、颜色和范围录制。选 FPS、分辨率及 **Cardiac cycles**，从当前期相开始。 |
+| **Rotating 3D View (MP4)…** | 设 **Rotation axis**（屏幕或患者轴）、**Direction**、**Angle**、**Rotation speed**。例如 360°、30°/s 旋转一圈约需 12 秒，Duration 显示实际编码帧数与时长。**Hide lower-left orientation marker** 控制导出视频中的方向标。 |
 
 </details>
 

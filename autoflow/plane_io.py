@@ -743,7 +743,7 @@ def project_planes_to_workspace(plane_items, ws, mapping_mode="world", return_re
                 roi_revision=0,
                 center=center_world - origin,
                 normal=_normalize(normal),
-                label=int(item.get("label", int(path_index) + 1)),
+                label=path_index + 1 if not manual_placement else 0,
                 segmentation_label=int(item.get("segmentation_label", 0) or 0),
                 path_index=int(path_index),
                 distance=float(distance),
@@ -753,6 +753,8 @@ def project_planes_to_workspace(plane_items, ws, mapping_mode="world", return_re
                 placement={**_json_safe(item.get("placement", {}) or {}), "geometry_source": "imported", "manual_geometry": True},
             )
         )
+        if planes[-1].placement.get("contour_source") in {"manual", "automatic_lumen"}:
+            planes[-1].placement.pop("contour_source")
         if item.get("roi_polygon_uv_mm") or item.get("roi_edit_operations"):
             report["ignored_contour_count"] += 1
         report["planes"].append(
@@ -769,6 +771,64 @@ def project_planes_to_workspace(plane_items, ws, mapping_mode="world", return_re
     if return_report:
         return planes, report
     return planes
+
+
+def _plane_recovery_grid(ws):
+    volume = ws.flow_raw if ws.flow_raw is not None else ws.mag_raw
+    return {"origin": np.asarray(ws.origin).tolist(), "spacing": np.asarray(ws.resolution).tolist(),
+            "shape": list(volume.shape[:4]) if volume is not None else []}
+
+
+def save_case_plane_recovery(path, ws, records):
+    """Save case-local editable geometry without copying the acquired volumes."""
+    from .core.output import atomic_json_write
+
+    fields = ("plane_id", "geometry_revision", "roi_revision", "name", "default_name",
+              "center", "center_world", "normal", "label", "segmentation_label", "path_index",
+              "distance", "group_name", "roi_polygon_uv_mm", "roi_edit_operations", "placement")
+    paths = ws.centerline_paths_smooth or ws.centerline_paths
+    atomic_json_write(path, {"schema": "autoflow.plane_recovery.v1", "case_id": ws.paths.output_case_id,
+                             "grid": _plane_recovery_grid(ws), "paths": [np.asarray(points).tolist() for points in paths],
+                             "path_info": _json_safe(ws.path_info),
+                             "planes": [{key: record[key] for key in fields} for record in records]})
+
+
+def restore_case_plane_records(payload, ws, *, keep_path_indices=False):
+    """Restore saved physical cuts and contours for the same acquisition grid."""
+    if payload.get("grid") is not None and payload["grid"] != _plane_recovery_grid(ws):
+        raise ValueError("Saved planes use a different acquisition grid.")
+    records = payload["planes"]
+    origin = np.asarray(ws.origin, dtype=float)
+    paths = _workspace_paths(ws)
+    projected, report = project_planes_to_workspace(records, ws, mapping_mode="local", return_report=True)
+    if report["skipped_count"]:
+        raise ValueError("Saved results contain invalid plane geometry.")
+    ids = set()
+    for plane, record in zip(projected, records):
+        if "center_world" in record and not np.allclose(np.asarray(record["center_world"]) - plane.center,
+                                                       origin, atol=1e-5, rtol=0):
+            raise ValueError("Saved plane coordinates use a different image origin.")
+        index = int(record.get("path_index", -1))
+        if index < 0 or keep_path_indices:
+            if index >= len(paths):
+                raise ValueError("Saved centerline is unavailable for a linked plane.")
+            plane.path_index = index
+            plane.distance = float(record.get("distance", 0.))
+        elif plane.path_index < 0:
+            raise ValueError("Generate the target centerlines before restoring linked planes.")
+        else:
+            info = ws.path_info[plane.path_index] if plane.path_index < len(ws.path_info) else {}
+            plane.group_name = str(info.get("group_name") or plane.group_name)
+        plane.placement = {key: value for key, value in (record.get("placement") or {}).items()
+                           if key not in {"_draft", "_roi_draft"}}
+        plane.roi_polygon_uv_mm = record.get("roi_polygon_uv_mm", [])
+        plane.roi_edit_operations = record.get("roi_edit_operations", {})
+        plane.geometry_revision = int(record.get("geometry_revision", 0))
+        plane.roi_revision = int(record.get("roi_revision", 0))
+        if plane.plane_id in ids:
+            raise ValueError("Saved results contain duplicate plane IDs.")
+        ids.add(plane.plane_id)
+    return projected
 
 
 def resolve_reuse_plane_file(reuse_spec, case_name):

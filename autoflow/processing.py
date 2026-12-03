@@ -193,6 +193,35 @@ def _save_pixelwise_npz(path, payload):
     np.savez(path, **payload)
 
 
+def _export_phase_unwrap(ws, out_dir):
+    result = ws.phase_unwrap_result
+    if not result:
+        return {}, ""
+    target = result.get("target", "selected")
+    summary = {key: result.get(key) for key in ("method", "mask_source", "device", "elapsed_sec")}
+    summary.update(target=target, diagnostic_scope=result.get("diagnostic_scope", "latest_masked_run"),
+                   statistics=result.get("statistics", {}), skipped=bool(result.get("skipped")),
+                   reason=result.get("reason", ""), error=result.get("error", ""))
+    if "velocity_revision" in result:
+        summary["velocity_revision"] = result["velocity_revision"]
+    if "encodings" in result:
+        summary["encodings"] = result["encodings"]
+    if "flow_unwrapped" not in result or not result.get("active", True) or not ws.phase_unwrap_params.write_output:
+        return summary, ""
+
+    payload = {"target": target}
+    for side in (("lv", "hv") if target == "both" else (target,)):
+        prefix = side + "_" if target == "both" else ""
+        suffix = "_lv" if target == "both" and side == "lv" else ""
+        for key, dtype in (("phase_wrapped", np.float32), ("phase_unwrapped", np.float32),
+                           ("flow_unwrapped", np.float32), ("venc_cm_s", np.float32),
+                           ("wrap_count", np.int16), ("wrap_mask", np.uint8), ("mask_used", np.uint8)):
+            payload[prefix + key] = np.asarray(result[key + suffix], dtype=dtype)
+    path = os.path.join(out_dir, "phase_unwrap.npz")
+    np.savez(path, **payload)
+    return summary, path
+
+
 def _default_segmentation_sidecar_path(ws, out_dir, source="auto"):
     base = os.path.splitext(os.path.basename(ws.paths.flow_path or ws.paths.segmask_path or "segmentation"))[0]
     os.makedirs(out_dir, exist_ok=True)
@@ -264,6 +293,7 @@ def _run_cli_auto_segmentation(
         ram_memory_limit_gb=ram_memory_limit_gb,
         auto_label_map=auto_label_map,
         artifact_prefix=artifact_prefix,
+        native_affine_ras=ws.input_state.metadata.get("native_affine_ras"),
         progress_callback=_make_cli_autoseg_progress_handler(),
     )
     infer_elapsed = time.perf_counter() - t_start
@@ -571,20 +601,7 @@ def process_single(
             source_path=case.input_path,
             report=quality_report,
         )
-        phase_info = dict(ws.phase_unwrap_result or {})
-        phase_unwrap_file = ""
-        if "flow_unwrapped" in phase_info and bool(getattr(ws.phase_unwrap_params, "write_output", True)):
-            phase_unwrap_file = os.path.join(out_dir, "phase_unwrap.npz")
-            np.savez(
-                phase_unwrap_file,
-                phase_wrapped=np.asarray(ws.phase_wrapped_high if ws.uses_dual_venc_reconstruction() else ws.phase_wrapped, dtype=np.float32),
-                target="hv" if ws.uses_dual_venc_reconstruction() else "selected",
-                phase_unwrapped=np.asarray(phase_info["phase_unwrapped"], dtype=np.float32),
-                flow_unwrapped=np.asarray(phase_info["flow_unwrapped"], dtype=np.float32),
-                wrap_count=np.asarray(phase_info["wrap_count"], dtype=np.int16),
-                wrap_mask=np.asarray(phase_info["wrap_mask"], dtype=np.uint8),
-                mask_used=np.asarray(phase_info["mask_used"], dtype=np.uint8),
-            )
+        phase_unwrap_summary, phase_unwrap_file = _export_phase_unwrap(ws, out_dir)
         summary = {
             "input": case.input_path,
             "input_kind": case.input_kind,
@@ -602,17 +619,7 @@ def process_single(
             "noise_removal_file": noise_removal_file,
             "measurement_noise": dict(ws.measurement_noise_result),
             "pcmra_file": pcmra_file,
-            "phase_unwrap": {
-                "method": phase_info.get("method"),
-                "target": phase_info.get("target", "selected"),
-                "mask_source": phase_info.get("mask_source"),
-                "diagnostic_scope": phase_info.get("diagnostic_scope", "latest_masked_run"),
-                "device": phase_info.get("device"),
-                "elapsed_sec": phase_info.get("elapsed_sec"),
-                "statistics": phase_info.get("statistics", {}),
-                "skipped": bool(phase_info.get("skipped", False)),
-                "reason": phase_info.get("reason", ""),
-            },
+            "phase_unwrap": phase_unwrap_summary,
             "phase_unwrap_file": phase_unwrap_file,
             "segmentation_source": str(ws.segmentation.active_source or ""),
             "segmentation_output": str(segmentation_output or ""),
@@ -999,33 +1006,7 @@ def process_single(
         report=quality_report,
     )
 
-    phase_unwrap_file = ""
-    phase_unwrap_summary = {}
-    if ws.phase_unwrap_result:
-        phase_unwrap_summary = {
-            "method": ws.phase_unwrap_result.get("method"),
-            "target": ws.phase_unwrap_result.get("target", "selected"),
-            "mask_source": ws.phase_unwrap_result.get("mask_source"),
-            "diagnostic_scope": ws.phase_unwrap_result.get("diagnostic_scope", "latest_masked_run"),
-            "device": ws.phase_unwrap_result.get("device"),
-            "elapsed_sec": ws.phase_unwrap_result.get("elapsed_sec"),
-            "statistics": ws.phase_unwrap_result.get("statistics", {}),
-            "skipped": bool(ws.phase_unwrap_result.get("skipped", False)),
-            "reason": ws.phase_unwrap_result.get("reason", ""),
-            "error": ws.phase_unwrap_result.get("error", ""),
-        }
-        if "flow_unwrapped" in ws.phase_unwrap_result and bool(getattr(ws.phase_unwrap_params, "write_output", True)):
-            phase_unwrap_file = os.path.join(out_dir, "phase_unwrap.npz")
-            np.savez(
-                phase_unwrap_file,
-                phase_wrapped=np.asarray(ws.phase_wrapped_high if ws.uses_dual_venc_reconstruction() else ws.phase_wrapped, dtype=np.float32),
-                target="hv" if ws.uses_dual_venc_reconstruction() else "selected",
-                phase_unwrapped=np.asarray(ws.phase_unwrap_result["phase_unwrapped"], dtype=np.float32),
-                flow_unwrapped=np.asarray(ws.phase_unwrap_result["flow_unwrapped"], dtype=np.float32),
-                wrap_count=np.asarray(ws.phase_unwrap_result["wrap_count"], dtype=np.int16),
-                wrap_mask=np.asarray(ws.phase_unwrap_result["wrap_mask"], dtype=np.uint8),
-                mask_used=np.asarray(ws.phase_unwrap_result["mask_used"], dtype=np.uint8),
-            )
+    phase_unwrap_summary, phase_unwrap_file = _export_phase_unwrap(ws, out_dir)
 
     summary = {
         "input": case.input_path,

@@ -66,6 +66,15 @@ class MeasurementSummary(QtWidgets.QFrame):
         layout.addWidget(self.pinned)
         self.note = self._label("secondary")
         layout.addWidget(self.note)
+        self.details_button = QtWidgets.QToolButton()
+        self.details_button.setText("Distance details")
+        self.details_button.setCheckable(True)
+        self.details_button.setArrowType(QtCore.Qt.RightArrow)
+        self.details_button.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self.details_button.toggled.connect(self._toggle_details)
+        layout.addWidget(self.details_button, alignment=QtCore.Qt.AlignLeft)
+        self.details = self._label("secondary")
+        layout.addWidget(self.details)
         self.setText("No analysis available.")
 
     def _label(self, role):
@@ -85,12 +94,13 @@ class MeasurementSummary(QtWidgets.QFrame):
             widget.hide()
         self.note.setText(self._text)
         self.note.setVisible(bool(text))
+        self._set_details("")
 
     def text(self):
         return self._text
 
-    def set_measurement(self, heading, context, value, unit, statistics, *, notes="", plain_text=""):
-        self._text = self._base_text = plain_text or "\n".join([heading, context, f"{value} {unit}", *[f"{name}: {number}" for name, number in statistics], notes])
+    def set_measurement(self, heading, context, value, unit, statistics, *, notes="", plain_text="", details=""):
+        self._text = self._base_text = plain_text or "\n".join([heading, context, f"{value} {unit}", *[f"{name}: {number}" for name, number in statistics], notes, details])
         self.heading.setText(heading)
         self.heading.setVisible(bool(heading))
         self.context.setText(context)
@@ -111,6 +121,18 @@ class MeasurementSummary(QtWidgets.QFrame):
         self.statistics.setVisible(bool(statistics))
         self.note.setText(notes)
         self.note.setVisible(bool(notes))
+        self._set_details(details)
+
+    def _set_details(self, details):
+        self.details.setText(details)
+        self.details_button.setVisible(bool(details))
+        if not details:
+            self.details_button.setChecked(False)
+        self._toggle_details(self.details_button.isChecked())
+
+    def _toggle_details(self, expanded):
+        self.details_button.setArrowType(QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow)
+        self.details.setVisible(expanded and bool(self.details.text()))
 
     def set_pinned_metrics(self, heading, rows):
         keys = tuple((name, unit) for name, _value, unit in rows)

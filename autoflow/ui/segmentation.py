@@ -28,9 +28,17 @@ class SegmentationDock(QtWidgets.QWidget):
         self.slider_opacity = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         self.slider_opacity.setRange(0, 100)
         self.slider_opacity.setValue(15)
+        self.provenance_toggle = QtWidgets.QToolButton()
+        self.provenance_toggle.setText("Provenance")
+        self.provenance_toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self.provenance_toggle.setCheckable(True)
+        self.provenance_toggle.setArrowType(QtCore.Qt.RightArrow)
+        self.provenance_toggle.toggled.connect(self._toggle_provenance)
+        self.provenance_toggle.hide()
         self.text_provenance = QtWidgets.QPlainTextEdit()
         self.text_provenance.setReadOnly(True)
         self.text_provenance.setMaximumHeight(100)
+        self.text_provenance.hide()
         source_actions = QtWidgets.QWidget()
         source_actions_layout = QtWidgets.QHBoxLayout(source_actions)
         source_actions_layout.setContentsMargins(0, 0, 0, 0)
@@ -48,35 +56,31 @@ class SegmentationDock(QtWidgets.QWidget):
         source_form.addRow("Active Source", self.combo_source)
         source_form.addRow("Visible", self.check_visible)
         source_form.addRow("Opacity", self.slider_opacity)
-        source_form.addRow("Provenance", self.text_provenance)
-        source_form.addRow("Actions", source_actions)
+        source_form.addRow(source_actions)
+        source_form.addRow(self.provenance_toggle)
+        source_form.addRow(self.text_provenance)
         layout.addWidget(source_group)
 
         labels_group = QtWidgets.QGroupBox("Labels")
         labels_layout = QtWidgets.QVBoxLayout(labels_group)
         self.table_labels = QtWidgets.QTableWidget(0, 4)
         self.table_labels.setHorizontalHeaderLabels(["Label", "Name", "Voxels", "Color"])
-        self.table_labels.horizontalHeader().setStretchLastSection(True)
+        header = self.table_labels.horizontalHeader()
+        for column in (0, 2, 3):
+            header.setSectionResizeMode(column, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
         self.table_labels.verticalHeader().setVisible(False)
         self.table_labels.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.table_labels.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.table_labels.setEditTriggers(
             QtWidgets.QAbstractItemView.DoubleClicked
             | QtWidgets.QAbstractItemView.EditKeyPressed
             | QtWidgets.QAbstractItemView.SelectedClicked
         )
         labels_layout.addWidget(self.table_labels)
+        self.btn_add_label = QtWidgets.QPushButton("Add label…")
+        labels_layout.addWidget(self.btn_add_label, alignment=QtCore.Qt.AlignRight)
         layout.addWidget(labels_group, 1)
-
-        active_group = QtWidgets.QGroupBox("Active Label")
-        active_form = QtWidgets.QFormLayout(active_group)
-        self.spin_active_label = QtWidgets.QSpinBox()
-        self.spin_active_label.setRange(1, 999)
-        self.edit_active_name = QtWidgets.QLineEdit()
-        self.btn_active_color = QtWidgets.QPushButton("Change...")
-        active_form.addRow("Label ID", self.spin_active_label)
-        active_form.addRow("Name", self.edit_active_name)
-        active_form.addRow("Color", self.btn_active_color)
-        layout.addWidget(active_group)
 
         actions_group = QtWidgets.QGroupBox("Edit")
         actions_layout = QtWidgets.QVBoxLayout(actions_group)
@@ -111,4 +115,14 @@ class SegmentationDock(QtWidgets.QWidget):
         self.label_status = QtWidgets.QLabel("No active segmentation")
         self.label_status.setWordWrap(True)
         layout.addWidget(self.label_status)
-        layout.addStretch(1)
+
+    def set_provenance(self, text):
+        self.text_provenance.setPlainText(text)
+        self.provenance_toggle.setVisible(bool(text))
+        if not text:
+            self.provenance_toggle.setChecked(False)
+        self._toggle_provenance(self.provenance_toggle.isChecked())
+
+    def _toggle_provenance(self, expanded):
+        self.provenance_toggle.setArrowType(QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow)
+        self.text_provenance.setVisible(expanded and bool(self.text_provenance.toPlainText()))

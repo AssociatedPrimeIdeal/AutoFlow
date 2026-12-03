@@ -89,6 +89,9 @@ def _path_polydata(path, origin):
     return poly
 
 
+_PLANE_EDIT_DISPLAY_SCALE = 1.5
+
+
 def _plane_outline_points(center, normal, size, style):
     normal = np.asarray(normal, dtype=float)
     normal = normal / max(np.linalg.norm(normal), 1e-12)
@@ -1363,7 +1366,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
         side = np.cross(direction, np.eye(3)[int(np.argmin(np.abs(direction)))])
         side /= max(np.linalg.norm(side), 1e-12)
         center = np.asarray(plane.center) + np.asarray(ws.origin)
-        length = self.plane_display_size() * 0.75
+        scale = _PLANE_EDIT_DISPLAY_SCALE if plane.placement.get("_draft") else 1.0
+        length = self.plane_display_size() * scale * 0.75
         tip = center + length * direction * .5
         head = tip - length * .22 * direction
         other_side = np.cross(direction, side)
@@ -2568,6 +2572,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             from .plane_materials import material_overlay, plane_material
             from ..core.plane_state import plane_signature
             cfg = ws.render_settings.get("plane_render_cfg", {})
+            display_scale = _PLANE_EDIT_DISPLAY_SCALE if p.placement.get("_draft") else 1.0
             material = cfg.get("material", "glass")
             show_inner = cfg.get("show_inner_contour", False)
             fit = cfg.get("fit_lumen", False)
@@ -2579,7 +2584,7 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
             dependencies = source.frame_source_key(content, idx) if source is not None else None
             rim_color = next((obj.color for obj in ws.scene_objects.values() if obj.data_key == data_key), None)
             stamp = (rim_color, plane_signature(p), int(t) if fit or show_inner else None, style, material, size,
-                     fit, show_inner, content, dependencies, cmap, smoothing if show_inner else None,
+                     display_scale, fit, show_inner, content, dependencies, cmap, smoothing if show_inner else None,
                      int(ws.segmentation.revision), ws.analysis_revision, id(ws.flow_raw), id(ws.mag_raw),
                      id(ws.segmask_binary), id(ws.segmask_labels), id(ws.segmentation_analysis_binary),
                      id(ws.segmentation_analysis_labels), id(ws.branch_labels), tuple(org), tuple(sp))
@@ -2596,7 +2601,8 @@ class SceneController(ContentRenderingMixin, InteractionRenderingMixin, SceneLay
                 frame = values, title, scalar_style
             points = _plane_outline_points(np.asarray(p.center) + org, p.normal, size, style)
             outline = pv.PolyData(points, np.r_[len(points), np.arange(len(points))])
-            mesh = plane_material(ws, p, outline, material, region, rim_color, scalar_frame=frame)
+            mesh = plane_material(ws, p, outline, material, region, rim_color,
+                                  scalar_frame=frame, display_scale=display_scale)
             self._plane_material_cache[data_key] = (stamp, mesh)
             return mesh
 

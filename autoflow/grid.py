@@ -87,14 +87,42 @@ class GridSpec:
     def matches(self, other, atol=1e-4):
         return self.shape == other.shape and np.allclose(self.affine, other.affine, atol=atol, rtol=0)
 
+    def with_spacing(self, shape, spacing):
+        """Keep the first voxel centre and column directions on a resampled grid."""
+        spacing = np.asarray(spacing, dtype=float).reshape(3)
+        if not np.all(np.isfinite(spacing)) or np.any(spacing <= 0):
+            raise ValueError("Resolution must contain positive finite millimetres")
+        affine = self.affine.copy()
+        affine[:3, :3] = self.direction * spacing
+        return GridSpec(shape, affine)
+
+    def reoriented(self, source_axes, target_axes=CANONICAL_AXES):
+        """Follow the array transpose and flips, including the last-to-first offset."""
+        source_from_target = axis_direction(source_axes).T @ axis_direction(target_axes)
+        shape = np.asarray(self.shape)
+        transform = np.eye(4)
+        transform[:3, :3] = source_from_target
+        transform[:3, 3] = np.where(source_from_target.min(axis=1) < 0, shape - 1, 0)
+        target_shape = np.abs(source_from_target).T @ shape
+        return GridSpec(target_shape, self.affine @ transform)
+
     def canonical_origin(self):
         first = np.where(np.min(self.direction, axis=0) < 0,
                          np.asarray(self.shape) - 1, 0)
         return self.index_to_world(first)
 
 
+def native_grid(shape, resolution, origin, metadata):
+    """Patient RAS for calibrated acquisitions; legacy H5 retains its own grid."""
+    affine = (metadata or {}).get('native_affine_ras')
+    if affine is not None:
+        return GridSpec(shape, affine)
+    return GridSpec.axis_aligned(shape, resolution, origin)
+
+
 def workspace_grid(workspace):
     field = workspace.flow_raw if workspace.flow_raw is not None else workspace.mag_raw
     if field is None:
         raise ValueError('Load a case before using its physical grid')
-    return GridSpec.axis_aligned(field.shape[:3], workspace.resolution, workspace.origin)
+    return native_grid(field.shape[:3], workspace.resolution, workspace.origin,
+                       workspace.input_state.metadata)

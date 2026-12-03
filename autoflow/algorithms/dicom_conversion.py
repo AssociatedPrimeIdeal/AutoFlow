@@ -30,6 +30,51 @@ def _converter_module():
         ) from exc
 
 
+def _convert_with_patient_geometry(source, destination):
+    """Use the pinned grouping, pixel decoder and writer with measured frame geometry."""
+    from itertools import chain
+    import pydicom
+    from .dicom_geometry import acquisition_geometry
+
+    converter = _converter_module()
+    files = converter.get_filtered_dcm_files(source)
+    vendor = converter.check_manufacturer(files)
+    if not vendor:
+        raise ValueError("Could not determine the DICOM manufacturer.")
+    groups, layouts = converter.get_filtered_flow_dcm_files(files, vendor)
+    with h5py.File(destination, "w") as handle:
+        for name, paths in converter.deduplicate_flow_files(groups).items():
+            if not paths:
+                continue
+            layout = layouts[name]
+            try:
+                data, rr, _, venc, velocity = converter.get_flow_data(
+                    paths, vendor, layout, return_metadata=True)
+            except (ValueError, KeyError, IndexError) as exc:
+                # Other independent acquisitions can still be converted.
+                print(f"Skipping invalid sequence group {name}: {exc}")
+                continue
+            if data.ndim != 5 or data.shape[-1] != 4:
+                print(f"Skipping unsupported DICOM channels in group {name}: {data.shape}")
+                continue
+            headers = (pydicom.dcmread(path, stop_before_pixels=True) for path in paths)
+            first = next(headers)
+            try:
+                spatial = acquisition_geometry(chain((first,), headers), layout, data.shape)
+            except (ValueError, TypeError, AttributeError, KeyError) as exc:
+                raise ValueError(f"Cannot determine patient geometry for DICOM group {name}: {exc}") from exc
+            metadata = converter.extract_dicom_metadata(first)
+            metadata["scanner"]["Manufacturer"] = metadata["scanner"].get("Manufacturer") or vendor
+            converter.write_h5_group(handle, name, data, rr, spatial["Resolution"].tolist(), venc,
+                                     venc_order=velocity["VENCOrder"], spatial_metadata=spatial,
+                                     dicom_metadata=metadata)
+            group = handle[name]
+            group["StoredAffineRAS"] = spatial["StoredAffineRAS"]
+            group.attrs["OriginConvention"] = "stored_voxel_center"
+            group.attrs["SliceSpacingSource"] = spatial["SliceSpacingSource"]
+            del data
+
+
 def _header_venc(header, converter, vendor):
     """Read classic vendor calibration from the same tags as the converter."""
     if "siemens" in vendor and "P" in getattr(header, "ImageType", ()):
@@ -158,12 +203,13 @@ def convert_dicom_input(dicom_directory, output_h5, progress_callback=None):
     try:
         if progress_callback:
             progress_callback({"message": "Converting DICOM to H5...", "current": 0, "total": 0})
-        if getattr(converter, "__name__", "") == "dicom2h5.converter":
+        pinned_converter = getattr(converter, "__name__", "") == "dicom2h5.converter"
+        if pinned_converter:
             from .segmentation.runtime import _run_subprocess
             def conversion_progress(record):
                 if progress_callback:
                     progress_callback(dict(record, stage="dicom_conversion", message="Converting DICOM to H5…"))
-            bootstrap = "import sys; sys.path.insert(0, sys.argv.pop(1)); from autoflow.algorithms.dicom_conversion import _converter_module; _converter_module().convert_dicom_to_h5(sys.argv[1], sys.argv[2])"
+            bootstrap = "import sys; sys.path.insert(0, sys.argv.pop(1)); from autoflow.algorithms.dicom_conversion import _convert_with_patient_geometry; _convert_with_patient_geometry(sys.argv[1], sys.argv[2])"
             result = _run_subprocess([sys.executable, "-c", bootstrap, str(Path(__file__).resolve().parents[2]), str(root), temporary],
                                      progress_callback=conversion_progress)
             if result.returncode:
@@ -186,6 +232,7 @@ def convert_dicom_input(dicom_directory, output_h5, progress_callback=None):
                     if not np.all(np.isfinite(value)) or (key != "Origin" and np.any(value <= 0)):
                         raise ValueError(f"Dicom2H5 group {name or '<root>'} has invalid {key}. Verify DICOM calibration before converting again.")
             handle.attrs["autoflow_dicom_source"] = str(root)
+            handle.attrs["autoflow_dicom_geometry_provider"] = "patient_headers" if pinned_converter else "custom_adapter"
         cases = discover_h5_input_cases(temporary)
         if not cases or all(case.metadata.get("preview", {}).get("errors") for case in cases):
             errors = [error for case in cases for error in case.metadata.get("preview", {}).get("errors", [])]
@@ -220,13 +267,32 @@ def converted_input_cases(dicom_directory, output_directory):
         return reuse_dicom_conversion(root, target)
 
 
-def reuse_dicom_conversion(dicom_directory, output_h5):
+def reuse_dicom_conversion(dicom_directory, output_h5, progress_callback=None):
     root = Path(dicom_directory).expanduser().resolve()
     target = Path(output_h5).expanduser().absolute()
-    with h5py.File(target, "r") as handle:
-        if handle.attrs.get("autoflow_dicom_source") != str(root):
-            raise ValueError("This H5 was not saved by AutoFlow for the selected DICOM folder. Choose a new output name, or open it as H5.")
-    cases = _converted_cases(root, target)
+    def inspect(path):
+        with h5py.File(path, "r") as handle:
+            if handle.attrs.get("autoflow_dicom_source") != str(root):
+                raise ValueError("This H5 was not saved by AutoFlow for the selected DICOM folder. Choose a new output name, or open it as H5.")
+            cases = _converted_cases(root, path)
+            custom = handle.attrs.get("autoflow_dicom_geometry_provider") == "custom_adapter"
+            has_geometry = all("StoredAffineRAS" in handle[case.source_group or "/"] for case in cases)
+        return cases, custom or has_geometry
+
+    cases, current = inspect(target)
+    if not current:
+        upgraded = target.with_name(f"{target.stem}.geometry-v2{target.suffix}")
+        if progress_callback:
+            progress_callback({"message": f"Reconstructing DICOM geometry in {upgraded.name}. Previous labels and caches remain in {target.name}.",
+                               "current": 0, "total": 0})
+        try:
+            cases = convert_dicom_input(root, upgraded, progress_callback=progress_callback)
+        except FileExistsError:
+            cases, current = inspect(upgraded)
+            if not current:
+                raise ValueError(f"The geometry-upgrade destination {upgraded} lacks a calibrated grid. Choose a new H5 name.")
+        for case in cases:
+            case.metadata["previous_dicom_conversion"] = str(target)
     if not cases or all(case.metadata.get("preview", {}).get("errors") for case in cases):
         raise ValueError("The saved conversion contains no loadable 4D Flow cases. Choose a new output name to reconvert.")
     return cases
@@ -237,4 +303,4 @@ if __name__ == "__main__":
     multiprocessing.freeze_support()
     if len(sys.argv) != 3:
         raise SystemExit("Usage: python -m autoflow.algorithms.dicom_conversion INPUT OUTPUT")
-    _converter_module().convert_dicom_to_h5(sys.argv[1], sys.argv[2])
+    _convert_with_patient_geometry(sys.argv[1], sys.argv[2])

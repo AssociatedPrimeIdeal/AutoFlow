@@ -452,8 +452,21 @@ def compute_plane_metrics_multithread(flow_xyzt3, segmask_binary_4d, spacing, or
     if max_workers is None:
         max_workers = plane_metric_worker_count(
             len(planes), flow.shape[3], flow.nbytes + mask.nbytes, worker_limit=worker_limit)
+    if int(max_workers) > 1:
+        from joblib.externals.loky.process_executor import TerminatedWorkerError
+        try:
+            results = _run_plane_metric_processes(
+                flow, mask, spacing, origin, planes, RR, branch_labels_3d,
+                path_info, paths, segmentation_labels_3d, segmentation_labels_4d,
+                max_workers, progress_callback, flow_spacing, noise_keep_mask,
+            )
+        except TerminatedWorkerError:
+            if progress_callback is not None:
+                progress_callback({"stage": "plane_metric", "current": 0, "total": len(planes),
+                                   "message": "A plane worker exited. Retrying serially…"})
+            max_workers = 1
     if int(max_workers) <= 1:
-        result = compute_plane_metrics(
+        return compute_plane_metrics(
             flow, mask, spacing, origin, planes, RR=RR,
             branch_labels_3d=branch_labels_3d, path_info=path_info,
             forks=forks, paths=paths, return_qc=return_qc,
@@ -461,13 +474,6 @@ def compute_plane_metrics_multithread(flow_xyzt3, segmask_binary_4d, spacing, or
             segmentation_labels_4d=segmentation_labels_4d,
             progress_callback=progress_callback, flow_spacing=flow_spacing,
             noise_keep_mask=noise_keep_mask,
-        )
-        return result
-    else:
-        results = _run_plane_metric_processes(
-            flow, mask, spacing, origin, planes, RR, branch_labels_3d,
-            path_info, paths, segmentation_labels_3d, segmentation_labels_4d,
-            max_workers, progress_callback, flow_spacing, noise_keep_mask,
         )
     results, qc = apply_internal_consistency_to_metrics(results, path_info=path_info, forks=forks)
     for plane_index, metric in enumerate(results):

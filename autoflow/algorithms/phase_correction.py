@@ -344,6 +344,8 @@ def apply_background_phase_correction_to_mag_flow(
     progress_callback=None,
     cached_corr=None,
     excluded_voxels=None,
+    *,
+    wrapped_input=False,
 ):
     cfg = coerce_background_phase_correction_config(config)
     flow_xyzt3, mag_xyzt = _ensure_mag_flow_time(flow, mag)
@@ -381,7 +383,12 @@ def apply_background_phase_correction_to_mag_flow(
     if not bool(report.get("applied", False)):
         return flow_xyzt3.copy(), stationary_mask, report
 
-    corrected_flow = velocity_from_complex(corrected_complex, venc_arr)
+    if wrapped_input:
+        corrected_flow = velocity_from_complex(corrected_complex, venc_arr)
+    else:
+        # The background fit uses wrapped phases. Physical velocity may already
+        # include recovered multiples of twice VENC.
+        corrected_flow = flow_xyzt3 - report["corr"] * (venc_arr / np.pi)
     return np.asarray(corrected_flow, dtype=np.float32), stationary_mask, report
 
 

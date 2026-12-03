@@ -130,6 +130,12 @@ def load_metrics_as_table(metrics_json_path, qc_json_path=None):
             row[f"flowrate_signed_t{t}"] = m["flowrate_signed_mL_s"][t]
         for t in range(len(m.get("meanv_signed_cm_s_t", []))):
             row[f"meanv_signed_t{t}"] = m["meanv_signed_cm_s_t"][t]
+        for t, count in enumerate(m.get("wss_wall_valid_sample_count_t") or []):
+            row[f"wss_wall_valid_sample_count_t{t}"] = count
+            for key in ("wss_wall_mean_Pa_t", "wss_wall_peak_Pa_t", "wss_wall_p95_Pa_t"):
+                series = m.get(key) or []
+                if t < len(series):
+                    row[f"{key}{t}"] = series[t]
         fork_ic = m.get("fork_ic", [])
         for fi, fic in enumerate(fork_ic):
             row[f"fork{fi}_id"] = fic.get("fork_id", -1)

@@ -10,14 +10,14 @@ from .channels import (
     _apply_label_map,
     _ensure_nnunet_mag_flow,
     _nnunet_channel_volumes,
-    _nnunet_spatial_affine,
+    _nnunet_spatial_affine, _nnunet_export_affine,
     _ordered_mapping_values,
     _parse_nnunet_label_map,
     _prepare_nnunet_inputs,
     _restore_autoflow_segmentation,
 )
 from .io import (
-    _link_or_copy_file,
+    _link_or_copy_file, save_nifti_volume, save_segmentation_file,
     _nnunet_artifact_paths,
     _read_nifti_segmentation,
     _write_nifti_segmentation,
@@ -68,6 +68,7 @@ def generate_nnunet_auto_segmentation(
     num_processes_preprocessing=0,
     num_processes_segmentation_export=None,
     artifact_prefix="",
+    native_affine_ras=None,
     runner=None,
     progress_callback=None,
     grouped_preprocessing=None,
@@ -93,6 +94,7 @@ def generate_nnunet_auto_segmentation(
                 num_processes_preprocessing=num_processes_preprocessing,
                 num_processes_segmentation_export=num_processes_segmentation_export,
                 artifact_prefix=artifact_prefix,
+                native_affine_ras=native_affine_ras,
                 runner=runner,
                 progress_callback=progress_callback,
                 grouped_preprocessing=grouped_preprocessing,
@@ -134,6 +136,7 @@ def generate_nnunet_auto_segmentation(
         default_checkpoint=_NNUNET_3D_CHECKPOINT_DEFAULT,
     )
     affine = _nnunet_spatial_affine(resolution_nnunet, mag_nnunet.shape[:3])
+    output_affine = _nnunet_export_affine(mag.shape[:3], native_affine_ras)
     artifact_feature_paths, artifact_prediction_path = _nnunet_artifact_paths(
         artifact_prefix,
         channel_names,
@@ -175,7 +178,10 @@ def generate_nnunet_auto_segmentation(
             input_path = input_dir / f"{case_id}_{idx:04d}{file_ending}"
             _write_nifti_volume(volume, affine, input_path)
             if idx < len(artifact_feature_paths):
-                _link_or_copy_file(input_path, artifact_feature_paths[idx])
+                if output_affine is None:
+                    _link_or_copy_file(input_path, artifact_feature_paths[idx])
+                else:
+                    save_nifti_volume(artifact_feature_paths[idx], volume, affine=output_affine)
 
         # NIfTI compression is independent per channel and releases the GIL;
         # overlap the twelve feature writes while preserving deterministic data.
@@ -318,7 +324,10 @@ def generate_nnunet_auto_segmentation(
         seg_3d_nnunet = _read_nifti_segmentation(prediction_path)
         seg_3d_nnunet = _apply_label_map(seg_3d_nnunet, label_map)
         if artifact_prediction_path is not None:
-            _write_nifti_segmentation(seg_3d_nnunet, affine, artifact_prediction_path)
+            if output_affine is None:
+                _write_nifti_segmentation(seg_3d_nnunet, affine, artifact_prediction_path)
+            else:
+                save_segmentation_file(artifact_prediction_path, seg_3d_nnunet, affine=output_affine)
         seg_3d = _restore_autoflow_segmentation(seg_3d_nnunet)
         seg_4d = broadcast_segmentation_to_time(seg_3d, time_count)
         elapsed_total = time.perf_counter() - t_total_start

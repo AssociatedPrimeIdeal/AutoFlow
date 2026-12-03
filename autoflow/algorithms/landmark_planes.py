@@ -9,6 +9,7 @@ from itertools import product
 import networkx as nx
 import numpy as np
 
+from ..plane_rules import placement_count
 from .planes import _build_plane, _sample_path_labels
 from .placement_warnings import placement_warning_codes
 
@@ -449,7 +450,8 @@ def _placement_trace(selection, requested, spec, condition, spans, arm, smooth_p
         "position": {
             "method": spec["position"], "interval_length_mm": float(total), "distance_mm": float(distance),
             "fraction": float(distance / total) if spec["position"] == "fractions" else None,
-            "requested_offset_mm": float(spec.get("offset_mm", 5.)) if spec["position"] != "fractions" else None,
+            "requested_offset_mm": (float(distance) if spec["position"] == "fixed_spacing" else
+                                    float(spec.get("offset_mm", 5.)) if spec["position"] != "fractions" else None),
             "midpoint_for_short_interval": bool(short), "plane_path_arc_mm": float(target),
         },
     }
@@ -480,7 +482,7 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
             # Fixed probes keep selection independent of the realized position.
             spec = dict(spec, position="fractions", fractions=[.1, .5, .9])
         selections, reason = context.resolve(name, spec)
-        count = 1 if random_range is not None else len(spec["fractions"]) if spec["position"] == "fractions" else 1
+        count = placement_count(declared_spec)
         placement_qc = {"placement_index": placement_index, "spec": declared_spec, "status": "resolved" if selections else "omitted",
                         "reason": reason, "resolved_count": len(selections)}
         if spec["anchor"] in {"label_trunk","label_reference"}:
@@ -520,7 +522,7 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                 spec = dict(spec, position="fractions", fractions=[sampled_fraction])
                 if selection.get("fallback_endpoint") == "flow_end":
                     spec["fraction_reference"] = "flow_end"
-            count = len(spec["fractions"]) if spec["position"] == "fractions" else 1
+            count = placement_count(spec)
             qc["requested_plane_count"] += count
             spans = []
             for arm in selection["chain"]:
@@ -557,11 +559,20 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                 continue
             offset = float(spec.get("offset_mm", 5.))
             short = spec["position"] in {"near", "before_end", "after_start"} and offset > total
-            distances = [total * (1 - fraction if spec.get("fraction_reference") == "flow_end" else fraction)
-                         for fraction in spec["fractions"]] if spec["position"] == "fractions" else [
-                total / 2 if short else total-float(spec.get("offset_mm",5.)) if spec["position"]=="before_end"
-                else float(spec.get("offset_mm", 5.))]
+            if spec["position"] == "fixed_spacing":
+                distances = (spec["spacing_mm"] * (index + 1) for index in range(count))
+            elif spec["position"] == "fractions":
+                distances = [total * (1 - fraction if spec.get("fraction_reference") == "flow_end" else fraction)
+                             for fraction in spec["fractions"]]
+            else:
+                distances = [total / 2 if short else total - offset if spec["position"] == "before_end" else offset]
             for nominal in distances:
+                if nominal > total + 1e-8:
+                    qc.setdefault("omitted_positions", []).append({
+                        "reason": "fixed_spacing_outside_interval", "placement_index": placement_index,
+                        "anchor": spec["anchor"], "requested_offset_mm": float(nominal),
+                        "interval_length_mm": float(total)})
+                    continue
                 # Validate the declared position without moving it to a substitute.
                 arm, local = spans[-1], nominal
                 for candidate in spans:
@@ -638,6 +649,9 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                         plane.placement.update(requested_offset_mm=float(spec.get("offset_mm",5.)),
                             offset_reference=("flow_end" if spec["position"]=="before_end" else
                                               "flow_start" if spec["position"]=="after_start" else "anchor_side"))
+                    if spec["position"] == "fixed_spacing":
+                        plane.placement.update(requested_offset_mm=float(nominal), offset_reference="anchor_side",
+                                               spacing_mm=float(spec["spacing_mm"]))
                     if "path_selection" in selection:
                         plane.placement.update(path_selection=selection["path_selection"],
                                                paths_at_level=selection.get("paths_at_level", []))

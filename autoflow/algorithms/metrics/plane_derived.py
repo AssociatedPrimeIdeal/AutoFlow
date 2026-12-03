@@ -166,6 +166,7 @@ def summarize_plane_derived_metrics(plane, mask4d, spacing, origin, branch_label
     wss_mean_t = []
     wss_peak_t = []
     wss_p95_t = []
+    wss_valid_count_t = []
 
     for tidx in range(Nt):
         entry = {"time_index": int(tidx)}
@@ -297,24 +298,27 @@ def summarize_plane_derived_metrics(plane, mask4d, spacing, origin, branch_label
                 wall = None
             if wall is not None and getattr(wall, "n_points", 0) > 0:
                 if "wss" not in wall.point_data and "wss" in wall.cell_data:
-                    vals = np.asarray(wall.cell_data.get("wss", []), dtype=float).reshape(-1)
+                    wall_data = wall.cell_data
                     sample_points = np.asarray(wall.cell_centers().points, dtype=float)
                 else:
-                    vals = np.asarray(wall.point_data.get("wss", []), dtype=float).reshape(-1)
+                    wall_data = wall.point_data
                     sample_points = np.asarray(wall.points, dtype=float)
+                vals = np.asarray(wall_data.get("wss", []), dtype=float).reshape(-1)
                 if len(vals) == len(sample_points):
                     selected = _plane_slice_point_mask(sample_points, slice_spec, mask4d.shape[:3], spacing, grid_origin)
                     selected &= _plane_roi_point_mask(sample_points, plane, origin)
-                    vals = vals[selected]
-                wss_vals = vals[np.isfinite(vals)]
+                    if "wss_valid" in wall_data:
+                        selected &= np.asarray(wall_data["wss_valid"]).reshape(-1) == 1
+                    wss_vals = vals[selected & np.isfinite(vals)]
+        wss_valid_count_t.append(int(wss_vals.size))
         if wss_vals.size:
             wss_mean_t.append(float(np.mean(wss_vals)))
             wss_peak_t.append(float(np.max(wss_vals)))
             wss_p95_t.append(_nanpercentile_safe(wss_vals, 95.0))
         else:
-            wss_mean_t.append(0.0)
-            wss_peak_t.append(0.0)
-            wss_p95_t.append(0.0)
+            wss_mean_t.append(None)
+            wss_peak_t.append(None)
+            wss_p95_t.append(None)
 
         if include_pixelwise:
             pixelwise["timepoints"].append(entry)
@@ -337,9 +341,10 @@ def summarize_plane_derived_metrics(plane, mask4d, spacing, origin, branch_label
         _append_available_summary(summary, "relative_pressure_peak_Pa", rp_peak_t)
         _append_available_summary(summary, "relative_pressure_p95_Pa", rp_p95_t)
     if has_wss:
-        _append_summary(summary, "wss_wall_mean_Pa", wss_mean_t)
-        _append_summary(summary, "wss_wall_peak_Pa", wss_peak_t)
-        _append_summary(summary, "wss_wall_p95_Pa", wss_p95_t)
+        summary["wss_wall_valid_sample_count_t"] = wss_valid_count_t
+        _append_available_summary(summary, "wss_wall_mean_Pa", wss_mean_t)
+        _append_available_summary(summary, "wss_wall_peak_Pa", wss_peak_t)
+        _append_available_summary(summary, "wss_wall_p95_Pa", wss_p95_t)
     return summary, pixelwise
 
 
@@ -457,6 +462,7 @@ def augment_plane_metrics_with_derived(plane_metrics, planes, mask4d, spacing, o
         )
     import tempfile
     from joblib import Parallel, delayed
+    from joblib.externals.loky.process_executor import TerminatedWorkerError
     workers = min(int(max_workers), count)
     indexed = list(enumerate(plane_metrics))
     with tempfile.TemporaryDirectory(prefix="autoflow_plane_derived_") as progress_dir:
@@ -470,7 +476,19 @@ def augment_plane_metrics_with_derived(plane_metrics, planes, mask4d, spacing, o
                     pressure_gradient_support_mask, segmentation_labels_3d, segmentation_labels_4d, field_spacing,
                 ) for offset in range(workers)
             )
-        chunks = _wait_plane_processes(calculate, progress_path, count, progress_callback, stage="plane_derived")
+        try:
+            chunks = _wait_plane_processes(calculate, progress_path, count, progress_callback, stage="plane_derived")
+        except TerminatedWorkerError:
+            if progress_callback is not None:
+                progress_callback({"stage": "plane_derived", "current": 0, "total": count,
+                                   "message": "A derived plane worker exited. Retrying serially…"})
+            return _augment_plane_metrics_serial(
+                plane_metrics, planes, mask4d, spacing, origin, branch_labels_3d,
+                tke_array, pressure_gradient_array, relative_pressure_array, wss_surfaces, progress_callback,
+                pressure_gradient_support_mask=pressure_gradient_support_mask,
+                segmentation_labels_3d=segmentation_labels_3d,
+                segmentation_labels_4d=segmentation_labels_4d, field_spacing=field_spacing,
+            )
     metrics = [None] * count
     payloads = [None] * count
     for chunk in chunks:

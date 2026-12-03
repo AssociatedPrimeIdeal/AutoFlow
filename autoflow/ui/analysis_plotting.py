@@ -80,7 +80,7 @@ def style_analysis_figure(window):
     figure.tight_layout(pad=1.6)
 
 
-def update_plane_curve(window, index, metric, key, label, smooth):
+def update_plane_curve(window, index, metric, key, label, smooth, *, historical=False):
     colors = analysis_palette(window)
     values = np.asarray(metric.get(key, []), dtype=float).reshape(-1).copy()
     if str(key).startswith("pressure_gradient_"):
@@ -88,7 +88,9 @@ def update_plane_curve(window, index, metric, key, label, smooth):
     valid = metric.get("sample_valid_t", [])
     if key not in {'area_mm2', 'roi_area_mm2', 'effective_area_mm2'} and len(valid) == len(values):
         values[~np.asarray(valid, dtype=bool)] = np.nan
-    token = (window.workspace.planes[index].plane_id, key, hashlib.sha256(values.tobytes()).digest(),
+    color = colors["secondary"] if historical else colors["curve"]
+    linestyle = "--" if historical else "-"
+    token = (window.workspace.planes[index].plane_id, key, historical, hashlib.sha256(values.tobytes()).digest(),
              int(window._flowrate_spline_order()))
     cache = getattr(window, "_plane_curve_artists", None)
     phase = int(np.clip(window.workspace.current_t, 0, max(0, len(values)-1)))
@@ -101,22 +103,38 @@ def update_plane_curve(window, index, metric, key, label, smooth):
         phases = np.arange(len(values), dtype=float)
         if len(values) > 1:
             x, y = smooth(values, order=window._flowrate_spline_order())
-            axes.plot(x, y, color=colors["curve"], linewidth=1.65)
-            axes.plot(phases, values, color=colors["curve"], marker="o", linestyle="none", markersize=2.5,
+            axes.plot(x, y, color=color, linestyle=linestyle, linewidth=1.65)
+            axes.plot(phases, values, color=color, marker="o", linestyle="none", markersize=2.5,
                       markerfacecolor=colors["panel"], markeredgewidth=.8)
         else:
-            axes.plot(phases, values, color=colors["curve"], marker="o", linewidth=1.65, markersize=2.5,
+            axes.plot(phases, values, color=color, marker="o", linestyle=linestyle, linewidth=1.65, markersize=2.5,
                       markerfacecolor=colors["panel"], markeredgewidth=.8)
         cursor = axes.axvline(phase, color=colors["cursor"], linestyle=(0, (2, 4)), linewidth=.8)
-        point = axes.scatter([phase], [values[phase]], color=colors["curve"], s=24,
+        point = axes.scatter([phase], [values[phase]], color=color, s=24,
                              edgecolors=colors["panel"], linewidths=.9, zorder=4)
         axes.set(xlabel="Cardiac phase", ylabel=label)
+        axes.xaxis.set_major_formatter(ticker.FuncFormatter(lambda phase, _: f"{phase + 1:g}"))
         if len(values) > 1:
             axes.set_xlim(0, len(values)-1)
         style_analysis_figure(window)
         window._plane_curve_artists = {"token": token, "axes": axes, "cursor": cursor, "point": point, "values": values}
+    counts = metric.get("wss_wall_valid_sample_count_t") if key.startswith("wss_wall_") else None
+    window._plane_curve_artists["axes"]._autoflow_wall_counts = counts
     window.canvas_pwv.draw_idle()
     return values
+
+
+def wall_sample_tooltip(event):
+    counts = getattr(event.inaxes, "_autoflow_wall_counts", None)
+    hint = ""
+    if counts is not None and event.xdata is not None:
+        phase = round(event.xdata)
+        if 0 <= phase < len(counts) and counts[phase] is not None:
+            count = int(counts[phase])
+            detail = f"{count} valid wall samples" if count else "No valid wall samples"
+            hint = f"Phase {phase + 1}/{len(counts)} · {detail}"
+    if event.canvas.toolTip() != hint:
+        event.canvas.setToolTip(hint)
 
 
 def move_phase_cursor(window):

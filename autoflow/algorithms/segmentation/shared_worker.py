@@ -179,7 +179,7 @@ def _workers_for_plan(python, device_plan):
 
 def run_shared_inference(mag_nnunet, flow_nnunet, resolution_nnunet, model_path, dataset_json,
         selected_folds, checkpoint_name, resolved_device, label_map, safe_case_id, affine,
-        pipeline_script, num_processes_segmentation_export, artifact_prefix, progress_callback, t_total_start, origin=None, python_executable="", gpu_memory_limit_gb=24, ram_memory_limit_gb=64, prediction_mode='all', device_plan=None):
+        pipeline_script, num_processes_segmentation_export, artifact_prefix, progress_callback, t_total_start, origin=None, python_executable="", gpu_memory_limit_gb=24, ram_memory_limit_gb=64, prediction_mode='all', device_plan=None, artifact_affine=None):
     python = python_executable or sys.executable
     with _request_lock:
         if device_plan is None:
@@ -200,6 +200,7 @@ def run_shared_inference(mag_nnunet, flow_nnunet, resolution_nnunet, model_path,
             payload = {"directory": str(directory), "resolution_nnunet": np.asarray(resolution_nnunet).tolist(),
                 "model_path": str(model_path), "dataset_json": dataset_json, "selected_folds": list(selected_folds),
                 "checkpoint_name": checkpoint_name, "resolved_device": resolved_device, "label_map": label_map,
+                "artifact_affine": None if artifact_affine is None else np.asarray(artifact_affine).tolist(),
                 "safe_case_id": safe_case_id, "affine": np.asarray(affine).tolist(), "pipeline_script": str(pipeline_script),
                 "gpu_memory_limit_gb": gpu_memory_limit_gb, "ram_memory_limit_gb": ram_memory_limit_gb,
                 "prediction_mode": prediction_mode,

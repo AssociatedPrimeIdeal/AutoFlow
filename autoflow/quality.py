@@ -551,7 +551,7 @@ def _flow_hierarchy_report(workspace):
     }
 
 
-def build_quality_report(workspace, source_path="", run_context=None):
+def build_quality_report(workspace, source_path="", run_context=None, *, dependency_signature=None):
     ws = workspace
     checks = []
     exclusion_checks, exclusions = build_exclusion_checks(ws, _check)
@@ -927,7 +927,8 @@ def build_quality_report(workspace, source_path="", run_context=None):
             action="Correct the execution error and rerun the affected step.")
         check["failure_kind"] = "execution"
         checks.append(check)
-    annotate_checks(ws, checks)
+    signature = dependency_signature or workspace_signature(ws)
+    annotate_checks(ws, checks, signature)
     for issue in iter_issues({"checks": checks}):
         status = qc_status(issue)
         if status != issue.get("status"):
@@ -950,7 +951,7 @@ def build_quality_report(workspace, source_path="", run_context=None):
 
     return {
         "schema": QUALITY_REPORT_SCHEMA,
-        "dependency_signature": workspace_signature(ws),
+        "dependency_signature": signature,
         "analysis_revision": int(ws.analysis_revision),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source": str(source_path or getattr(getattr(ws, "paths", None), "flow_path", "") or ""),

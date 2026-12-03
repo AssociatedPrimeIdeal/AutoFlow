@@ -51,7 +51,16 @@ def pinned_metric_rows(metric, keys):
             continue
         name, unit, field = catalog[key]
         value = None
-        if complete:
+        counts = metric.get("wss_wall_valid_sample_count_t") if key in {"mean_wss", "peak_wss"} else None
+        if counts is not None and complete:
+            series_key = "wss_wall_peak_Pa_t" if key == "peak_wss" else "wss_wall_mean_Pa_t"
+            series = np.asarray(metric.get(series_key, []), dtype=float).reshape(-1)
+            finite = series[np.isfinite(series)]
+            if finite.size:
+                value = np.max(finite) if key == "peak_wss" else np.mean(finite)
+            if finite.size < len(counts):
+                name = f"{name} ({finite.size}/{len(counts)} phases)"
+        elif complete:
             if key == "peak_flow":
                 value = _peak_flow_rate(metric)
             elif key == "mean_velocity" and field not in metric and metric.get("meanv_cm_s") is not None:

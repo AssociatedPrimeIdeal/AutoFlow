@@ -9,12 +9,14 @@ from ...grid import axis_direction
 
 from .h5_metadata import (
     _coerce_h5_numeric_array,
+    _case_segmentation_dataset,
     _coerce_h5_text_array,
     _discover_h5_data_group_names,
     _find_h5_dataset,
     _find_h5_dataset_from_scopes,
     _read_h5_value_from_scopes,
     _resolve_h5_data_group,
+    _stored_patient_grid,
 )
 from .venc import _split_dual_venc_triplets
 
@@ -22,7 +24,7 @@ from .venc import _split_dual_venc_triplets
 def _h5_group_embedded_features(handle, group_name=None):
     group = handle if not group_name else handle[str(group_name).strip("/")]
     scopes = [group] if group is handle else [group, handle]
-    seg_ds = _find_h5_dataset_from_scopes(scopes, "segmask", "segmentation", "seg")
+    seg_ds = _case_segmentation_dataset(handle, group)
     corr_ds = _find_h5_dataset_from_scopes(scopes, "corr")
     corr_low_ds = _find_h5_dataset_from_scopes(scopes, "corr_low")
     corr_high_ds = _find_h5_dataset_from_scopes(scopes, "corr_high")
@@ -114,9 +116,21 @@ def _h5_input_preview(group, scopes, dual):
         errors.append("Missing image data. Supply complex img or both mag and flow datasets.")
 
     preview = {"source": source, "shape": shape, "frames": frames, "errors": errors, "warnings": warnings}
+    stored_grid = None
+    if shape is not None:
+        try:
+            stored_grid = _stored_patient_grid(group, shape)
+            if stored_grid is not None:
+                preview["stored_affine_ras"] = stored_grid.affine.tolist()
+        except ValueError as exc:
+            errors.append(str(exc))
+        if (stored_grid is None and not errors and "autoflow_dicom_source" in group.file.attrs):
+            warnings.append("This conversion has no stored patient affine. For registered mask export, "
+                            "reopen the original DICOM directory.")
     for key, sizes, default in (("Resolution", (1, 3), "1 mm"), ("RR", (1,), "1000 ms"),
                                 ("VENC", (6,) if dual else (1, 3), "150 cm/s")):
-        raw = _read_h5_value_from_scopes(scopes, key)
+        raw = (stored_grid.spacing if key == "Resolution" and stored_grid is not None
+               else _read_h5_value_from_scopes(scopes, key))
         if raw is None:
             if key == "VENC" and dual:
                 errors.append("Dual-VENC input requires both VENC triplets. Set VENC in the source H5.")

@@ -2276,6 +2276,28 @@ def test_portal_inlet_phantom_preserves_separate_vessels_and_finds_common_trunk(
         pv_start + fraction * (56. - pv_start) for fraction in (.2, .5, .8)])
 
 
+    pv_rule = dict(defaults["PV"], plane_count=5, placements=[
+        {"anchor": "portal_common_trunk", "position": "fixed_spacing", "count": 2, "spacing_mm": 3.},
+        *defaults["PV"]["placements"],
+    ])
+    mixed, _, _, _ = generate_label_planes(paths, volume, mapping, {"PV": pv_rule},
+                                           path_info=infos, smoothing_method="none", inter_time=1)
+    fixed = [p for p in mixed if p.placement["position"] == "fixed_spacing"]
+    fractions = [p for p in mixed if p.placement["position"] == "fractions"]
+    assert len(fixed) == 2 and len(fractions) == 3
+    np.testing.assert_allclose([p.center[0] for p in fixed], [pv_start + 3., pv_start + 6.])
+    np.testing.assert_allclose([p.placement["requested_offset_mm"] for p in fixed], [3., 6.])
+    assert {p.placement["placement_index"] for p in fixed} == {0}
+    assert {p.placement["placement_index"] for p in fractions} == {1}
+
+    if shape == "separate":
+        pv_rule["placements"][0]["spacing_mm"] = (56. - pv_start) * .75
+        shortened, _, _, qc = generate_label_planes(
+            paths, volume, mapping, {"PV": pv_rule}, path_info=infos, smoothing_method="none", inter_time=1)
+        assert len(shortened) == 4 and qc[0]["requested_plane_count"] == 5
+        assert qc[0]["omitted_positions"][0]["reason"] == "fixed_spacing_outside_interval"
+
+
 @pytest.mark.parametrize("transition", ["none", "smv", "smv_pv", "pv_prefix"])
 def test_portal_inlet_short_arm_uses_midpoint_and_recovers_physical_fork(transition):
     from autoflow.algorithms.label_planes import generate_label_planes
@@ -2481,7 +2503,7 @@ def test_landmark_same_level_path_selection_phantom_is_explicit(policy, expected
         assert qc[0]["selection_warnings"] == ["ambiguous_label_level"]
 
 
-def test_landmark_structured_gui_phantom_edits_anchor_positions_and_count():
+def test_landmark_structured_gui_phantom_edits_anchor_positions_and_count(tmp_path):
     from PySide6 import QtWidgets
     from autoflow.ui.landmark_editor import LandmarkPlanDialog
     from autoflow.plane_rules import default_label_plane_rules
@@ -2511,6 +2533,29 @@ def test_landmark_structured_gui_phantom_edits_anchor_positions_and_count():
     finally:
         dialog.close()
         dialog.deleteLater()
+        app.processEvents()
+
+
+    from autoflow.plane_rules import default_label_plane_rules, load_plane_rules_file, save_plane_rules_file
+    pv = LandmarkPlanDialog("PV", default_label_plane_rules()["PV"])
+    try:
+        pv.add_placement({"anchor": "portal_common_trunk", "position": "fractions", "fractions": [.3]})
+        method = pv.table.cellWidget(1, 3)
+        method.setCurrentIndex(method.findText("Fixed spacing"))
+        pv.table.cellWidget(1, 11).setValue(2)
+        pv.table.cellWidget(1, 4).setValue(5)
+        pv.accept()
+        assert pv.result() == QtWidgets.QDialog.Accepted, pv.error.text()
+        assert pv.rule["plane_count"] == 5
+        assert pv.rule["placements"][0]["fractions"] == [.2, .5, .8]
+        assert pv.rule["placements"][1] == {"anchor": "portal_common_trunk", "position": "fixed_spacing",
+                                            "count": 2, "spacing_mm": 5.0}
+        saved = tmp_path / "pv-plan.json"
+        save_plane_rules_file(saved, {"PV": pv.rule})
+        assert load_plane_rules_file(saved)["PV"] == pv.rule
+    finally:
+        pv.close()
+        pv.deleteLater()
         app.processEvents()
 
 
@@ -3441,7 +3486,7 @@ def test_pwv_setup_selects_segmented_vessels_and_runs(monkeypatch):
     ws.segmask_raw = np.array([0, 1, 3], dtype=np.int16).reshape(3, 1, 1, 1)
     ws.data_loaded = True
     dialog = ActionSettingsDialog("PWV", action_sections(StepId.COMPUTE_PWV, ws), ws, ws)
-    choose = next(b for b in dialog.findChildren(QtWidgets.QPushButton) if b.text() == "Choose vessels…")
+    choose = next(b for b in dialog.findChildren(QtWidgets.QPushButton) if b.text() == "Add vessels…")
     table = dialog.controls["pwv_params.groups"]
     monkeypatch.setattr(QtWidgets.QDialog, "exec", lambda picker: QtWidgets.QDialog.Rejected)
     choose.click()
@@ -5083,6 +5128,111 @@ def test_external_label_phantom_grid_alignment_and_range(tmp_path):
             load_segmentation_file(bad)
 
 
+def test_segmentation_phantom_oblique_labeler_and_model_exports(tmp_path):
+    import nibabel as nib
+    import nrrd
+    from autoflow.algorithms.segmentation.io import load_segmentation_file, save_segmentation_file, save_nifti_volume
+    from autoflow.algorithms.segmentation.channels import _nnunet_export_affine
+    from autoflow.grid import GridSpec
+    from autoflow.ui.labeler_exchange import export_labeler_exchange
+
+    shape = (5, 7, 9)
+    voxel = (2, 4, 5)
+    labels = np.zeros(shape + (2,), np.int16)
+    labels[voxel + (1,)] = 7
+    mag = labels.astype(np.float32)
+    flow = np.zeros(mag.shape + (3,), np.float32)
+    # Oblique RPS grid with nonzero patient origin and unequal voxel spacings.
+    affine = np.array([[1.2, 0., 0., -53.], [0., -1.6, 1.8, 84.],
+                       [0., 1.2, 2.4, 14.], [0., 0., 0., 1.]])
+    native = GridSpec(shape, affine)
+    world = native.index_to_world(voxel)
+    exported = export_labeler_exchange(tmp_path, {"source_id": "case", "affine": affine.tolist()},
+        mag, flow, labels, native.spacing, native.origin, features=["mag"])
+    labels_image = nib.load(exported["label_path"])
+    assert labels_image.header.get_xyzt_units()[0] == "mm"
+    np.testing.assert_allclose(nib.affines.apply_affine(labels_image.affine, voxel), world, atol=1e-5)
+    assert labels_image.dataobj[voxel + (1,)] == 7
+    feature, header = nrrd.read(exported["feature_paths"][0], index_order="F")
+    assert feature[voxel + (1,)] == 7
+    directions = header["space directions"][:3]
+    np.testing.assert_allclose(header["space origin"] + np.asarray(voxel) @ directions, world)
+    for name in ("labels.nii.gz", "labels.h5"):
+        path = tmp_path / name
+        save_segmentation_file(path, labels, affine=affine)
+        stored, info = load_segmentation_file(path, time_count=2)
+        np.testing.assert_array_equal(stored, labels)
+        np.testing.assert_allclose(info["affine"], affine, atol=1e-6)
+    save_nifti_volume(tmp_path / "mag.nii.gz", mag, affine=affine)
+    np.testing.assert_allclose(nib.load(tmp_path / "mag.nii.gz").affine, affine, atol=1e-6)
+    # The model stores HF/AP/RL. Compare a physical landmark independently
+    # of the GridSpec reorientation code.
+    model_voxel = [shape[2] - 1 - voxel[2], voxel[1], shape[0] - 1 - voxel[0]]
+    model_affine = _nnunet_export_affine(shape, affine)
+    np.testing.assert_allclose(nib.affines.apply_affine(model_affine, model_voxel), world)
+    # Feed an already predicted frame through the grouped final artifact writer.
+    # The internal inference file and the fixed training affine stay untouched.
+    from autoflow.algorithms.segmentation.nnunet_grouped import _collect_grouped_predictions
+    model_labels = np.zeros(shape[::-1], np.int16)
+    model_labels[tuple(model_voxel)] = 7
+    nib.save(nib.Nifti1Image(model_labels, np.eye(4)), tmp_path / "case__t000.nii.gz")
+    saved_native, _, final_path = _collect_grouped_predictions(
+        tmp_path, "case", [0], 1, {}, np.eye(4), tmp_path / "generated", (3., 2., 1.2),
+        affine[:3, 3], artifact_affine=model_affine)
+    assert saved_native[voxel + (0,)] == 7
+    final = nib.load(final_path)
+    assert final.dataobj[tuple(model_voxel) + (0,)] == 7
+    np.testing.assert_allclose(nib.affines.apply_affine(final.affine, model_voxel), world, atol=1e-5)
+    rotated = affine.copy()
+    rotated[:3, 0] *= -1
+    refreshed = export_labeler_exchange(tmp_path, {"source_id": "case", "affine": rotated.tolist()},
+        mag, flow, labels, native.spacing, native.origin, features=["mag"])
+    assert not refreshed["reused_features"] and not refreshed["reused_labels"]
+    np.testing.assert_allclose(nib.load(refreshed["label_path"]).affine, rotated, atol=1e-6)
+
+
+def test_cached_segmentation_phantom_uses_own_raw_patient_grid(tmp_path):
+    from autoflow.algorithms.segmentation.io import load_segmentation_file
+    from autoflow.algorithms.data.orientation import _reorient_spatial_only
+
+    p = tmp_path / "cases.h5"
+    stored_shape = (9, 7, 5)
+    axes = ("HF", "AP", "RL")
+    affine = np.array([[0., 0., -1., 14.], [1.8, -1.6, 0., 21.],
+                       [-2.4, -1.2, 0., 83.], [0., 0., 0., 1.]])
+    raw = np.zeros(stored_shape + (1,), np.int16)
+    raw[3, 4, 2, 0] = 7
+    with h5py.File(p, "w") as h5:
+        for g in (h5, h5.create_group("B")):
+            g["mag"] = np.zeros(raw.shape, np.float32)
+            g["flow"] = np.zeros(raw.shape + (3,), np.float32)
+        h5["StoredAffineRAS"] = np.eye(4)
+        h5["SpatialOrder"] = np.array(["LR", "AP", "FH"], dtype="S2")
+        h5["B/segmask"] = raw
+    _, info = load_segmentation_file(p)
+    assert "affine" not in info and "spatial_order" not in info
+    with h5py.File(p, "r+") as h5:
+        h5["B/StoredAffineRAS"] = affine
+        h5["B/SpatialOrder"] = np.array(axes, dtype="S2")
+    # Temporary calibration uses another axis order and spacing. The source mask
+    # is bound to raw array indices and must reload with the file's own affine.
+    override = ("FH", "AP", "RL")
+    native = _reorient_spatial_only(raw, override, ("LR", "AP", "FH"))
+    save_segmentation_to_source_h5(p, native, resolution=(9., 9., 9.), origin=(3., 0., 1.),
+                                   source_spatial_order=override, source_group="B")
+    with h5py.File(p) as h5:
+        ds = h5["B/segmask"]
+        np.testing.assert_array_equal(ds[...], raw)
+        np.testing.assert_array_equal(ds.attrs["StoredAffineRAS"], affine)
+        np.testing.assert_allclose(ds.attrs["Resolution"], np.linalg.norm(affine[:3, :3], axis=0))
+        np.testing.assert_allclose(ds.attrs["Origin"], affine[:3, 3])
+        assert ds.attrs["OriginConvention"] == "stored_voxel_center"
+        np.testing.assert_array_equal(ds.attrs["SpatialOrder"].astype(str), axes)
+    labels, info = load_segmentation_file(p)
+    np.testing.assert_array_equal(labels, raw)
+    np.testing.assert_array_equal(info["affine"], affine)
+
+
 def test_h5_parallel_read_phantom_partial_chunks_and_filter_mask(tmp_path):
     from autoflow.algorithms.data.h5_chunks import read_compressed_dataset
 
@@ -5684,6 +5834,95 @@ def test_save_segmentation_to_source_h5_writes_reusable_embedded_segmentation(tm
     assert np.array_equal(loaded.segmentation, seg_internal)
 
 
+def test_group_venc_and_mask_ownership_phantom(tmp_path):
+    from autoflow.ui.labeler_exchange import labeler_sidecar_path
+
+    path = tmp_path / "multi.h5"
+    groups = ("scans/A", "scans_A")
+    shape = (2, 2, 2, 1)
+    with h5py.File(path, "w") as handle:
+        handle["VENC"] = 100.
+        handle["segmask"] = np.ones(shape, dtype=np.int16)
+        for name in groups:
+            image = np.ones(shape + (4,), dtype=np.complex64)
+            image[..., 1:] = 1j
+            handle.create_group(name)["img"] = image
+        handle[groups[0]].attrs["VENC"] = 150.
+
+    cases = discover_h5_input_cases(path)
+    assert {case.source_group for case in cases} == set(groups)
+    for case in cases:
+        expected = 150. if case.source_group == groups[0] else 100.
+        assert case.metadata["preview"]["venc"] == [expected]
+        assert case.metadata["has_embedded_segmentation"]
+        loaded = load_h5_data(path, source_group=case.source_group)
+        np.testing.assert_allclose(loaded.venc, expected)
+        np.testing.assert_allclose(loaded.flow, expected / 2)
+        np.testing.assert_array_equal(loaded.segmentation, np.ones(shape, dtype=np.int16))
+
+    save_segmentation_to_source_h5(path, np.full(shape, 3, dtype=np.int16), source_group=groups[0])
+    for name, label in zip(groups, (3, 1)):
+        np.testing.assert_array_equal(load_h5_data(path, source_group=name).segmentation, label)
+    with h5py.File(path, "r") as handle:
+        np.testing.assert_array_equal(handle["segmask"][:], np.ones(shape, dtype=np.int16))
+        assert "autoflow_source_group" not in handle["segmask"].attrs
+    paths = [labeler_sidecar_path(path, name) for name in groups]
+    assert paths[0] != paths[1] and all(p.parent == tmp_path for p in paths)
+    assert paths[0] == labeler_sidecar_path(path, "/" + groups[0])
+    assert labeler_sidecar_path(path, group_count=2) not in paths
+    assert labeler_sidecar_path(path, groups[0], group_count=1).name == "multi_segmentation.seq.nrrd"
+
+
+@pytest.mark.parametrize("owner", [None, "nested/A", "/"])
+def test_root_segmentation_write_preserves_child_phantom(tmp_path, owner):
+    path = tmp_path / "with_root.h5"
+    shape = (2, 2, 2, 1)
+    labels = np.arange(8, dtype=np.int16).reshape(shape)
+    names = ("nested/A", "B", "already_local")
+    with h5py.File(path, "w") as handle:
+        for group in (handle, *(handle.create_group(name) for name in names)):
+            group["mag"] = np.ones(shape, dtype=np.float32)
+            group["flow"] = np.zeros(shape + (3,), dtype=np.float32)
+            group["SpatialOrder"] = np.array(["LR", "AP", "FH"], dtype="S")
+        handle["segmask"] = labels
+        handle["segmask_geometry1mm"] = labels[..., 0]
+        if owner is not None:
+            handle["segmask"].attrs["autoflow_source_group"] = owner
+        handle["already_local/segmentation"] = np.full(shape, 9, dtype=np.int16)
+
+    before = {name: load_h5_data(path, source_group=name).segmentation for name in names}
+    save_segmentation_to_source_h5(path, np.full(shape, 4, dtype=np.int16))
+    np.testing.assert_array_equal(load_h5_data(path).segmentation, np.full(shape, 4))
+    with h5py.File(path) as handle:
+        assert handle["segmask"].attrs["autoflow_source_group"] == "/"
+        for name in names:
+            actual = load_h5_data(path, source_group=name).segmentation
+            if before[name] is None:
+                assert actual is None
+            else:
+                np.testing.assert_array_equal(actual, before[name])
+                if name != "already_local":
+                    np.testing.assert_array_equal(handle[name]["segmask_geometry1mm"][:], labels[..., 0])
+
+
+def test_correction_preserves_unwrapped_velocity_phantom(tmp_path):
+    path = tmp_path / "unwrapped.h5"
+    venc = np.array([150., 100., 50.], dtype=np.float32)
+    flow = np.broadcast_to([180., -230., 10.], (2, 2, 2, 3, 3)).astype(np.float32)
+    with h5py.File(path, "w") as handle:
+        handle["VENC"] = venc
+        handle["SpatialOrder"] = handle["VENCOrder"] = np.array(["LR", "AP", "FH"], dtype="S")
+        handle["mag"] = np.ones(flow.shape[:-1], dtype=np.float32)
+        handle["flow"] = flow
+        handle["corr"] = np.zeros((2, 2, 2, 1, 3), dtype=np.float32)
+    np.testing.assert_array_equal(load_h5_data(path, reuse_existing_corr=True).flow, flow)
+    delta = np.array([.25, -.5, .125], np.float32)
+    with h5py.File(path, "r+") as handle:
+        handle["corr"][...] = delta
+    loaded = load_h5_data(path, reuse_existing_corr=True)
+    np.testing.assert_allclose(loaded.flow, flow - delta * venc / np.pi, atol=2e-5)
+
+
 def test_save_segmentation_to_source_h5_targets_selected_group(tmp_path):
     path = tmp_path / "multi_case_embedded_autoseg_cache.h5"
     mag = np.arange(48, dtype=np.float32).reshape(2, 3, 4, 2) + 1.0
@@ -5858,7 +6097,11 @@ def test_write_video_retries_mp4_without_gif_fallback(monkeypatch, tmp_path):
     assert not (tmp_path / "planes_rotate.gif").exists()
 
 
-def test_nnunet_autoseg_progress_callback_reports_stage_updates(monkeypatch, tmp_path):
+@pytest.mark.parametrize("patient_geometry", [False, True])
+def test_nnunet_autoseg_progress_callback_reports_stage_updates(monkeypatch, tmp_path, patient_geometry):
+    import nibabel as nib
+    patient_affine = np.array([[0., .6, .8, -22.], [1., 0., 0., 36.],
+                               [0., -.8, .6, 14.], [0., 0., 0., 1.]])
     model_dir = tmp_path / "model"
     fold_dir = model_dir / "fold_all"
     fold_dir.mkdir(parents=True)
@@ -5879,6 +6122,8 @@ def test_nnunet_autoseg_progress_callback_reports_stage_updates(monkeypatch, tmp
         assert gpu_memory_limit_gb == 12 and ram_memory_limit_gb == 32
         assert callable(progress_callback)
         assert str(output_dir) == command[command.index("-o") + 1]
+        model_input = next(Path(command[command.index("-i") + 1]).glob("*.nii.gz"))
+        np.testing.assert_allclose(nib.load(model_input).affine[:3, 3], [.5, .5, .5])
         assert expected_predictions == 1
         out_dir = Path(command[command.index("-o") + 1])
         pred = out_dir / "autoflow_case.nii.gz"
@@ -5904,6 +6149,7 @@ def test_nnunet_autoseg_progress_callback_reports_stage_updates(monkeypatch, tmp
         backend='nnUNet',
         artifact_prefix=str(artifact_prefix),
         progress_callback=events.append,
+        **({"native_affine_ras": patient_affine} if patient_geometry else {}),
     )
 
     assert seg.shape == (2, 2, 2, 3)
@@ -5916,6 +6162,11 @@ def test_nnunet_autoseg_progress_callback_reports_stage_updates(monkeypatch, tmp
     assert all(Path(path).is_file() for path in provenance["feature_files"])
     assert Path(provenance["segmentation_nifti"]).is_file()
     assert provenance["prediction_file"] == provenance["segmentation_nifti"]
+    if patient_geometry:
+        for path in [provenance["prediction_file"], *provenance["feature_files"]]:
+            # Model voxel [0,1,0] is native voxel [1,1,1] after HF/AP/RL reorientation.
+            actual = nib.affines.apply_affine(nib.load(path).affine, [0, 1, 0])
+            np.testing.assert_allclose(actual, nib.affines.apply_affine(patient_affine, [1, 1, 1]), atol=1e-5)
     stages = [event["stage"] for event in events]
     assert stages[0] == "autoseg_start"
     assert "autoseg_model_ready" in stages
@@ -7697,6 +7948,190 @@ def test_scene_display_axis_orientation_mirrors_points_without_mutating_world_da
     assert np.allclose(controller.display_to_world_points(displayed), world)
 
 
+def _write_dicom_landmarks(directory, case, *, lateral_step_mm=0.):
+    """Encode moving cuboids. Truth uses DICOM LPS column/row direction cosines."""
+    from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
+    from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, EnhancedMRImageStorage, generate_uid
+    enhanced = case == "enhanced_oblique"
+    square = case == "square"
+    rows, columns, slices, phases = 11, (11 if square else 15), 8, 2
+    dr, dc, dz = (1., 1., 1.) if square else (1.6, 2.3, 2.6)
+    angle = np.deg2rad(27. if "oblique" in case else 0.)
+    tilt = np.deg2rad(16. if "oblique" in case else 0.)
+    col_dir = np.array([np.cos(angle), np.sin(angle), 0.])
+    row_dir = np.array([-np.sin(angle)*np.cos(tilt), np.cos(angle)*np.cos(tilt), np.sin(tilt)])
+    if case == "sagittal":
+        col_dir, row_dir = np.array([0., 1., 0.]), np.array([0., 0., 1.])
+    if case == "reversed":
+        col_dir *= -1
+    slice_dir = np.cross(col_dir, row_dir) * (-1 if case == "reversed" else 1)
+    step = dz * slice_dir + lateral_step_mm * col_dir
+    origin = np.array([58.25, -39.5, 30.75])
+    pixels = np.full((slices, phases, rows, columns), 10, dtype="<u2")
+    truth = {}
+    for t in range(phases):
+        for label, (r, c, z) in enumerate(((2, 3, 2), (7, 2, 4), (4, 8+t, 5)), 1):
+            pixels[z-1:z+2, t, r-1:r+2, c-1:c+2] = 100 + label
+            truth[t, label] = origin + r*dr*row_dir + c*dc*col_dir + z*step
+
+    def item(**fields):
+        ds = Dataset()
+        for name, value in fields.items():
+            setattr(ds, name, value)
+        return ds
+
+    directory.mkdir()
+    study, frame, reference = generate_uid(), generate_uid(), generate_uid()
+    directions = ("M", "LR", "AP", "FH")
+    for axis, direction in enumerate(directions):
+        series = generate_uid()
+        for z in range(slices):
+            ipp = [format(i, ".11g") for i in origin + z*step]
+            iop = [format(i, ".11g") for i in np.r_[col_dir, row_dir]]
+            for t in range(1 if enhanced else phases):
+                meta = FileMetaDataset()
+                meta.TransferSyntaxUID = ExplicitVRLittleEndian
+                meta.MediaStorageSOPClassUID = EnhancedMRImageStorage if enhanced else MRImageStorage
+                meta.MediaStorageSOPInstanceUID = generate_uid()
+                path = directory / f"{axis}-{z}-{t}.dcm"
+                ds = FileDataset(str(path), {}, file_meta=meta, preamble=bytes(128))
+                ds.SOPClassUID, ds.SOPInstanceUID = meta.MediaStorageSOPClassUID, meta.MediaStorageSOPInstanceUID
+                ds.StudyInstanceUID, ds.SeriesInstanceUID, ds.FrameOfReferenceUID = study, series, frame
+                ds.Manufacturer, ds.Modality, ds.ProtocolName, ds.HeartRate = "SIEMENS", "MR", "4D flow", 60
+                ds.Rows, ds.Columns, ds.SamplesPerPixel = rows, columns, 1
+                ds.BitsAllocated, ds.BitsStored, ds.HighBit, ds.PixelRepresentation = 16, 16, 15, 0
+                ds.PhotometricInterpretation = "MONOCHROME2"
+                frames = pixels[z] if enhanced else pixels[z, t]
+                ds.PixelData = (frames if axis == 0 else np.zeros_like(frames)).tobytes()
+                if enhanced:
+                    ds.ImageType = ["ORIGINAL", "PRIMARY", "VELOCITY" if axis else "T1"]
+                    ds.SeriesDescription = "4D flow P" if axis else "4D flow magnitude"
+                    ds.NumberOfFrames = phases
+                    ds.ReferencedImageEvidenceSequence = [item(ReferencedSeriesSequence=[
+                        item(ReferencedSOPSequence=[item(ReferencedSOPInstanceUID=reference)])])]
+                    ds.SharedFunctionalGroupsSequence = [item(
+                        PlaneOrientationSequence=[item(ImageOrientationPatient=iop)],
+                        PixelMeasuresSequence=[item(PixelSpacing=[dr, dc], SliceThickness=dz)])]
+                    ds.PerFrameFunctionalGroupsSequence = []
+                    for cardiac in range(phases):
+                        group = item(FrameContentSequence=[item(InStackPositionNumber=z+1, TemporalPositionIndex=cardiac+1)],
+                                     PlanePositionSequence=[item(ImagePositionPatient=ipp)],
+                                     PixelValueTransformationSequence=[item(RescaleSlope=1, RescaleIntercept=0)])
+                        if axis:
+                            group.MRVelocityEncodingSequence = [item(VelocityEncodingMaximumValue=150,
+                                                                     VelocityEncodingDirection=np.eye(3)[axis-1].tolist())]
+                        ds.PerFrameFunctionalGroupsSequence.append(group)
+                else:
+                    ds.ImageType = ["ORIGINAL", "PRIMARY", "P" if axis else "M"]
+                    ds.SequenceName = "fl_v150" + direction.lower()
+                    ds.ImageOrientationPatient, ds.ImagePositionPatient = iop, ipp
+                    ds.PixelSpacing, ds.SliceThickness, ds.SliceLocation = [dr, dc], dz, float(z*dz)
+                    ds.TriggerTime = t*500
+                ds.save_as(path)
+    return truth
+
+
+def _landmark_errors_lps(path, truth, itk):
+    image = itk.ReadImage(str(path))
+    labels = itk.GetArrayFromImage(image)
+    assert image.GetDimension() == 4 and image.GetSize()[3] == 2
+    errors = []
+    for (phase, label), expected in truth.items():
+        zyx = np.argwhere(labels[phase] == label)
+        assert zyx.size, f"lost marker {label} in phase {phase}"
+        xyz = zyx.mean(axis=0)[::-1]
+        observed = image.TransformContinuousIndexToPhysicalPoint([*xyz, float(phase)])[:3]
+        errors.append(float(np.linalg.norm(np.asarray(observed) - expected)))
+    return errors
+
+
+def test_dicom_shear_rejected_before_converted_h5_publication(tmp_path, monkeypatch):
+    pytest.importorskip("pydicom")
+    from autoflow.algorithms import dicom_conversion
+    if not (Path(dicom_conversion.__file__).resolve().parents[2] / "third_party/4DFlow_Dicom2H5/src/dicom2h5/converter.py").is_file():
+        pytest.importorskip("dicom2h5")
+    monkeypatch.setenv("DICOM2H5_MAX_WORKERS", "2")
+    directory, target = tmp_path / "dicom", tmp_path / "sheared.h5"
+    _write_dicom_landmarks(directory, "rectangular", lateral_step_mm=0.4)
+    with pytest.raises(RuntimeError, match="(?i)shear"):
+        dicom_conversion.convert_dicom_input(directory, target)
+    assert not target.exists()
+    assert not list(tmp_path.glob(".dicom2h5-*.h5"))
+
+
+def test_dicom_patient_axes_accept_subvoxel_rounding():
+    from itertools import product
+    from autoflow.algorithms.dicom_geometry import acquisition_geometry
+    headers = [SimpleNamespace(Manufacturer="SIEMENS", Rows=13, Columns=15,
+        SliceLocation=z, ImageOrientationPatient=[1., 0., 0., 0.000002, 1., 0.],
+        PixelSpacing=[1.5, 1.7], SliceThickness=2., ImagePositionPatient=[5+0.001*z, 7., 9+2.*z])
+        for z in range(5)]
+    affine = acquisition_geometry(headers, 0, (13, 15, 5, 1, 4))["StoredAffineRAS"]
+    directions = affine[:3, :3] / np.linalg.norm(affine[:3, :3], axis=0)
+    np.testing.assert_allclose(directions.T @ directions, np.eye(3), atol=1e-8)
+    for r, c, z in product([0, 12], [0, 14], range(5)):
+        expected_lps = headers[z].ImagePositionPatient + np.array([c*1.7 + 0.000002*r*1.5, r*1.5, 0.])
+        actual_ras = (affine @ [r, c, z, 1])[:3]
+        assert np.linalg.norm(expected_lps - actual_ras*[-1, -1, 1]) <= 0.01
+
+
+@pytest.mark.parametrize("case", ["square", "rectangular", "sagittal", "reversed", "oblique", "enhanced_oblique"])
+def test_dicom_gui_nifti_patient_landmarks(tmp_path, monkeypatch, case):
+    itk = pytest.importorskip("SimpleITK")
+    pytest.importorskip("pydicom")
+    pytest.importorskip("nibabel")
+    _smoke_qt_application(monkeypatch)
+    from autoflow.algorithms.dicom_conversion import convert_dicom_input
+    from autoflow.ui import app as ui
+    from autoflow.task_control import TaskCancelled
+    if not (Path(ui.__file__).resolve().parents[2] / "third_party/4DFlow_Dicom2H5/src/dicom2h5/converter.py").is_file():
+        pytest.importorskip("dicom2h5")
+    monkeypatch.setenv("DICOM2H5_MAX_WORKERS", "2")
+    truth = _write_dicom_landmarks(tmp_path / "dicom", case)
+    [source] = convert_dicom_input(tmp_path / "dicom", tmp_path / "source.h5")
+    ws = Workspace()
+    ws.paths.flow_path = source.input_path
+    ws.paths.output_dir = str(tmp_path)
+    PipelineEngine().load_data(ws, lambda _: None, input_source=source)
+    labels = np.where(ws.mag_raw > 100, ws.mag_raw - 100, 0).astype(np.int16)
+    ws.set_segmentation_source("imported", labels)
+    ws.activate_segmentation_source("imported")
+
+    # Run both GUI export actions. Replace only the dialogs and the external
+    # Labeler launch. The modal worker performs its normal image/mask writes.
+    fine = tmp_path / "review-1mm.nii.gz"
+    exchange = tmp_path / "labeler"
+    def run_export(_title, _message, work):
+        work(lambda _: None, lambda _: None)
+        raise TaskCancelled()
+    view = SimpleNamespace(workspace=ws, log=lambda _: None, _show_blocking_error=pytest.fail,
+        _has_working_segmentation=lambda: False, _default_segmentation_sidecar_path=lambda _: str(fine),
+        _labeler_export_running=False, _labeler_process=None, _active_input_case=source, _input_signature="test",
+        _labeler_exchange_directory=lambda _: str(exchange), _run_modal_task=run_export)
+    view._labeler_exchange_metadata = ui.MainWindow._labeler_exchange_metadata.__get__(view)
+    monkeypatch.setattr(ui.QtWidgets.QFileDialog, "getSaveFileName",
+                        lambda *args: (str(fine), "NIfTI - 1 mm editing grid (*.nii *.nii.gz)"))
+    finder = ui.importlib.util.find_spec
+    monkeypatch.setattr(ui.importlib.util, "find_spec", lambda name, *args:
+                        object() if name == "spatiotemporal_labeler" else finder(name, *args))
+    ui.MainWindow._on_save_active_segmentation(view)
+    ui.MainWindow._open_external_segmentation_editor(view)
+    native_save = tmp_path / "active-source.nii.gz"
+    monkeypatch.setattr(ui.QtWidgets.QFileDialog, "getSaveFileName",
+                        lambda *args: (str(native_save), "NIfTI - active label grid (*.nii *.nii.gz)"))
+    ui.MainWindow._on_save_active_segmentation(view)
+    saved_image = itk.ReadImage(str(native_save))
+    np.testing.assert_array_equal(itk.GetArrayFromImage(saved_image), labels.transpose(3, 2, 1, 0))
+    assert max(_landmark_errors_lps(native_save, truth, itk)) < 0.001
+    native_errors = _landmark_errors_lps(exchange / "segmentation.nii", truth, itk)
+    fine_errors = _landmark_errors_lps(fine, truth, itk)
+    print("DICOM-landmarks", json.dumps(dict(case=case, native_mm=native_errors, shared_1mm_mm=fine_errors)))
+    np.testing.assert_allclose(itk.ReadImage(str(fine)).GetSpacing()[:3], [1.]*3, atol=1e-6)
+    assert max(native_errors) < 0.001
+    # Linear label resampling discretizes the physical boundary on the 1-mm grid.
+    assert max(fine_errors) <= np.sqrt(3)/2 + 0.001
+
+
 @pytest.mark.parametrize("dicom_backend", [None, "dicom2h5", "native"])
 def test_dicom2h5_groups_route_through_h5_loader(tmp_path, monkeypatch, dicom_backend):
     from autoflow.algorithms import dicom_conversion as conversion
@@ -7744,6 +8179,91 @@ def test_dicom2h5_groups_route_through_h5_loader(tmp_path, monkeypatch, dicom_ba
     with pytest.raises(ValueError, match="multiple H5 cases"):
         load_input_data(root, dicom_h5_dir=str(tmp_path / "ambiguous"))
     assert len(list((tmp_path / "ambiguous").glob("*.h5"))) == 1
+
+
+@pytest.mark.parametrize("layout", [0, 1, 2])
+def test_dicom_patient_geometry_phantom_regular_oblique_and_reversed(layout):
+    from autoflow.algorithms.dicom_geometry import acquisition_geometry
+
+    c, s = np.cos(.4), np.sin(.4)
+    iop = [c, s, 0, 0, 0, 1]
+    start = np.array([20., 30., 40.])
+    step = -2.5 * np.cross(iop[:3], iop[3:])
+    shape = (2, 4, 3, 2)
+    shared = SimpleNamespace(
+        PlaneOrientationSequence=[SimpleNamespace(ImageOrientationPatient=iop)],
+        PixelMeasuresSequence=[SimpleNamespace(PixelSpacing=[.8, 1.6], SliceThickness=.9)])
+    headers = []
+    frames = []
+    for z in range(shape[2]):
+        origin = start + z * step
+        if layout == 0:
+            headers.append(SimpleNamespace(Manufacturer="GE", Rows=2, Columns=4, SliceLocation=z,
+                ImageOrientationPatient=iop, ImagePositionPatient=origin, PixelSpacing=[.8, 1.6],
+                SliceThickness=.9))
+        else:
+            phase_frames = [SimpleNamespace(PlanePositionSequence=[SimpleNamespace(ImagePositionPatient=origin)],
+                FrameContentSequence=[SimpleNamespace(InStackPositionNumber=z+1)]) for _ in range(2)]
+            if layout == 1:
+                headers.append(SimpleNamespace(Rows=2, Columns=4, NumberOfFrames=2,
+                    SharedFunctionalGroupsSequence=[shared], PerFrameFunctionalGroupsSequence=phase_frames))
+            frames.extend(phase_frames)
+    if layout == 2:
+        headers = [SimpleNamespace(Rows=2, Columns=4, NumberOfFrames=18, ProtocolName="DelRec",
+            SharedFunctionalGroupsSequence=[shared], PerFrameFunctionalGroupsSequence=frames * 3)]
+    geometry = acquisition_geometry(reversed(headers), layout, shape)
+    physical = np.eye(4)
+    physical[:3, :3] = np.column_stack((np.array(iop[3:]) * .8, np.array(iop[:3]) * 1.6, step))
+    physical[:3, 3] = start
+    np.testing.assert_allclose(geometry["StoredAffineRAS"], np.diag([-1., -1., 1., 1.]) @ physical)
+    np.testing.assert_allclose(geometry["Resolution"], [.8, 1.6, 2.5])
+    assert geometry["SliceSpacingSource"] == "ImagePositionPatient"
+    if layout == 0:
+        axial = SimpleNamespace(Manufacturer="GE", Rows=2, Columns=4, SliceLocation=0,
+            ImageOrientationPatient=[1, 0, 0, 0, 1, 0], ImagePositionPatient=[0, 0, 0],
+            PixelSpacing=[.8, 1.6], SpacingBetweenSlices=2.)
+        assert acquisition_geometry([axial], 0, (2, 4, 1, 1))["SpatialOrder"] == ["AP", "RL", "FH"]
+        headers[1].ImagePositionPatient = start + step * 1.2
+        with pytest.raises(ValueError, match="regular 3D affine"):
+            acquisition_geometry(headers, layout, shape)
+
+
+def test_legacy_dicom_conversion_phantom_upgrades_without_replacing_labels(tmp_path, monkeypatch):
+    from autoflow.algorithms import dicom_conversion as conversion
+    from autoflow.case_output import case_output_id
+
+    root = tmp_path / "source"
+    root.mkdir()
+    prior = tmp_path / "old.h5"
+    with h5py.File(prior, "w") as handle:
+        handle.attrs["autoflow_dicom_source"] = str(root.resolve())
+        handle["mag"] = np.ones((2, 3, 4, 1))
+        handle["flow"] = np.zeros((2, 3, 4, 1, 3))
+        handle["segmask"] = np.ones((2, 3, 4))
+    unchanged = prior.read_bytes()
+    calls = []
+
+    def convert(source, destination):
+        calls.append(source)
+        with h5py.File(destination, "w") as handle:
+            handle["mag"] = np.ones((2, 3, 4, 1))
+            handle["flow"] = np.zeros((2, 3, 4, 1, 3))
+            handle["StoredAffineRAS"] = np.eye(4)
+            handle["Resolution"] = [1, 1, 1]
+            handle["VENC"] = [100, 100, 100]
+            handle["Origin"] = [0, 0, 0]
+            handle["RR"] = 1000
+    backend = SimpleNamespace(convert_dicom_to_h5=convert,
+        validate_native_h5=lambda _: {"valid": True, "groups": [""]})
+    monkeypatch.setattr(conversion, "_converter_module", lambda: backend)
+    for _ in range(2):
+        [case] = conversion.reuse_dicom_conversion(root, prior)
+        assert Path(case.input_path) == tmp_path / "old.geometry-v2.h5"
+        assert Path(case.metadata["previous_dicom_conversion"]) == prior
+    legacy = conversion._converted_cases(root.resolve(), prior)[0]
+    assert case_output_id(case, "gui") != case_output_id(legacy, "gui")
+    assert len(calls) == 1
+    assert prior.read_bytes() == unchanged
 
 
 def test_dicom2h5_failed_conversion_never_publishes_or_replaces(tmp_path, monkeypatch):
@@ -7824,6 +8344,101 @@ def _send_input_drop(widget, urls):
     if drop.isAccepted():
         assert drop.dropAction() == QtCore.Qt.CopyAction
     return drop.isAccepted()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux SSH renderer; native Windows GUI is verified by portable_check.py --gui")
+def test_gui_group_preview_and_previous_plane_curve_phantom(monkeypatch, tmp_path):
+    from autoflow.algorithms.data.discovery import discover_h5_input_cases
+    from autoflow.core.plane_state import stamp_metric, selected_metric, current_plane_metrics
+    from autoflow.ui.input_dialogs import H5CaseSelectDialog
+    from autoflow.ui.plane_measurements import remember_unsampled_curves
+
+    app = _smoke_qt_application(monkeypatch)
+    monkeypatch.setenv("AUTOFLOW_SSH_RENDERING", "1")
+    import autoflow.ui.app as ui_app
+    from autoflow.ui.remote_plotter import RemotePlotter
+    monkeypatch.setattr(ui_app, "RemotePlotter", RemotePlotter, raising=False)
+    source = tmp_path / "grouped.h5"
+    with h5py.File(source, "w") as handle:
+        for name, frames, venc in (("Series/A", 2, 90.), ("Series/B", 3, 150.)):
+            group = handle.create_group(name)
+            group["mag"] = np.ones((4, 5, 6, frames), np.float32)
+            group["flow"] = np.zeros((4, 5, 6, frames, 3), np.float32)
+            group["VENC"] = venc
+            if name.endswith("B"):
+                group["segmask"] = np.ones((4, 5, 6, frames), np.int16)
+    cases = discover_h5_input_cases(source)
+    dialog = H5CaseSelectDialog(cases)
+    rows = [[dialog.list_cases.topLevelItem(i).text(j) for j in range(4)] for i in range(2)]
+    assert rows == [["Series/A", "90", "2", "None"], ["Series/B", "150", "3", "Embedded"]]
+    dialog.list_cases.setCurrentItem(dialog.list_cases.topLevelItem(1))
+    assert dialog.selected_case().source_group == "Series/B"
+    dialog.close()
+    window = ui_app.MainWindow()
+    try:
+        monkeypatch.setattr(window, "_results_root", lambda: tmp_path)
+        assert window._load_selected_input_case(cases[0])
+        assert window.windowTitle().endswith("grouped.h5 / Series/A")
+        ws = window.workspace
+        ws.input_state.metadata["dual_venc"] = dict(enabled=True, selected_mode="dv", working_source="hv")
+        window._refresh_case_title()
+        assert window.windowTitle().endswith("DV (HV preview)")
+        ws.input_state.metadata["dual_venc"]["working_source"] = "dv"
+        window._refresh_case_title()
+        assert window.windowTitle().endswith(" · DV")
+        ws.input_state.metadata.pop("dual_venc")
+        ws.measurement_noise_params.enabled = False
+        plane = PlaneData(center=np.ones(3), normal=np.array([0., 0., 1.]), name="AAo")
+        ws.planes = [plane]
+        window._selected_plane_index = 0
+        plane.metrics = stamp_metric(plane, dict(flowrate_signed_mL_s=[5., 7.], velocity_revision=0), 0)
+        window._plot_plane_curve()
+        assert window.fig_pwv.axes[0].lines[0].get_linestyle() == "-"
+        plane.metrics.update(validity="stale", stale_reason="Plane contour changed")
+        window._plot_plane_curve()
+        assert selected_metric(ws, 0) is None
+        assert window.fig_pwv.axes[0].lines[0].get_linestyle() == "--"
+        assert "Plane contour changed" in window.label_pwv_status.text()
+        assert window.btn_recompute_curve.text() == "Recalculate this plane"
+        queued = []
+        monkeypatch.setattr(window, "_schedule_plane_calculation", queued.append)
+        window.btn_recompute_curve.click()
+        assert queued == [0]
+        # A committed flow-only preview may finish before the derived-field task.
+        field = "relative_pressure_mean_Pa_t"
+        plane.metrics[field] = [3., 4.]
+        flow_only = dict(flowrate_signed_mL_s=[8., 9.], velocity_revision=0)
+        remember_unsampled_curves(ws, 0, flow_only, "Plane contour changed")
+        plane.metrics = stamp_metric(plane, flow_only, 0)
+        assert field not in current_plane_metrics(ws)[0]
+        window._refresh_plane_curve_metric_options()
+        window.combo_plane_curve_metric.setCurrentIndex(window.combo_plane_curve_metric.findData(field))
+        window._plot_plane_curve()
+        assert window.fig_pwv.axes[0].lines[0].get_linestyle() == "--"
+        assert window.btn_recompute_curve.text() == "Recalculate this plane"
+        assert "Plane contour changed" in window.label_pwv_status.text()
+        fresh = dict(flow_only, **{field: [10., 11.]})
+        remember_unsampled_curves(ws, 0, fresh, "")
+        plane.metrics = stamp_metric(plane, fresh, 0)
+        window._plot_plane_curve()
+        assert window.fig_pwv.axes[0].lines[0].get_linestyle() == "-"
+        assert not plane._previous_display_curves
+        ws.input_state.metadata["velocity_revision"] = 1
+        ws.input_state.metadata["stale_metric_families"] = ["pressure"]
+        ws.segmask_raw = np.ones(ws.flow_raw.shape[:4], np.int16)
+        monkeypatch.setattr(window, "_start_pipeline_task",
+            lambda steps, label, step_options: queued.append((steps, step_options)))
+        window._plot_plane_curve()
+        assert window.btn_recompute_curve.text() == "Recalculate affected metrics"
+        window.btn_recompute_curve.click()
+        assert queued[-1] == ([StepId.COMPUTE_DERIVED_METRICS],
+                              {StepId.COMPUTE_DERIVED_METRICS: {"selected_families": ["pressure"]}})
+        window._on_close_workspace()
+        assert window.windowTitle() == "AutoFlow"
+    finally:
+        window.close()
+        window.deleteLater()
+        app.processEvents()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Linux SSH renderer; native Windows GUI is verified by portable_check.py --gui")
@@ -8138,9 +8753,12 @@ def test_action_settings_phantom_context_save_run_and_conditional_rows(monkeypat
         assert not hasattr(window, "btn_show_advanced")
         assert window.review_panel.isHidden()
         step_action = window.step_actions[StepId.REMOVE_NOISE]
-        window._populate_stage_actions_menu()
-        submenu = next(action.menu() for action in window.stage_actions_menu.actions() if action.text() == "Step settings")
-        settings_action = next(action for action in submenu.actions() if action.text() == step_action.text())
+        shortcut = window.stage_shortcut_buttons[StepId.REMOVE_NOISE]
+        window.resize(2200, 900)
+        application.processEvents()
+        assert shortcut.isVisible() and shortcut.menu() is None
+        assert "Right-click" in shortcut.toolTip()
+        assert window.btn_run_all.menu() is window.stage_plan_menu
         key = "noise_removal_params.magnitude_fraction"
 
         def context_edit(cancel):
@@ -8152,13 +8770,25 @@ def test_action_settings_phantom_context_save_run_and_conditional_rows(monkeypat
                 method.setCurrentIndex(method.findData("magnitude_local_velocity"))
                 dialog.controls["noise_removal_params.local_magnitude_ratio"].setValue(.6)
                 dialog.reject() if cancel else dialog.accept()
-            QtCore.QTimer.singleShot(0, edit)
-            settings_action.trigger()
+            if shortcut.isVisible():
+                QtCore.QTimer.singleShot(0, edit)
+                point = shortcut.rect().center()
+                event = QtGui.QContextMenuEvent(QtGui.QContextMenuEvent.Mouse, point, shortcut.mapToGlobal(point))
+                application.sendEvent(shortcut, event)
+            else:
+                menu = window.stage_actions_menu
+                menu.popup(window.btn_stage_actions.mapToGlobal(window.btn_stage_actions.rect().bottomLeft()))
+                application.processEvents()
+                QtCore.QTimer.singleShot(0, edit)
+                QtTest.QTest.mouseClick(menu, QtCore.Qt.RightButton, pos=menu.actionGeometry(step_action).center())
 
         context_edit(True)
         assert ws.noise_removal_params.magnitude_fraction == .05
         assert ws.noise_removal_params.method == "magnitude_temporal"
         ws.pipeline.mark_done(StepId.REMOVE_NOISE)
+        window.stage_shortcuts.setFixedWidth(window.btn_stage_actions.sizeHint().width())
+        application.processEvents()
+        assert shortcut.isHidden()
         context_edit(False)
         assert ws.noise_removal_params.magnitude_fraction == .07
         assert ws.noise_removal_params.local_magnitude_ratio == .6
@@ -8379,11 +9009,75 @@ def test_correction_updates_working_flow_and_preserves_downstream(monkeypatch, t
     np.testing.assert_allclose(ws.flow_raw[:2], 315, atol=1e-4)
     np.testing.assert_allclose(ws.flow_raw[2:], 50, atol=1e-4)
     np.testing.assert_allclose(ws.phase_unwrap_result["phase_unwrapped"] * 150 / np.pi, ws.flow_raw, atol=1e-4)
-    assert ws.segmask_raw is old_seg and ws.planes is planes and ws.derived.plane_metrics is metrics
-    assert ws.pathline_cache is old_trajectories and ws.pipeline.is_done(StepId.COMPUTE_PLANE_METRICS)
+    assert ws.segmask_raw is old_seg and ws.planes is planes
+    assert not ws.pathline_cache and not ws.pipeline.is_done(StepId.COMPUTE_PLANE_METRICS)
+    from autoflow.core.plane_state import selected_metric
+    assert selected_metric(ws, 0) is None
+    assert selected_metric(ws, 0, current_only=False)["sentinel"] == 1
+    active = ws.phase_unwrap_result
+    revision = ws.input_state.metadata["velocity_revision"]
+    old_seg.fill(0)
+    assert engine.run_step(ws, StepId.UNWRAP_PHASE, lambda _: None).skipped
+    assert ws.phase_unwrap_result is active
+    assert ws.input_state.metadata["velocity_revision"] == revision
+    # A measurement recomputed after applying unwrap becomes historical on revert.
+    ws.planes[0].metrics = {"validity": "current", "velocity_revision": revision, "flow_t": [315.]}
+    ws.pipeline.mark_done(StepId.COMPUTE_PLANE_METRICS)
+    ws.derived.pressure_gradient_array = np.ones_like(ws.flow_raw)
+    ws.derived.wss_surfaces = [object()]
+    ws.derived.tke_array = np.ones(shape)
     assert engine.revert_phase_unwrap(ws).success
     np.testing.assert_array_equal(ws.flow_raw, before)
-    assert ws.planes is planes and ws.derived.plane_metrics is metrics
+    assert not engine.revert_phase_unwrap(ws).outputs
+    assert ws.input_state.metadata["velocity_revision"] == revision + 1
+    assert ws.input_state.metadata["stale_metric_families"] == ["pressure", "wss"]
+    assert not ws.pipeline.is_done(StepId.COMPUTE_PLANE_METRICS)
+    assert ws.derived.wss_surfaces == [] and ws.derived.pressure_gradient_array is None
+    assert ws.derived.tke_array is not None
+    assert selected_metric(ws, 0) is None
+    previous = selected_metric(ws, 0, current_only=False)
+    assert previous["flow_t"] == [315.] and previous["velocity_revision"] == revision
+
+
+@pytest.mark.parametrize("target", ["lv", "hv", "both"])
+def test_phase_unwrap_export_matches_each_computed_encoding(target, monkeypatch, tmp_path):
+    from autoflow.core import pipeline as module
+    from autoflow.case_types import PhaseUnwrappingConfig
+    from autoflow.processing import _export_phase_unwrap
+    ws = Workspace()
+    shape = (4, 3, 2, 2, 3)
+    ws.input_state.metadata["dual_venc"] = dict(enabled=True, selected_mode="dv",
+        lv_venc=[50., 55., 60.], hv_venc=[130., 140., 150.])
+    ws.phase_wrapped = np.full(shape, 0.4, dtype=np.float32)
+    ws.phase_wrapped_high = np.full(shape, 0.8, dtype=np.float32)
+    ws.flow_low = np.zeros(shape, dtype=np.float32)
+    ws.flow_input = ws.flow_high = np.zeros(shape, dtype=np.float32)
+    ws.phase_unwrap_params = PhaseUnwrappingConfig(method="lap4D", mask_source="none", dv_target=target)
+
+    def unwrap(phase, mask, venc, method, **kwargs):
+        turns = 1 if venc[0] == 50 else 2
+        phase_out = phase + turns * 2 * np.pi
+        return dict(flow_unwrapped=phase_out * venc / np.pi, phase_unwrapped=phase_out,
+                    wrap_count=np.full_like(phase, turns, dtype=np.int16),
+                    wrap_mask=np.full_like(phase, True, dtype=bool), mask_used=mask,
+                    method=method, statistics={"turns": turns})
+
+    monkeypatch.setattr(module, "unwrap_phase", unwrap)
+    assert PipelineEngine().run_step(ws, StepId.UNWRAP_PHASE, lambda _: None).success
+    summary, path = _export_phase_unwrap(ws, tmp_path)
+    with np.load(path) as saved:
+        assert saved["target"].item() == summary["target"] == target
+        for side in (("lv", "hv") if target == "both" else (target,)):
+            prefix = side + "_" if target == "both" else ""
+            venc = ws.input_state.metadata["dual_venc"][side + "_venc"]
+            phase = ws.phase_wrapped if side == "lv" else ws.phase_wrapped_high
+            turns = 1 if side == "lv" else 2
+            np.testing.assert_array_equal(saved[prefix + "phase_wrapped"], phase)
+            np.testing.assert_array_equal(saved[prefix + "venc_cm_s"], venc)
+            np.testing.assert_allclose(saved[prefix + "phase_unwrapped"], phase + 2*np.pi*turns, rtol=1e-6)
+            np.testing.assert_allclose(saved[prefix + "flow_unwrapped"], (phase + 2*np.pi*turns)*venc/np.pi, rtol=1e-6)
+            assert (saved[prefix + "wrap_count"] == turns).all()
+            assert saved[prefix + "wrap_mask"].all() and saved[prefix + "mask_used"].all()
 
 
 def test_phase_segmask_requires_an_available_segmentation():
@@ -8993,16 +9687,26 @@ def test_manual_plane_phantom_handles_selection_lock_and_automatic_metrics(monke
         assert ws.scene_objects[first_uid].actor is first_actor
         assert ws.pathline_cache[0] == "keep existing pathline"
         assert window._plane_edit_enabled and window.scene._plane_selection_locked
+        draft_uid = window._find_uid_by_indexed_data_key("plane", 1)
+        draft_actor = ws.scene_objects[draft_uid].actor
+
+        def display_diameter(actor):
+            rim = actor.mapper.dataset.field_data["PlaneRim"]
+            return 2 * np.linalg.norm(rim - rim.mean(axis=0), axis=1).max()
+
+        assert display_diameter(first_actor) == pytest.approx(24.)
+        assert display_diameter(draft_actor) == pytest.approx(36.)
         handles = window._plane_handles
         assert [widget.GetEnabled() for widget, _ in handles.handles] == [1]
         assert len(handles.guides) == 3
         assert [label.GetInput() for label in handles.axis_labels] == ["U", "V", "N"]
         assert all(not actor.GetPickable() and not actor.GetUseBounds() for actor, _ in handles.guides)
-        assert window.combo_plane_edit_mode.count() == 2
+        assert window.ortho_viewer.slice_views["axial"].view_box.contour_editable
         assert not window.ortho_viewer.slice_views["axial"].view_box.plane_rotation_enabled
         assert all(window.ortho_viewer.slice_views[name].view_box.plane_rotation_enabled
                    for name in ("coronal", "sagittal"))
-        assert "2D views" in handles.help.GetInput()
+        assert "orange tips in 2D" in window.plane_gesture_hint.text()
+        assert not hasattr(handles, "help")
         writes, recomputes, previews = [], [], []
         monkeypatch.setattr(window, "_persist_plane_outputs", lambda **kw: writes.append(kw))
         monkeypatch.setattr(window, "_recompute_dragged_plane_metrics", lambda **kw: recomputes.append(kw))
@@ -9087,7 +9791,8 @@ def test_manual_plane_phantom_handles_selection_lock_and_automatic_metrics(monke
         assert len(writes) == 1 and recomputes == [1]
         recomputes.clear()
         assert not window.scene._plane_selection_locked and window._plane_handles is None
-        assert not window.scene._hud_renderer.HasViewProp(handles.help)
+        assert not window.plane_edit_tools.isVisible()
+        assert display_diameter(draft_actor) == pytest.approx(24.)
 
         # Drafts retain the previous result for Cancel; Done queues one final update.
         from autoflow.core.plane_state import metric_validity
@@ -9258,22 +9963,29 @@ def test_browser_plane_phantom_display_controls_and_visibility_clicks(monkeypatc
         assert not hasattr(window, "document_tabs")
         assert window.workspace_pages.currentWidget() is window.workspace_page
         assert window.empty_workspace.isVisible()
+        assert window.view_preset.currentText() == "Plane review"
+        assert window.image_splitter.widget(0) is window.ortho_viewer
+        assert window.image_splitter.widget(1) is window.locator_panel
         assert window.pwv_dock.windowTitle() == "Measurements"
         assert window.pwv_dock.isHidden() and window.log_dock.isHidden()
-        assert window.appearance_scroll.isHidden() and window.selection_tabs.isHidden()
+        assert window.appearance_panel.isHidden() and window.selection_tabs.isHidden()
         opened = []
-        monkeypatch.setattr(window, '_open_report_file', opened.append)
-        window.browser_options_menu.findChild(QtGui.QAction, 'viewCaseQC').trigger()
-        assert window.workspace_pages.currentWidget() is window.workspace_page
-        assert 'No case loaded' in opened[0].read_text(encoding='utf8')
-        window._on_open_export_page()
+        monkeypatch.setattr(window, '_open_report_file', lambda path, **_: opened.append(path))
+        shortcut = window.browser_options_menu.findChild(QtGui.QAction, 'openReviewExport')
+        shortcut.trigger()
         assert window.workspace_pages.currentWidget() is window._export_page
+        assert not opened
+        window.btn_view_case_qc.click()
+        assert 'No case loaded' in opened[0].read_text(encoding='utf8')
+        assert window.workspace_pages.currentWidget() is window._export_page
+        assert window._export_page.findChild(QtWidgets.QPushButton, 'openBatchQC') is None
+        assert not hasattr(window, 'btn_review_findings')
         assert not any(button.isEnabled() for button in window._export_case_buttons)
         window._select_workflow_page('input')
         assert window.workspace_pages.currentWidget() is window.workspace_page
         assert window.slider_plane_size.parentWidget() is window.plane_display_controls
         assert window.spin_plane_size.parentWidget() is window.plane_display_controls
-        assert window.spin_plane_size.value() == 12.0
+        assert window.spin_plane_size.value() == 24.0
         assert window.combo_plane_style.currentData() == "ring"
         assert not window.chk_plane_inner.isChecked() and not window.chk_fit_plane.isChecked()
         assert window.combo_plane_material.currentText() == "Default"
@@ -9299,9 +10011,12 @@ def test_browser_plane_phantom_display_controls_and_visibility_clicks(monkeypatc
         window.scene.sync_from_workspace()
         window._refresh_workflow_status()
         window._refresh_browser()
+        app.processEvents()
+        initial_widths = window.image_splitter.sizes()
         item = window._find_browser_item_by_uid(planes[0].uid)
         window.tree_objects.setCurrentItem(item)
         app.processEvents()
+        assert window.image_splitter.sizes() == initial_widths
         window._sync_plane_display_controls()
         menu = window.combo_plane_material
         content = window.ortho_viewer.combo_content
@@ -9327,15 +10042,17 @@ def test_browser_plane_phantom_display_controls_and_visibility_clicks(monkeypatc
         assert window.selection_details.isAncestorOf(window.ortho_viewer.btn_edit_contour)
         assert window.view_preset.currentText() == "Plane review"
         assert window.image_splitter.widget(0) is window.ortho_viewer
-        assert window.appearance_scroll.isHidden() and not window.appearance_toggle.isChecked()
+        assert window.appearance_panel.isHidden() and not window.appearance_toggle.isChecked()
         window.appearance_toggle.click()
         app.processEvents()
-        assert window.appearance_scroll.isVisible() and window.plane_display_controls.isVisible()
+        assert window.appearance_panel.isVisible() and window.plane_display_controls.isVisible()
         assert window.selection_tabs.isVisible() and window.pwv_dock.isVisible()
         window.image_splitter.moveSplitter(window.image_splitter.sizes()[0] - 45, 1)
         widths = window.image_splitter.sizes()
         window.view_preset.setCurrentIndex(0)
-        assert window.image_splitter.widget(0) is window.locator_panel
+        assert window.image_splitter.widget(0) is window.ortho_viewer
+        assert window.image_splitter.widget(1) is window.locator_panel
+        assert not window.ortho_viewer.view_grid.plane_review
         window.view_preset.setCurrentIndex(1)
         assert window.image_splitter.sizes() == widths
         inspector = window.selection_details
@@ -9715,6 +10432,32 @@ def test_video_phase_schedule_repeats_every_phase_and_cycles_for_rotation():
     assert [phase for phase, _ in rotating] == expected + [0, 0, 1, 1]
     assert [angle for _, angle in rotating] == list(range(0, 360, 30))
     assert _time_index(0, 0, 0) == 0
+
+
+def test_plane_wss_phantom_distinguishes_missing_wall_from_measured_zero():
+    from autoflow.algorithms.metrics.plane_derived import summarize_plane_derived_metrics
+    from autoflow.algorithms.surfaces import create_uniform_field_grid
+    from autoflow.ui.pinned_metrics import pinned_metric_rows
+
+    mask = np.zeros((10, 10, 10, 4), dtype=bool)
+    mask[2:8, 2:8, 1:9, :] = True
+    grid = create_uniform_field_grid(mask[..., 0].astype(np.uint8), (1, 1, 1), name="mask")
+    surface = grid.threshold(0.5, scalars="mask").extract_surface(algorithm="dataset_surface")
+    surface.point_data["wss"] = np.zeros(surface.n_points)
+    invalid = surface.copy()
+    invalid.point_data["wss_valid"] = np.zeros(surface.n_points, np.uint8)
+    two_pa = surface.copy()
+    two_pa.point_data["wss"] = np.full(surface.n_points, 2.)
+    plane = PlaneData(center=np.array([5., 5., 5.]), normal=np.array([0., 0., 1.]), label=0)
+    metric, _ = summarize_plane_derived_metrics(plane, mask, (1, 1, 1), (0, 0, 0),
+                                                wss_surfaces=[surface, None, invalid, two_pa])
+    counts = metric["wss_wall_valid_sample_count_t"]
+    assert counts[0] == counts[3] > 0 and counts[1:3] == [0, 0]
+    for key in ("wss_wall_mean_Pa", "wss_wall_peak_Pa", "wss_wall_p95_Pa"):
+        assert metric[key + "_t"] == [0., None, None, 2.]
+        assert metric[key] == 1.
+    assert pinned_metric_rows(metric, ["mean_wss", "peak_wss"]) == [
+        ("Mean WSS (2/4 phases)", "1", "Pa"), ("Peak WSS (2/4 phases)", "2", "Pa")]
 
 
 def test_plane_support_matches_all_fields_and_prepares_tke_once(monkeypatch):
@@ -10211,6 +10954,34 @@ def test_group_segmentation_phantom_keeps_preview_after_metrics(monkeypatch, tmp
         assert all(ws.scene_objects[obj.uid].visible for obj in groups)
         window.segmentation_panel.check_visible.setChecked(False)
         assert not any(ws.scene_objects[obj.uid].visible for obj in groups)
+
+        from PySide6 import QtGui, QtTest, QtWidgets
+        window.show()
+        window._select_workflow_page("correction")
+        window.segmentation_dock.show()
+        app.processEvents()
+        panel = window.segmentation_panel
+        table = panel.table_labels
+        assert table.rowCount() == 2
+        panel.set_provenance('Seed segmentation')
+        assert panel.provenance_toggle.isVisible() and panel.text_provenance.isHidden()
+        panel.provenance_toggle.click()
+        assert panel.text_provenance.isVisible()
+        panel.provenance_toggle.click()
+        assert panel.text_provenance.isHidden()
+        monkeypatch.setattr(QtWidgets.QInputDialog, "getInt", lambda *_: (3, True))
+        window.segmentation_panel.btn_add_label.click()
+        assert table.rowCount() == 3 and ws.segmentation.active_label == 3
+        row = table.currentRow()
+        assert table.item(row, 0).text() == "3" and table.item(row, 2).text() == "0"
+        table.item(row, 1).setText("Accessory")
+        monkeypatch.setattr(QtWidgets.QColorDialog, "getColor", lambda *_: QtGui.QColor("#a04bc0"))
+        table.setCurrentCell(row, 3)
+        QtTest.QTest.keyClick(table, QtCore.Qt.Key_Return)
+        assert table.item(row, 3).text() == "#a04bc0"
+        window.segmentation_panel.btn_add_label.click()
+        assert table.rowCount() == 3 and table.item(row, 1).text() == "Accessory"
+        np.testing.assert_array_equal(ws.get_active_segmentation(), labels)
     finally:
         window.close()
 
@@ -10227,7 +10998,7 @@ def test_gui_menu_smoke_has_no_docs_action_or_f1_shortcut(monkeypatch):
     try:
         window.show()
         app.processEvents()
-        assert [action.text() for action in window.menuBar().actions()] == ["File", "Edit", "Export", "Settings", "View"]
+        assert [action.text() for action in window.menuBar().actions()] == ["File", "Edit", "Settings", "View"]
         assert [action.text() for action in window.edit_menu.actions()] == ["Undo", "Redo"]
         assert window.file_menu.actions()[0].text() == "Load H5"
         assert not hasattr(window, "action_docs")
@@ -10930,9 +11701,9 @@ def test_roi_scope_phantom_current_all_toggle_cancel_and_undo(monkeypatch, tmp_p
         monkeypatch.setattr(window, "_persist_plane_outputs", lambda **kw: writes.append(kw))
         monkeypatch.setattr(window, "_schedule_plane_calculation", lambda index, **kwargs: calculations.append(index))
         polygon = np.array([[-2.2, -2.2], [2.2, -2.2], [2.2, 2.2], [-2.2, 2.2]])
-        assert not viewer.check_roi_all_frames.isChecked()
-        viewer.check_roi_all_frames.setChecked(False)
         viewer.btn_edit_contour.setChecked(True)
+        assert viewer.check_roi_all_frames.isChecked()
+        viewer.check_roi_all_frames.setChecked(False)
         plane = ws.planes[0]
         viewer._commit_contour(polygon, "phantom")
         frame_only = copy.deepcopy(plane.roi_edit_operations)
@@ -11985,7 +12756,7 @@ def test_generated_plane_phantom_locked_centers_translate_and_preserve_identity(
         previews = []
         monkeypatch.setattr(window, "_schedule_plane_calculation", lambda index, **kwargs:
             (previews if kwargs.get('preview') else calculations).append(index))
-        assert not window.check_plane_unlocked.isChecked()
+        assert not window.ortho_viewer.btn_edit_contour.isChecked()
         assert window._plane_handles is None
 
         def center_drag(name, dx=2., dy=1.5):
@@ -12010,9 +12781,16 @@ def test_generated_plane_phantom_locked_centers_translate_and_preserve_identity(
             QtTest.QTest.qWait(40)
             return expected
 
-        center_drag("axial")
-        np.testing.assert_allclose(ws.planes[0].center, original.center)
-        window.check_plane_unlocked.setChecked(True)
+        viewer = window.ortho_viewer
+        viewer._on_slice_step_requested("coronal", 1)
+        assert viewer._plane_browse_offsets["coronal"] != 0
+        viewer.btn_edit_contour.setChecked(True)
+        for reference in ("coronal", "sagittal"):
+            assert viewer.slice_views["axial"].view_box.contour_editable
+            expected = center_drag(reference, dx=0.8, dy=0.8)
+            np.testing.assert_allclose(ws.planes[0].center, expected, atol=1e-8)
+            window._undo_plane_change()
+        window.plane_geometry_toggle.setChecked(True)
         assert window._plane_edit_session and window._plane_edit_enabled
         assert not window.check_plane_path_locked.isChecked()
         for name in ("axial", "axial", "coronal", "coronal", "sagittal", "sagittal"):
@@ -12036,8 +12814,9 @@ def test_generated_plane_phantom_locked_centers_translate_and_preserve_identity(
         np.testing.assert_allclose(ws.planes[0].center, moved)
         window._cancel_plane_edit()
         np.testing.assert_allclose(ws.planes[0].center, original.center)
-        assert not window.check_plane_unlocked.isChecked()
-        window.check_plane_unlocked.setChecked(True)
+        assert not window.ortho_viewer.btn_edit_contour.isChecked()
+        window.ortho_viewer.btn_edit_contour.setChecked(True)
+        window.plane_geometry_toggle.setChecked(True)
         center_drag("axial")
         moved = ws.planes[0].center.copy()
         window.btn_edit_plane.click()  # Done saves and relocks the shared draft.
@@ -12045,7 +12824,7 @@ def test_generated_plane_phantom_locked_centers_translate_and_preserve_identity(
         assert window._plane_edit_session is None and window._plane_handles is None
         assert calculations == [0] and len(writes) == 1
         assert all(not view.view_box.plane_translation_enabled for view in window.ortho_viewer.slice_views.values())
-        window.check_plane_unlocked.setChecked(True)
+        window.ortho_viewer.btn_edit_contour.setChecked(True)
         window.check_plane_path_locked.setChecked(True)
         window._update_plane_from_drag(0, center=[10., 14., 18.])
         np.testing.assert_allclose(ws.planes[0].center, [10., 12., 16.])
@@ -13348,7 +14127,7 @@ try:
     assert ready(pane)
     w._on_open_export_page()
     assert w.workspace_pages.currentWidget() is w._export_page
-    # Browser creates the current report even when the case has only been loaded.
+    # Review & Export creates the current report even when the case has only been loaded.
     from pathlib import Path
     import h5py, numpy as np, runpy
     directory = Path(sys.argv[1]).parent
@@ -14089,7 +14868,13 @@ def test_geometry_editor_gui_smoke_selection_history_and_escape(tmp_path,monkeyp
         window.workspace.__dict__.update(ws.__dict__)
         window.workspace.render_settings=render_settings
         graph=window.workspace.graph
+        window.workspace.origin = np.array([11., -7., 23.])
         window.show();application.processEvents()
+        window._enter_interactive_edit('skeleton', window.workspace.skeleton_points, [], group_name='phantom')
+        points = window.workspace.skeleton_points
+        base = window._geometry_actors['base'].mapper.dataset.points
+        np.testing.assert_allclose(base, window.scene.world_to_display_points(points + window.workspace.origin))
+        window._exit_interactive_edit(False)
         window._enter_interactive_edit('graph',graph.points,graph.edges,group_name='phantom')
         application.processEvents()
         assert window._edit_btn_save.text()=='Done' and window._edit_btn_edge.text()=='Connect'
@@ -14098,6 +14883,10 @@ def test_geometry_editor_gui_smoke_selection_history_and_escape(tmp_path,monkeyp
         window._add_manual_plane()
         assert window._plane_edit_session is None
         draft=window._geometry_draft
+        draft.select('edge', 0)
+        window._render_geometry_selection()
+        amber = np.array([255., 179., 71.])/255
+        np.testing.assert_allclose(window._geometry_actors['edges'].GetProperty().GetColor(), amber)
         draft.select('node',0);draft.begin_gesture();draft.move_selection([0,1,0]);draft.finish_gesture()
         window._render_geometry_draft()
         QtTest.QTest.keyClick(window.plotter,QtCore.Qt.Key_Z,QtCore.Qt.ControlModifier)
@@ -14315,34 +15104,69 @@ def test_plane_coordinates_phantom_rejects_nonfinite_geometry(tmp_path):
     assert len(planes)==1 and report['skipped_count']==2
 
 
-def test_plane_coordinate_settings_smoke_select_clear_and_cancel(tmp_path,monkeypatch):
-    from autoflow.ui.action_settings import ActionSettingsDialog,action_sections
+def test_plane_coordinate_settings_smoke_select_clear_and_cancel(tmp_path, monkeypatch):
     from PySide6 import QtWidgets
-    app=_smoke_qt_application(monkeypatch)
-    ws=Workspace();source=tmp_path/'reference.json';source.write_text('{"planes":[]}')
-    dialog=ActionSettingsDialog('Generate Planes',action_sections(StepId.GENERATE_PLANES,ws),ws,Workspace())
+    from autoflow.ui.action_settings import ActionSettingsDialog, action_sections
+
+    app = _smoke_qt_application(monkeypatch)
+    ws = Workspace()
+    source = tmp_path / "reference.json"
+    source.write_text('{"planes":[]}')
+    prefix = "plane_gen_params."
+    dialog = ActionSettingsDialog("Generate Planes", action_sections(StepId.GENERATE_PLANES, ws), ws, Workspace())
     try:
-        dialog.show();app.processEvents()
-        file=dialog.controls['plane_gen_params.positions_file']
-        assert file.placeholderText()=='Automatic'
-        assert not dialog.rows['plane_gen_params.plane_mode'].isHidden()
-        assert dialog.rows['plane_gen_params.import_mode'].isHidden()
-        monkeypatch.setattr(QtWidgets.QFileDialog,'getOpenFileName',lambda *args,**kw:(str(source),''))
-        dialog.rows['plane_gen_params.positions_file'].findChild(QtWidgets.QPushButton).click()
+        dialog.show()
         app.processEvents()
-        assert file.text()==str(source)
-        assert dialog.rows['plane_gen_params.plane_mode'].isHidden()
-        assert dialog.rows['plane_gen_params.label_rules'].isHidden()
-        assert not dialog.rows['plane_gen_params.import_mode'].isHidden()
+        method = dialog.controls[prefix + "plane_mode"]
+        positions = dialog.controls[prefix + "positions_file"]
+        file_row = dialog.rows[prefix + "positions_file"]
+        mapping_row = dialog.rows[prefix + "import_mode"]
+        rules_row = dialog.rows[prefix + "label_rules"]
+        assert method.currentData() == "by_label" and not rules_row.isHidden()
+        assert file_row.isHidden() and mapping_row.isHidden()
+        index = method.findText("From coordinate file")
+        assert index >= 0
+        method.setCurrentIndex(index)
+        assert not file_row.isHidden() and not mapping_row.isHidden()
+        assert not method.isHidden() and rules_row.isHidden()
         assert not dialog.tabs.isTabVisible(1)
-        assert dialog.values()['plane_gen_params.positions_file']==str(source)
-        file.clear();app.processEvents()
-        assert not dialog.rows['plane_gen_params.plane_mode'].isHidden() and dialog.tabs.isTabVisible(1)
-        file.setText(str(tmp_path/'missing.json'))
-        with pytest.raises(ValueError,match='does not exist'):dialog.values()
+        with pytest.raises(ValueError):
+            dialog.values()
+        monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", lambda *args, **kw: (str(source), ""))
+        file_row.findChild(QtWidgets.QPushButton).click()
+        assert positions.text() == str(source)
+        assert dialog.values()[prefix + "positions_file"] == str(source)
+        positions.setText(str(tmp_path / "missing.json"))
+        with pytest.raises(ValueError, match="does not exist"):
+            dialog.values()
+        method.setCurrentIndex(method.findData("uniform"))
+        assert file_row.isHidden() and mapping_row.isHidden()
+        assert dialog.tabs.isTabVisible(1) and not dialog.rows[prefix + "plane_count"].isHidden()
+        values = dialog.values()
+        assert values[prefix + "positions_file"] == "" and values[prefix + "plane_mode"] == "uniform"
         dialog.reject()
-        assert ws.plane_gen_params.positions_file==''
-    finally:dialog.close();dialog.deleteLater();app.processEvents()
+        assert ws.plane_gen_params.positions_file == "" and ws.plane_gen_params.plane_mode == "by_label"
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        app.processEvents()
+
+    ws.plane_gen_params.positions_file = str(source)
+    ws.plane_gen_params.import_mode = "path_relative"
+    reopened = ActionSettingsDialog("Generate Planes", action_sections(StepId.GENERATE_PLANES, ws), ws, Workspace())
+    try:
+        assert reopened.controls[prefix + "plane_mode"].currentText() == "From coordinate file"
+        assert reopened.controls[prefix + "positions_file"].text() == str(source)
+        assert reopened.controls[prefix + "import_mode"].currentData() == "path_relative"
+        reopened.defaults_button.click()
+        assert reopened.controls[prefix + "plane_mode"].currentData() == "by_label"
+        assert reopened.values()[prefix + "positions_file"] == ""
+        reopened.reject()
+        assert ws.plane_gen_params.positions_file == str(source)
+    finally:
+        reopened.close()
+        reopened.deleteLater()
+        app.processEvents()
 
 
 @pytest.mark.parametrize('mode',['world','local','path_relative'])
@@ -14352,7 +15176,7 @@ def test_plane_coordinates_generation_phantom_replaces_without_contours_and_keep
     source=tmp_path/'reference.json'
     source.write_text(json.dumps({'origin':[10,20,30], 'planes':[
         {'center':[5,0,0],'normal':[1,0,0],'path_index':0,'group_name':'vessel','group_path_index':0,
-         'path_fraction':.5,'roi_polygon_uv_mm':[[0,0],[2,0],[0,2]],'flowrate_mL_s':[123.]}]}))
+         'path_fraction':.5,'label':45,'roi_polygon_uv_mm':[[0,0],[2,0],[0,2]],'flowrate_mL_s':[123.]}]}))
     ws=Workspace();ws.data_loaded=True;ws.origin=np.array([100,200,300.])
     path=np.array([[0,0,0],[20,0,0]],float)
     ws.centerline_paths=[path.copy()];ws.centerline_paths_smooth=[path.copy()]
@@ -14369,6 +15193,7 @@ def test_plane_coordinates_generation_phantom_replaces_without_contours_and_keep
     np.testing.assert_allclose(ws.planes[0].center,expected)
     np.testing.assert_allclose(ws.centerline_paths_smooth[0],path)
     assert not ws.planes[0].roi_polygon_uv_mm and not ws.planes[0].metrics
+    assert ws.planes[0].label == 1  # The target branch, even when the source ID differs.
     assert ws.derived.plane_qc['ignored_contour_count']==1 and not ws.derived.plane_metrics
     assert ws.pipeline.is_done(StepId.GENERATE_PLANES) and not ws.pipeline.is_done(StepId.COMPUTE_PLANE_METRICS)
     assert len([o for o in ws.scene_objects.values() if o.kind==ObjectKind.PLANE])==1
@@ -14594,6 +15419,8 @@ def test_dual_venc_correction_buttons_and_settings_phantom(monkeypatch):
             dv_button = window.step_actions[StepId.RECONSTRUCT_DUAL_VENC]
             window._populate_stage_actions_menu()
             actions = {action.text() for action in window.stage_actions_menu.actions()}
+            actions.update(button.defaultAction().text() for button in window.stage_shortcut_buttons.values()
+                           if button.isVisible())
             assert (dv_button.text() in actions) == (mode == "dv")
             assert bool(action_sections(StepId.RECONSTRUCT_DUAL_VENC, ws)) == (mode == "dv")
             bpc_fields = [field.key for _, fields in action_sections(StepId.BACKGROUND_CORRECTION, ws) for field in fields]
@@ -14615,6 +15442,16 @@ def test_dual_venc_correction_buttons_and_settings_phantom(monkeypatch):
         QtCore.QTimer.singleShot(0, change_ratio)
         window._open_action_settings(StepId.RECONSTRUCT_DUAL_VENC)
         assert ws.loader_params.background_phase_correction.dual_venc_ratio1 == .2
+
+        # Exercise the count from the plan without needing a real preprocessing run.
+        monkeypatch.setattr(ui_app, '_workflow_stage_plan', lambda *_, **__:
+                            [(StepId.GENERATE_PCMRA, 'Run', '')])
+        window._refresh_stage_actions()
+        window._populate_stage_plan_menu()
+        assert window.workflow_status.text() == '1 step selected'
+        assert not hasattr(window, 'stage_summary')
+        window.stage_plan_menu.actions()[0].toggle()
+        assert window.workflow_status.text() == 'No steps selected'
     finally:
         window.close(); window.deleteLater(); application.processEvents()
 
@@ -14694,7 +15531,7 @@ def test_manual_plane_metrics_phantom_mask_and_contour_commit_workflows(monkeypa
         window._update_plane_from_drag(0, center=np.array([8., 8., 8.]), normal=np.array([0., 0., 1.]))
         handles = window._plane_handles
         assert handles.handles[0][1].GetHandleSize() == 8
-        assert window._plane_widget_distance() == pytest.approx(10.8)
+        assert window._plane_widget_distance() == pytest.approx(window.spin_plane_size.value() * .9)
         window._finalize_plane_drag(0)
         settle(lambda: not window._plane_jobs.is_running)
         assert (selected_metric(ws, 0) is not None) == with_mask
@@ -15593,7 +16430,9 @@ def test_plane_multiselect_pressure_menu_phantom_click_drag_and_active_plane(mon
         assert window._plane_pressure_result['pressure_difference_Pa_t'] == [10., 20.]
         ws.current_t = 1
         window._refresh_analysis_panel()
-        assert window.label_pwv_status.value.text() == '20'
+        assert window.label_pwv_status.value.text() == '0.15'
+        assert window.label_pwv_status.context.isHidden()
+        assert 'Phase 2/2:' in window.label_pwv_status.text()
 
         click(2, True)
         assert len(window.tree_objects.selectedItems()) == 3
@@ -15768,7 +16607,7 @@ def test_plane_review_phantom_all_metrics_wheel_drafts_and_case_cache(monkeypatc
         viewer = window.ortho_viewer
         viewer.set_selected_plane(0)
         window.show(); app.processEvents()
-        assert not viewer.check_roi_all_frames.isChecked()
+        assert viewer.check_roi_all_frames.isChecked()
         window._on_plane_roi_changed(0)
         for _ in range(300):
             app.processEvents()
@@ -15780,6 +16619,23 @@ def test_plane_review_phantom_all_metrics_wheel_drafts_and_case_cache(monkeypatc
         for key, expected in [('tke_mean_J_m3_t', 2.), ('pressure_gradient_mag_mean_Pa_m_t', 300.),
                               ('relative_pressure_mean_Pa_t', 4.), ('wss_wall_mean_Pa_t', 3.)]:
             np.testing.assert_allclose(metric[key], expected, rtol=1e-5)
+        window._refresh_workflow_status()
+        window._select_view_plane(window._find_uid_by_indexed_data_key('plane', 0))
+        window._show_measurements('plane_curve')
+        app.processEvents()
+        assert window.label_pwv_status.pinned.isVisible()
+        detail_labels = {name.text(): name for name, _, _ in window.text_plane_info._row_labels}
+        assert detail_labels['Net flow'].isHidden() and detail_labels['Peak velocity'].isHidden()
+        assert not detail_labels['Area'].isHidden()
+        settings = ws.render_settings.setdefault('measurements', {})
+        settings['pinned_metrics'] = ['peak_velocity']
+        window._refresh_analysis_panel()
+        app.processEvents()
+        assert not detail_labels['Net flow'].isHidden() and detail_labels['Peak velocity'].isHidden()
+        settings.pop('pinned_metrics')
+        window.pwv_dock.hide()
+        app.processEvents()
+        assert not detail_labels['Net flow'].isHidden() and not detail_labels['Peak velocity'].isHidden()
         window._show_measurements('plane_curve')
         combo = window.combo_plane_curve_metric
         assert combo.count() == 8
@@ -15837,13 +16693,17 @@ def test_plane_review_phantom_all_metrics_wheel_drafts_and_case_cache(monkeypatc
         np.testing.assert_allclose(current.center, original)
         assert not np.array_equal(viewer.slice_views['coronal'].image_item.image, before_image)
         np.testing.assert_array_equal(viewer.slice_views['axial'].image_item.image, other_image)
-        assert viewer._plane_browse_offsets['coronal'] != 0
+        offset = viewer._plane_browse_offsets['coronal']
+        assert offset != 0
+        browsed_image = viewer.slice_views['coronal'].image_item.image.copy()
         viewer.btn_edit_contour.setChecked(True)
-        assert not any(viewer._plane_browse_offsets.values())
+        assert viewer._plane_browse_offsets['coronal'] == offset
+        np.testing.assert_array_equal(viewer.slice_views['coronal'].image_item.image, browsed_image)
         viewer._cancel_plane_roi()
         window._activate_plane_drag_widgets(0)
         scheduled = []
         monkeypatch.setattr(window, '_schedule_plane_calculation', lambda index, **kwargs: scheduled.append(index))
+        window.plane_geometry_toggle.setChecked(True)
         # Each hovered basis has its own normal; gestures are undoable drafts.
         for name in ('axial', 'coronal', 'sagittal'):
             before = ws.planes[0].center.copy()
@@ -15859,6 +16719,7 @@ def test_plane_review_phantom_all_metrics_wheel_drafts_and_case_cache(monkeypatc
         window._cancel_plane_edit()
         np.testing.assert_allclose(ws.planes[0].center, original)
         window._activate_plane_drag_widgets(0)
+        window.plane_geometry_toggle.setChecked(True)
         viewer._on_slice_step_requested('coronal', 1)
         committed = ws.planes[0].center.copy()
         window._finalize_plane_drag(0)
@@ -15884,7 +16745,9 @@ def test_plane_review_phantom_all_metrics_wheel_drafts_and_case_cache(monkeypatc
             'mean_Pa': None, 'peak_abs_Pa': None}
         window._plot_plane_pressure_difference()
         assert not window.fig_pwv.axes[0].lines
-        assert 'no valid pressure support' in window.label_pwv_status.text()
+        assert 'no valid pressure support' in window.label_pwv_status.note.text()
+        assert '0/2 valid phases' in window.label_pwv_status.note.text()
+        assert all(not artist.get_text() for artist in window.fig_pwv.axes[0].texts)
 
         # Cache is reused only in this live case; close removes generated files.
         metadata = {'source_id': '/phantom/same.h5', 'input_signature': 'phase-A'}
@@ -16220,12 +17083,12 @@ def test_contour_phase_navigation_phantom_keeps_drafts_apply_cancel_and_undo(mon
         ws.planes = [plane]; window._rebuild_plane_objects()
         window._selected_plane_index = 0
         viewer = window.ortho_viewer; viewer.set_selected_plane(0)
-        viewer.check_roi_all_frames.setChecked(False)
         writes, calculations = [], []
         monkeypatch.setattr(window, '_persist_plane_outputs', lambda **kw:writes.append(kw))
         monkeypatch.setattr(window, '_schedule_plane_calculation', lambda i, **kw:calculations.append(i))
         polygon = np.array([[-2,-2],[2,-2],[2,2],[-2,2]], float)
         viewer.btn_edit_contour.setChecked(True)
+        viewer.check_roi_all_frames.setChecked(False)
         plane = ws.planes[0]
         transaction = viewer._roi_transaction
         viewer._commit_contour(polygon, 'phase 0')
@@ -16246,6 +17109,7 @@ def test_contour_phase_navigation_phantom_keeps_drafts_apply_cancel_and_undo(mon
         viewer._cancel_plane_roi()
         assert not ws.planes[0].roi_edit_operations and not calculations and not writes
         viewer.btn_edit_contour.setChecked(True)
+        viewer.check_roi_all_frames.setChecked(False)
         plane = ws.planes[0]
         viewer._commit_contour(polygon, 'phase 0')
         window._on_next_frame()
@@ -16296,6 +17160,27 @@ def test_pressure_pair_methods_without_reconstructed_field(monkeypatch, tmp_path
             result = window._plane_pressure_result
             assert result['method'] == method and result['valid_t'] == [True]*20
             assert window.combo_pressure_pair.count() == 1
+            assert actions[method].toolTip()
+            window._plot_plane_pressure_difference()
+            summary = window.label_pwv_status
+            assert summary.context.isHidden()
+            assert 'Phase 1/20:' in summary.text()
+            assert summary.unit.text() == 'mmHg' and summary.heading.isHidden()
+            assert summary.note.isHidden()
+            assert ' Pa / ' in summary.text() and ' mmHg' in summary.text()
+            axes = window.fig_pwv.axes[0]
+            assert axes.get_ylabel() == 'Pressure difference (mmHg)'
+            assert not axes.get_title() and not axes.child_axes
+            np.testing.assert_allclose(axes.lines[1].get_ydata(), result['pressure_difference_mmHg_t'])
+        window._plane_pressure_result = dict(result, centerline_distance_mm=None,
+                                             distance_reason='The skeleton endpoint is too far from its plane cut.')
+        window._plot_plane_pressure_difference()
+        assert summary.note.isHidden() and summary.details.isHidden()
+        assert not summary.details_button.isHidden()
+        summary.details_button.click()
+        assert not summary.details.isHidden() and 'skeleton endpoint' in summary.details.text()
+        summary.details_button.click()
+        assert summary.details.isHidden()
         assert ws.derived.relative_pressure_array is None
         saved = json.loads((tmp_path/'pressure_comparisons.json').read_text())
         assert {item['method'] for item in saved['comparisons']} == {'advective','bernoulli','virtual_work'}
@@ -16358,8 +17243,8 @@ def test_pressure_history_phantom_pairs_persistence_invalidation_and_auto_refres
         window.combo_pressure_pair.setCurrentIndex(window.combo_pressure_pair.findData(first))
         window._refresh_analysis_panel()
         assert window._plane_pressure_result['pair_id'] == first
-        assert 'mmHg' in window.label_pwv_status.unit.text()
-        assert 'mmHg' in window.label_pwv_status.stat_labels[0][1].text()
+        assert window.label_pwv_status.unit.text() == 'mmHg'
+        assert window.label_pwv_status.stat_labels[0][1].text() == '1.375'
         line = window.fig_pwv.axes[0].lines[0]
         assert len(line.get_xdata()) > len(waveform)
         late = window._pressure_payload([1, 0], 0)
@@ -16404,6 +17289,7 @@ def test_pressure_history_phantom_pairs_persistence_invalidation_and_auto_refres
         window.combo_pressure_pair.setCurrentIndex(window.combo_pressure_pair.findData(first))
         assert 'Saved result' in window._pressure_states[first]
         assert 'Saved result' in window.label_pwv_status.text()
+        assert 'Method: Reconstructed field (PPE)' in window.label_pwv_status.text()
         assert window.fig_pwv.axes[0].lines
         # Deleting a plane preserves the record but cannot display obsolete values.
         ws.planes.pop(1)
@@ -17153,7 +18039,9 @@ def test_live_plane_flow_phantom_done_scope_offset_and_zoom(monkeypatch, tmp_pat
             ws.derived.relative_pressure_array = np.full(ws.mag_raw.shape, 4., np.float32)
         viewer = window.ortho_viewer
         viewer.update_slider_ranges()
-        window.resize(1400, 900); window.show(); app.processEvents()
+        window._refresh_timeline()
+        window._refresh_workflow_status()
+        window.resize(1440, 900); window.show(); app.processEvents()
         requests = []
         schedule = window._schedule_plane_calculation
         def record_request(index, **kwargs):
@@ -17181,14 +18069,19 @@ def test_live_plane_flow_phantom_done_scope_offset_and_zoom(monkeypatch, tmp_pat
         window._end_plane_gesture()
         settle(lambda: bool(requests))
         assert len(requests) == 1 and requests[0][1]['preview']
-        assert viewer.check_roi_all_frames.isChecked() == (not with_mask)
-        assert window.btn_edit_plane.text() == 'Done'
+        assert viewer.check_roi_all_frames.isChecked()
+        assert window.btn_edit_plane.text() == 'Apply'
+        assert window.lab_t.text() == "Phase 1/3"
+        assert not hasattr(viewer, "label_plane_edit_context")
         if with_mask:
             settle(lambda: not window._plane_jobs.is_running and window._plane_display_metric(0) is not None)
         assert not calls
         viewer.btn_edit_contour.setChecked(True)
         assert window._plane_edit_session is not None
         assert not viewer.btn_apply_plane_roi.isVisible() and not viewer.btn_cancel_plane_roi.isVisible()
+        assert viewer.check_roi_all_frames.all.isChecked()
+        if with_mask:
+            viewer.check_roi_all_frames.setChecked(False)
         polygon = np.array([[-1.5, -1.5], [1.5, -1.5], [1.5, 1.5], [-1.5, 1.5]])
         viewer._commit_contour(polygon, 'live phantom')
         settle(lambda: not window._plane_jobs.is_running and not window._plane_flow_timer.isActive()
@@ -17199,6 +18092,8 @@ def test_live_plane_flow_phantom_done_scope_offset_and_zoom(monkeypatch, tmp_pat
         assert not any(key.startswith(('tke_', 'pressure_', 'relative_pressure_', 'wss_')) for key in preview)
         assert preview['area_mm2'][0] == pytest.approx(9.)
         assert preview['flowrate_mL_s'][0] == pytest.approx(.9)
+        assert viewer.label_plane_metric.text() == 'Flow preview  0.9 mL/s'
+        assert not window.plane_geometry_toggle.isChecked()
         if not with_mask:
             np.testing.assert_allclose(preview['area_mm2'], 9.)
             np.testing.assert_allclose(preview['flowrate_mL_s'], [.9, 1.8, 2.7])
@@ -17239,6 +18134,7 @@ def test_live_plane_flow_phantom_done_scope_offset_and_zoom(monkeypatch, tmp_pat
             click = QtTest.QTest.mouseDClick if double else QtTest.QTest.mouseClick
             click(view.plot.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=anchor_position(point))
 
+        viewer.contour_options.setChecked(True)
         for mode in ("spline", "livewire"):
             viewer.combo_contour_tool.setCurrentIndex(viewer.combo_contour_tool.findData(mode))
             undo_count = len(window._plane_draft_undo)
@@ -17301,7 +18197,7 @@ def test_live_plane_flow_phantom_done_scope_offset_and_zoom(monkeypatch, tmp_pat
         np.testing.assert_array_equal(ws.planes[1].normal, fixed_normal)
         assert not ws.planes[1].roi_edit_operations
         assert np.ptp(view.view_box.viewRange()[0]) < 100.
-        assert viewer.check_roi_all_frames.isChecked() == (not with_mask)
+        assert viewer.check_roi_all_frames.isChecked()
         window._cancel_plane_edit()
         assert len(ws.planes) == 1
         assert selected_metric(ws, 0)['flowrate_mL_s'][0] == pytest.approx(.9)
@@ -17374,7 +18270,8 @@ def test_track_phase_contour_phantom_applies_as_one_plane_draft_edit(monkeypatch
         assert window.btn_browser_add_plane.isEnabled()
         window.btn_browser_add_plane.click()
         assert len(ws.planes) == 1
-        QtTest.QTest.mouseClick(viewer.btn_edit_contour, QtCore.Qt.MouseButton.LeftButton)
+        assert viewer.slice_views['axial'].view_box.contour_editable
+        viewer.contour_options.click()
         app.processEvents()
         assert viewer.btn_track_plane_roi.isVisible(), (
             f"Stack {window.selection_tabs.currentIndex()} visible={window.selection_tabs.isVisible()}, "
@@ -17566,3 +18463,201 @@ def test_joint_shards_phantom_preserve_phase_order_in_correction():
     np.testing.assert_array_equal(labels.ravel(), np.arange(4))
     assert len(calls) == 1 and torch.equal(fields["lv"], torch.ones(2, 3, 20))
     assert classes == {"vessel": 1} and path == "model"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux SSH renderer phantom")
+def test_gui_case_files_and_direct_contour_phantom(monkeypatch, tmp_path):
+    import copy
+    from PySide6 import QtCore, QtGui, QtTest, QtWidgets
+    import pyvista as pv
+    from autoflow.core.models import ObjectKind
+    import autoflow.ui.app as ui_app
+    from autoflow.ui.remote_plotter import RemotePlotter
+
+    app = _smoke_qt_application(monkeypatch)
+    monkeypatch.setenv("AUTOFLOW_SSH_RENDERING", "1")
+    monkeypatch.setattr(ui_app, "RemotePlotter", RemotePlotter, raising=False)
+    window = ui_app.MainWindow()
+    window.resize(1440, 900)
+    window.show()
+    def settle(condition):
+        for _ in range(400):
+            app.processEvents()
+            if condition():
+                return
+            QtTest.QTest.qWait(25)
+        pytest.fail(window.statusBar().currentMessage())
+
+    try:
+        ws = window.workspace
+        from autoflow.case_output import case_output_directory
+        ws.paths.output_case_id = "auto-recovery-phantom"
+        ws.paths.output_case_name = "case"
+        ws.paths.output_dir = case_output_directory(tmp_path, "case", ws.paths.output_case_id, reserve=True)
+        ws._defer_preprocess_qc = True
+        ws.data_loaded = True
+        ws.flow_raw = np.full((16, 18, 14, 2, 3), 20, np.float32)
+        ws.mag_raw = np.ones(ws.flow_raw.shape[:4], np.float32)
+        ws.pcmra_array = ws.mag_raw
+        labels = np.zeros(ws.mag_raw.shape, np.int16)
+        labels[6:11, 6:11, :, :] = 3
+        ws.set_segmentation_source("imported", labels)
+        ws.activate_segmentation_source("imported")
+        ws.centerline_paths = [np.array([[8., 9., 2.], [8., 9., 11.]])]
+        ws.path_info = [{"path_index": 0, "group_name": "", "level": 1}]
+        plane = PlaneData(name="Cut A", center=np.array([8., 9., 7.]), normal=np.array([0., 0., 1.]), path_index=0)
+        plane.placement["manual_geometry"] = True
+        ws.planes = [plane]
+        uid = ws.add_object("Cut A", ObjectKind.PLANE, "plane_0")
+        viewer = window.ortho_viewer
+        viewer.update_slider_ranges()
+        window._refresh_all()
+        window._on_3d_plane_picked(uid, 0)
+        app.processEvents()
+        view = viewer.slice_views["axial"]
+        viewer._on_slice_step_requested("coronal", 1)
+        viewer._toggle_maximized_view("axial")
+        view.view_box.setRange(xRange=(-8, 8), yRange=(-8, 8), padding=0)
+        app.processEvents()
+        before = np.array(view.view_box.viewRange())
+        offset = dict(viewer._plane_browse_offsets)
+        points = 3.6 * np.column_stack((np.cos(np.linspace(0, 2*np.pi, 33)), np.sin(np.linspace(0, 2*np.pi, 33))))
+        pixels = [view.plot.mapFromScene(view.view_box.mapViewToScene(QtCore.QPointF(*xy))) for xy in points]
+        viewport = view.plot.viewport()
+        QtTest.QTest.mousePress(viewport, QtCore.Qt.LeftButton, pos=pixels[0])
+        for point in pixels[1:]:
+            move = QtGui.QMouseEvent(QtCore.QEvent.MouseMove, QtCore.QPointF(point),
+                                    QtCore.QPointF(viewport.mapToGlobal(point)), QtCore.Qt.NoButton,
+                                    QtCore.Qt.LeftButton, QtCore.Qt.NoModifier)
+            QtWidgets.QApplication.sendEvent(viewport, move)
+        QtTest.QTest.mouseRelease(viewport, QtCore.Qt.LeftButton, pos=pixels[-1])
+        assert ws.planes[0].roi_edit_operations, (viewer._selected_plane_idx, viewer._roi_transaction is not None, window.statusBar().currentMessage())
+        assert viewer._maximized_view == "axial"
+        assert viewer._plane_browse_offsets == offset
+        np.testing.assert_allclose(view.view_box.viewRange(), before, rtol=.01, atol=.05)
+        assert not window.plane_geometry_toggle.isChecked()
+        assert viewer.slice_views["coronal"].view_box.plane_translation_enabled
+        assert viewer.slice_views["sagittal"].view_box.plane_translation_enabled
+        assert view.view_box.contour_editable and view.view_box.plane_translation_enabled
+        original_center = ws.planes[0].center.copy()
+        original_roi = copy.deepcopy(ws.planes[0].roi_edit_operations)
+        original_image = view.image_item.image.copy()
+        center_pixel = view.plot.mapFromScene(view.view_box.mapViewToScene(QtCore.QPointF(0, 0)))
+        moved_pixel = center_pixel + QtCore.QPoint(28, 0)
+        QtTest.QTest.mousePress(viewport, QtCore.Qt.LeftButton, pos=center_pixel)
+        move = QtGui.QMouseEvent(QtCore.QEvent.MouseMove, QtCore.QPointF(moved_pixel),
+                                QtCore.QPointF(viewport.mapToGlobal(moved_pixel)), QtCore.Qt.NoButton,
+                                QtCore.Qt.LeftButton, QtCore.Qt.NoModifier)
+        QtWidgets.QApplication.sendEvent(viewport, move)
+        assert view.view_box._translating_plane and not view._drawing_contour
+        np.testing.assert_array_equal(view.image_item.image, original_image)
+        QtTest.QTest.mouseRelease(viewport, QtCore.Qt.LeftButton, pos=moved_pixel)
+        assert not view.view_box._translating_plane and view.view_box.contour_editable
+        assert np.linalg.norm(ws.planes[0].center - original_center) > 0.1
+        window._undo_plane_change()
+        np.testing.assert_allclose(ws.planes[0].center, original_center)
+        assert ws.planes[0].roi_edit_operations == original_roi
+        window.btn_edit_plane.click()
+        settle(lambda: window._plane_edit_session is None and not window._plane_jobs.is_running)
+        assert ws.planes[0].metrics
+        case = Workspace()
+        case.paths = copy.deepcopy(ws.paths)
+        case.data_loaded = True
+        case.mag_raw, case.flow_raw = ws.mag_raw, ws.flow_raw
+        messages = []
+        window.pipeline.restore_case_plane_recovery(case, messages.append)
+        assert case.planes, messages
+        assert case.planes[0].plane_id == plane.plane_id
+        assert case.planes[0].path_index == 0 and case.planes[0].roi_edit_operations == ws.planes[0].roi_edit_operations
+        np.testing.assert_array_equal(case.centerline_paths[0], ws.centerline_paths[0])
+        assert case.planes[0].metrics["sampling_status"] == "complete"
+        original = case.planes[0].plane_id
+        case.plane_gen_params.positions_file = str(Path(case.paths.output_dir) / "planes.json")
+        case.plane_gen_params.import_mode = "restore"
+        result = window.pipeline.run_step(case, StepId.GENERATE_PLANES, lambda _message: None)
+        assert result.success and case.planes[0].plane_id == original and case.planes[0].path_index == 0
+        assert case.planes[0].roi_edit_operations and case.planes[0].metrics["sampling_status"] == "complete"
+        ws.derived.wss_surfaces = [pv.Sphere()]
+        ws.derived.tke_array = np.ones_like(ws.mag_raw)
+        window._select_workflow_page("input")
+        settle(lambda: window.stage_qc_button.isVisible())
+        assert "VENC" in window.stage_qc_button.toolTip()
+        window.stage_qc_button.click()
+        assert window.review_panel.isVisible()
+        for index in range(window.quality_table.topLevelItemCount()):
+            item = window.quality_table.topLevelItem(index)
+            if item.data(0, QtCore.Qt.UserRole)["id"] == "input.venc_saturation":
+                window.quality_table.setCurrentItem(item)
+                break
+        window.quality_review_note.setText("Checked phantom VENC")
+        window.btn_mark_quality_reviewed.click()
+        file_actions = {a.text(): a for a in window.file_menu.actions()}
+        saved = tmp_path / "saved.aflow"
+        monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", lambda *_: (str(saved), ""))
+        file_actions["Save Workspace"].trigger()
+        assert saved.exists() and Path(ws.paths.workspace_path) == saved
+        window._on_close_workspace()
+        assert not ws.data_loaded
+        monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", lambda *_: (str(saved), ""))
+        file_actions["Open Workspace…"].trigger()
+        restored = window.workspace
+        assert restored is not ws and restored.data_loaded
+        assert restored.planes[0].plane_id == plane.plane_id and restored.planes[0].roi_edit_operations
+        np.testing.assert_array_equal(restored.get_active_segmentation(), labels)
+        assert restored.flow_raw.dtype == np.float32 and restored.derived.wss_surfaces[0].n_points > 0
+        from autoflow.quality import build_quality_report
+        finding = next(c for c in build_quality_report(restored)["checks"] if c["id"] == "input.venc_saturation")
+        assert finding["review"]["note"] == "Checked phantom VENC"
+        np.testing.assert_array_equal(restored.derived.tke_array, 1.)
+        coords = tmp_path / "source-planes.json"
+        from autoflow.plane_io import save_plane_positions
+        save_plane_positions(restored, coords)
+        restored.flow_raw = restored.flow_raw.copy()
+        restored.flow_raw[..., 2] = 13.
+        assert "Import Plane Coordinates…" not in file_actions
+        monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", lambda *_: (str(coords), ""))
+        window._select_workflow_page("centerline")
+        window.resize(2200, 900)
+        app.processEvents()
+        place_button = window.stage_shortcut_buttons[StepId.GENERATE_PLANES]
+        assert place_button.isVisible()
+        def place_from_coordinates():
+            dialog = app.activeModalWidget()
+            try:
+                method = dialog.controls["plane_gen_params.plane_mode"]
+                method.setCurrentIndex(method.findText("From coordinate file"))
+                row = dialog.rows["plane_gen_params.positions_file"]
+                row.findChild(QtWidgets.QPushButton).click()
+                mapping = dialog.controls["plane_gen_params.import_mode"]
+                mapping.setCurrentIndex(mapping.findData("local"))
+                dialog.run_button.click()
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+        QtCore.QTimer.singleShot(0, place_from_coordinates)
+        point = place_button.rect().center()
+        event = QtGui.QContextMenuEvent(QtGui.QContextMenuEvent.Mouse, point, place_button.mapToGlobal(point))
+        app.sendEvent(place_button, event)
+        settle(lambda: window._pipeline_thread is None)
+        assert len(restored.planes) == 1 and restored.planes[0].plane_id != plane.plane_id
+        assert not restored.planes[0].roi_edit_operations
+        assert restored.plane_gen_params.positions_file == str(coords)
+        assert restored.plane_gen_params.import_mode == "local"
+        imported = restored.planes[0]
+        np.testing.assert_allclose(imported.center, plane.center)
+        assert restored.pipeline.is_done(StepId.COMPUTE_PLANE_METRICS)
+        assert imported.metrics["sampling_status"] == "complete"
+        np.testing.assert_allclose(imported.metrics["meanv_cm_s"], 13.)
+        assert restored.derived.plane_qc["plane_layout"]["plane_mode"] == "imported"
+        from autoflow.report_html import _build_model
+        from autoflow.report_snapshot import build_report_snapshot
+        snapshot = build_report_snapshot(restored, include_spatial=False)
+        report_plane, = _build_model(snapshot, {"metrics"})["planes"]
+        assert report_plane["id"] == imported.plane_id and report_plane["validity"] == "current"
+        np.testing.assert_allclose(report_plane["series"]["q"], [3.25, 3.25])
+        np.testing.assert_allclose(report_plane["series"]["area"], [25., 25.])
+        np.testing.assert_allclose(report_plane["series"]["meanVelocity"], [13., 13.])
+    finally:
+        window.close()
+        window.deleteLater()
+        app.processEvents()

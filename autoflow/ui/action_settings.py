@@ -298,7 +298,7 @@ def _action_sections(action, ws):
             option(p + "plane_mode", "Mode", ("By label (default)", "by_label"), ("Uniform", "uniform"), ("Fixed step", "fixed_step"),
                    ("From junction", "anchored_offset"), ("Evenly spaced (legacy)", "count"),
                    ("Fixed spacing (legacy)", "distance")),
-            Field(p + "label_rules_file", "Plane config", "plane_file", visible=lambda v: not global_layout(v)),
+            Field(p + "label_rules_file", "Plan file", "plane_file", visible=lambda v: not global_layout(v)),
             Field(p + "label_rules", "Per-label measurements", "plane_rules", visible=lambda v: not global_layout(v)),
             number(p + "plane_count", "Plane count (-1 = all)", -1, 100000, integer=True, visible=global_layout),
             option(p + "anchor", "Anchor", ("Start", "start"), ("Center", "center"), ("End", "end"), ("Junction", "junction"), visible=fixed),
@@ -455,20 +455,25 @@ def action_sections(action, ws):
     from .settings_layout import compact_action_sections
     sections = _action_sections(action, ws)
     if action == StepId.GENERATE_PLANES:
-        source_key = "plane_gen_params.positions_file"
-        from_file = lambda values: bool(str(values.get(source_key, ws.plane_gen_params.positions_file) or "").strip())
-        for _, fields in sections:
-            for field in fields:
-                condition = field.visible
-                field.visible = lambda values, condition=condition: not from_file(values) and (condition is None or condition(values))
-        sections[0][1][:0] = [
-            Field(source_key, "Plane positions file", "positions_file",
-                  help="Optional coordinate JSON. Leave empty for automatic placement. A file replaces current planes using saved positions and normals; contours and measurements come from the target data."),
-            option("plane_gen_params.import_mode", "Coordinates", ("World (mm)", "world"),
-                   ("Local (mm)", "local"), ("Relative centerline", "path_relative"), visible=from_file),
+        fields = sections[0][1]
+        method = fields[0]
+        method.label = "Placement method"
+        method.choices += (("From coordinate file", "coordinate_file"),)
+        from_file = lambda values: values[method.key] == "coordinate_file"
+        for field in fields[1:]:
+            condition = field.visible
+            field.visible = lambda values, condition=condition: not from_file(values) and (condition is None or condition(values))
+        mapping = option("plane_gen_params.import_mode", "Coordinates", ("World (mm)", "world"),
+                         ("Local (mm)", "local"), ("Relative centerline", "path_relative"),
+                         ("Restore saved results (same case)", "restore"), visible=from_file)
+        mapping.help = ("World: retain coordinates in a shared registered frame. Local: retain local physical positions. "
+                        "Relative centerline: map along corresponding target centerlines by group and path order. "
+                        "Restore saved results: use planes.json from this case to recover its contours and recompute measurements.")
+        fields[1:1] = [
+            Field("plane_gen_params.positions_file", "Plane positions file", "positions_file", visible=from_file,
+                  help="Choose a coordinate JSON. Running this step replaces current planes with its positions and normals."),
+            mapping,
         ]
-        sections[0][1][1].help = ("World: retain coordinates in a shared registered frame. Local: retain local physical positions. "
-            "Relative centerline: legacy group/path-order mapping; requires corresponding target centerlines. No registration is performed.")
     return compact_action_sections(action, sections)
 
 
@@ -495,11 +500,13 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             self.setMinimumWidth(720)
             self.resize(860, 740)
         if any(field.kind == "plane_rules" for field in self.fields):
-            self.resize(1000, 620)
+            self.resize(800, 540)
+        elif any(field.key == "pwv_params.groups" for field in self.fields):
+            self.resize(660, 480)
         self.controls = {}
         self.rows = {}
         self.forms = {}
-        self._pages = []
+        self._pages = {}
         self._auto_height = None
         self.run_requested = False
         self.operation = None
@@ -521,7 +528,6 @@ class ActionSettingsDialog(QtWidgets.QDialog):
         layout.addWidget(self.tabs)
         nested_tabs = {}
         for title, fields in sections:
-            self._pages.append(fields)
             target_tabs = self.tabs
             parts = title.split("::")
             for depth, group in enumerate(parts[:-1], 1):
@@ -537,6 +543,8 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             form.setLabelAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
             if self._input_settings:
                 form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapAllRows)
+            elif any(field.key.startswith(("plane_gen_params.", "pwv_params.")) for field in fields):
+                form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapLongRows)
             section_keys = {field.key for field in fields}
             if "streamline_params.pathline_display_style" in section_keys or "streamline_params.grid_spacing_mm" in section_keys:
                 presets = QtWidgets.QComboBox()
@@ -565,8 +573,11 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             for field in fields:
                 control, widget = self._make_control(field)
                 control.setObjectName(field.key)
-                form.addRow(compact_label(field.label), widget)
-                bind_help(form, widget, field.help or parameter_help(field.key, field.label, control.toolTip()))
+                if field.kind in {"plane_rules", "groups"}:
+                    form.addRow(widget)
+                else:
+                    form.addRow(compact_label(field.label), widget)
+                    bind_help(form, widget, field.help or parameter_help(field.key, field.label, control.toolTip()))
                 self.controls[field.key] = control
                 self.rows[field.key] = widget
                 self.forms[field.key] = form
@@ -590,7 +601,8 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
             scroll.setWidget(page)
-            target_tabs.addTab(scroll, title)
+            index = target_tabs.addTab(scroll, title)
+            self._pages[target_tabs, index] = fields
         self.tabs.tabBar().setVisible(self.tabs.count() > 1)
         self.error = QtWidgets.QLabel()
         self.error.setWordWrap(True)
@@ -713,7 +725,7 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             control.setPlaceholderText('{"aorta": 1}')
         elif field.kind == "positions_file":
             control = QtWidgets.QLineEdit()
-            control.setPlaceholderText("Automatic")
+            control.setPlaceholderText("Choose a plane coordinate JSON")
             control.setClearButtonEnabled(True)
             widget = QtWidgets.QWidget()
             row = QtWidgets.QHBoxLayout(widget)
@@ -725,18 +737,23 @@ class ActionSettingsDialog(QtWidgets.QDialog):
                     self, "Plane positions file", control.text(), "Plane coordinates (*.json)")
                 if path:
                     control.setText(path)
+                    results = self.workspace.paths.output_dir
+                    if results and Path(path).resolve() == Path(results, "planes.json").resolve():
+                        mapping = self.controls["plane_gen_params.import_mode"]
+                        mapping.setCurrentIndex(mapping.findData("restore"))
             choose.clicked.connect(choose_file)
             row.addWidget(choose)
             return control, widget
         elif field.kind == "plane_file":
             control = QtWidgets.QLineEdit()
             control.setReadOnly(True)
+            control.setPlaceholderText("Default plan")
             widget = QtWidgets.QWidget()
             layout = QtWidgets.QHBoxLayout(widget)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.addWidget(control, 1)
             from ..config import default_config_dir
-            defaults = QtWidgets.QPushButton("Defaults")
+            defaults = QtWidgets.QPushButton("Load standard")
             defaults.setObjectName("plane_plan_defaults")
             defaults.clicked.connect(lambda: self._load_plane_rules_source(
                 str(default_config_dir() / "plane_plans" / "default.json")))
@@ -750,17 +767,27 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             return control, widget
         elif field.kind == "plane_rules":
             control = QtWidgets.QTableWidget(0, 7)
-            control.setHorizontalHeaderLabels(["Label", "Planes", "Legacy spacing ratio", "Legacy main path", "Layout", "Edit plan", "Connections, paths and positions"])
-            control.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
-            control.horizontalHeader().setSectionResizeMode(6, QtWidgets.QHeaderView.Stretch)
+            control.setHorizontalHeaderLabels(["Vessel", "Planes", "Spacing ratio", "Flow roots", "Layout", "", "Placement"])
+            control.verticalHeader().hide()
+            header = control.horizontalHeader()
+            header.setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
+            header.setSectionResizeMode(1, QtWidgets.QHeaderView.Fixed)
+            header.setSectionResizeMode(5, QtWidgets.QHeaderView.Fixed)
+            header.setSectionResizeMode(6, QtWidgets.QHeaderView.Stretch)
+            control.setColumnWidth(1, 80)
+            control.setColumnWidth(5, 65)
             control.itemDoubleClicked.connect(lambda item: self._edit_label_rule(control, item.row()) if item.column() == 6 else None)
-            control.setMinimumHeight(300)
+            control.setWordWrap(False)
+            control.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+            control.customContextMenuRequested.connect(lambda point: self._plane_plan_context_menu(control, point))
+            control.setMinimumHeight(220)
+            control.horizontalHeader().setMinimumSectionSize(64)
             control.setToolTip("Landmark plans use explicit anatomical junctions or path levels. Unavailable positions are omitted and recorded as QC errors; processing continues. Zero disables a label.")
         elif field.kind == "groups":
             control = QtWidgets.QTableWidget(0, 2)
-            control.setHorizontalHeaderLabels(["Name", "Labels (ids or names)"])
+            control.setHorizontalHeaderLabels(["Group", "Vessels"])
             control.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
-            control.setMinimumHeight(180)
+            control.setFixedHeight(142)
             widget = QtWidgets.QWidget()
             layout = QtWidgets.QVBoxLayout(widget)
             layout.setContentsMargins(0, 0, 0, 0)
@@ -768,9 +795,14 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             row = QtWidgets.QHBoxLayout()
             add = QtWidgets.QPushButton("Add group")
             remove = QtWidgets.QPushButton("Remove selected")
-            choose = QtWidgets.QPushButton("Choose vessels…")
+            remove.setEnabled(False)
+            control.itemSelectionChanged.connect(lambda: remove.setEnabled(bool(control.selectedItems())))
+            choose = QtWidgets.QPushButton("Add vessels…")
             choose.setEnabled(self.workspace.has_segmentation())
-            choose.clicked.connect(lambda: self._choose_group_vessels(control))
+            choose.clicked.connect(lambda: self._choose_group_vessels(control, add=True))
+            control.cellDoubleClicked.connect(lambda _row, column: self._choose_group_vessels(control)
+                                               if column == 1 and choose.isEnabled() else None)
+            add.setVisible(not choose.isEnabled())
             row.addWidget(choose)
             def add_group():
                 index = control.rowCount()
@@ -871,15 +903,18 @@ class ActionSettingsDialog(QtWidgets.QDialog):
                 landmark = mode.currentData() == "landmark"
                 combo.setEnabled(not landmark)
                 ratio.setEnabled(not landmark)
+                count.setReadOnly(landmark)
+                count.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons if landmark else QtWidgets.QAbstractSpinBox.UpDownArrows)
                 if landmark:
                     combo.setCurrentIndex(0)
-                    count.setToolTip("0 disables this plan. A positive count describes positions per resolved connection/path; an explicit fallback may use a different count. Use Edit to change positions.")
+                    count.setToolTip("Declared planes per resolved path. Use Edit to change or disable placement rules.")
                 elif combo.currentData() is None:
                     combo.setCurrentIndex(1)
             mode.currentIndexChanged.connect(refresh_mode)
             refresh_mode()
             table.setCellWidget(row, 4, mode)
-            mode.setMinimumContentsLength(18)
+            mode.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            mode.setMinimumContentsLength(12)
             parameters = QtWidgets.QPushButton("Edit…")
             parameters.clicked.connect(lambda checked=False, target=row: self._edit_label_rule(table, target))
             table.setCellWidget(row, 5, parameters)
@@ -890,9 +925,18 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             count.valueChanged.connect(lambda *_args, target=table: self._refresh_plane_plan_table(target))
         self._refresh_plane_plan_table(table)
 
+    def _plane_plan_context_menu(self, table, point):
+        menu = QtWidgets.QMenu(table)
+        show_layout = menu.addAction("Show layout controls")
+        show_layout.setCheckable(True)
+        show_layout.setChecked(bool(table.property("show_layout_controls")))
+        if menu.exec(table.viewport().mapToGlobal(point)) == show_layout:
+            table.setProperty("show_layout_controls", show_layout.isChecked())
+            self._refresh_plane_plan_table(table)
+
     def _refresh_plane_plan_table(self, table):
         from .landmark_editor import placement_summary
-        legacy = False
+        legacy = bool(table.property("show_layout_controls"))
         for row in range(table.rowCount()):
             if table.cellWidget(row, 4) is None or table.item(row, 6) is None:
                 continue
@@ -905,6 +949,7 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             table.item(row, 6).setToolTip(summary + "\nDouble-click or use Edit plan to change anchors and positions.")
         table.setColumnHidden(2, not legacy)
         table.setColumnHidden(3, not legacy)
+        table.setColumnHidden(4, not legacy)
 
     def _edit_label_rule(self, table, row):
         item = table.item(row, 0)
@@ -922,9 +967,8 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             if hasattr(draft.plane_gen_params, key):
                 setattr(draft.plane_gen_params, key, global_values.get(key, getattr(draft.plane_gen_params, key))
                         if value is None else value)
-        fields = [copy.copy(field) for _, group in action_sections(StepId.GENERATE_PLANES, draft) for field in group
-                  if field.kind not in {"plane_rules", "plane_file", "positions_file"}
-                  and not field.key.endswith((".plane_count", ".import_mode"))]
+        fields = [copy.copy(field) for _, group in _action_sections(StepId.GENERATE_PLANES, draft) for field in group
+                  if field.kind not in {"plane_rules", "plane_file"} and not field.key.endswith(".plane_count")]
         fields[0].choices = tuple(pair for pair in fields[0].choices if pair[1] != "by_label")
         defaults = copy.copy(draft)
         defaults.plane_gen_params = copy.copy(draft.plane_gen_params)
@@ -965,8 +1009,8 @@ class ActionSettingsDialog(QtWidgets.QDialog):
         finally:
             dialog.deleteLater()
 
-    def _choose_group_vessels(self, table):
-        row = table.currentRow()
+    def _choose_group_vessels(self, table, *, add=False):
+        row = -1 if add else table.currentRow()
         item = table.item(row, 1) if row >= 0 else None
         label_map = self.workspace.label_params.label_map
         names = {int(value): name for name, value in label_map.items()}
@@ -1042,6 +1086,8 @@ class ActionSettingsDialog(QtWidgets.QDialog):
         for field in self.fields:
             control = self.controls[field.key]
             value = values[field.key]
+            if field.key == "plane_gen_params.plane_mode" and values.get("plane_gen_params.positions_file"):
+                value = "coordinate_file"
             blocker = QtCore.QSignalBlocker(control)
             if field.kind in {"input_triplet", "input_order"}:
                 control.set_values(value)
@@ -1152,18 +1198,22 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             form = self.forms[field.key]
             widget = self.rows[field.key]
             widget.setVisible(visible)
-            form.labelForField(widget).setVisible(visible)
-        if "plane_gen_params.positions_file" in self.controls and self.tabs.count() == len(self._pages):
-            for index, fields in enumerate(self._pages):
-                self.tabs.setTabVisible(index, any(not self.rows[field.key].isHidden() for field in fields))
-            self.tabs.tabBar().setVisible(sum(self.tabs.isTabVisible(i) for i in range(self.tabs.count())) > 1)
-            if all(field.key.startswith("plane_gen_params.") for field in self.fields) and self.width() in {620, 1000}:
-                self.resize(620 if values["plane_gen_params.positions_file"] else 1000, self.height())
+            label = form.labelForField(widget)
+            if label is not None:
+                label.setVisible(visible)
+        if "plane_gen_params.positions_file" in self.controls:
+            for (tabs, index), fields in self._pages.items():
+                if all(field.key.startswith("plane_gen_params.") for field in fields):
+                    tabs.setTabVisible(index, any(not self.rows[field.key].isHidden() for field in fields))
+                    tabs.tabBar().setVisible(sum(tabs.isTabVisible(i) for i in range(tabs.count())) > 1)
+            if all(field.key.startswith("plane_gen_params.") for field in self.fields) and self.width() in {620, 800}:
+                file_mode = values["plane_gen_params.plane_mode"] == "coordinate_file"
+                self.resize(620 if file_mode else 800, self.height())
         if self._auto_height is None or self.height() == self._auto_height:
-            pages = self._pages
+            pages = self._pages.values()
             active = [fields for fields in pages if any(self.rows[field.key].isVisibleTo(self) for field in fields)]
             pages = active or pages
-            height = max(sum(320 if field.kind == "plane_rules" else 240 if field.kind == "groups" else 240 if field.kind == "checklist" else 90 if field.kind == "json" else 32
+            height = max(sum(240 if field.kind == "plane_rules" else 192 if field.kind == "groups" else 240 if field.kind == "checklist" else 90 if field.kind == "json" else 32
                              for field in fields if not self.rows[field.key].isHidden()) for fields in pages)
             height = min(650, max(220, height + 125 + (32 if len(self._pages) > 1 else 0)))
             if self._input_settings:
@@ -1268,10 +1318,18 @@ class ActionSettingsDialog(QtWidgets.QDialog):
             values[field.key] = value
         if "input.resolution" in values:
             normalize_input_parameters({key.split(".")[1]: value for key, value in values.items()})
-        positions_file = values.get("plane_gen_params.positions_file", "")
-        if positions_file and not Path(positions_file).is_file():
-            raise ValueError("Plane positions file does not exist.")
-        if not positions_file and values.get("plane_gen_params.plane_count") == 0:
+        if "plane_gen_params.positions_file" in values:
+            if values["plane_gen_params.plane_mode"] == "coordinate_file":
+                path = values["plane_gen_params.positions_file"]
+                if not path:
+                    raise ValueError("Choose a plane positions file.")
+                if not Path(path).is_file():
+                    raise ValueError("Plane positions file does not exist.")
+                # The saved JSON path selects file placement across GUI, CLI and API.
+                values["plane_gen_params.plane_mode"] = self._initial["plane_gen_params.plane_mode"]
+            else:
+                values["plane_gen_params.positions_file"] = ""
+        if not values.get("plane_gen_params.positions_file") and values.get("plane_gen_params.plane_count") == 0:
             raise ValueError("Plane count must be positive, or -1 for all.")
         if "pwv_params.groups" in values:
             groups = values["pwv_params.groups"]
@@ -1534,6 +1592,10 @@ class ActionSettingsMixin:
             for field in fields:
                 if field.visible is None and field.kind != "groups":
                     value = _get(self.workspace, field.key, field.default)
+                    if field.key == "plane_gen_params.plane_mode":
+                        params = self.workspace.plane_gen_params
+                        value = (f"From coordinate file ({params.positions_file})" if params.positions_file else
+                                 next((label for label, key in field.choices if key == value), value))
                     summary.append(f"{field.label}: {value if value is not None else 'auto'}")
                 if len(summary) == 3:
                     break

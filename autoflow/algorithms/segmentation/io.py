@@ -8,7 +8,10 @@ from pathlib import Path
 import h5py
 import nibabel as nib
 import numpy as np
-from ..data.h5_metadata import _canonical_h5_key, _find_h5_attr, _find_h5_dataset_from_scopes, _h5_member_name_map, _resolve_h5_data_group
+from ..data.h5_metadata import (
+    _case_segmentation_dataset, _discover_h5_data_group_names,
+    _find_h5_attr, _find_h5_dataset, _is_h5_data_group_candidate, _resolve_h5_data_group, _stored_patient_grid,
+)
 from ..data.orientation import _reorient_spatial_only
 from ..data.h5_metadata import _coerce_h5_text_array, _read_h5_value_from_scopes
 from ...grid import CANONICAL_AXES, GridSpec
@@ -46,12 +49,21 @@ def _load_segmentation_from_h5(path):
             selected = datasets[0] if len(datasets) == 1 else None
         if selected is not None:
             name, dataset = selected
+            group = dataset.parent
+            # A root acquisition has its own spatial metadata; it cannot calibrate another case.
+            scopes = (group,) if group == f or _is_h5_data_group_candidate(f) else (group, f)
             def metadata(key):
                 value = _find_h5_attr(dataset, key)
-                return _read_h5_value_from_scopes((dataset.parent, f), key) if value is None else value
+                return _read_h5_value_from_scopes(scopes, key) if value is None else value
 
             spacing, origin, axes = (metadata(key) for key in ('Resolution', 'Origin', 'SpatialOrder'))
             geometry = {}
+            dataset_affine = _find_h5_attr(dataset, "StoredAffineRAS")
+            grid = (_stored_patient_grid(group, dataset.shape[:3]) if dataset_affine is None
+                    else GridSpec(dataset.shape[:3], dataset_affine))
+            if grid is not None:
+                geometry["affine"] = grid.affine.tolist()
+                spacing, origin = grid.spacing, grid.origin
             if spacing is not None:
                 geometry['resolution'] = np.asarray(spacing, dtype=float).reshape(3).tolist()
             if origin is not None:
@@ -125,6 +137,14 @@ def load_segmentation_file(path, spatial_shape=None, time_count=1):
         affine = np.eye(4, dtype=float)
         affine[:3, :3] = directions[spatial].T
         affine[:3, 3] = nrrd_header.get('space origin', (0., 0., 0.))
+        units = nrrd_header.get("space units", ["mm"] * 3)
+        millimetres = {"mm": 1., "millimeter": 1., "millimeters": 1., "millimetre": 1., "millimetres": 1.,
+                       "cm": 10., "centimeter": 10., "centimeters": 10., "m": 1000., "meter": 1000.,
+                       "meters": 1000., "um": .001, "µm": .001, "micron": .001, "microns": .001}
+        scales = [millimetres.get(str(unit).strip().lower()) for unit in units]
+        if len(scales) != 3 or None in scales:
+            raise ValueError(f"Unrecognized NRRD spatial units: {units}")
+        affine[:3] *= np.asarray(scales)[:, None]
         if space in ('left-posterior-superior', 'lps'):
             affine[:2] *= -1
         grid = GridSpec(arr.shape[:3], affine)
@@ -207,7 +227,16 @@ def align_segmentation(labels, source, target, mode):
     return label_time_view(result, labels.shape[3], copy=False) if labels.ndim == 4 else result
 
 
-def save_segmentation_file(path, segmentation, resolution=None, origin=None, provenance=None):
+def _export_grid(shape, resolution, origin, affine):
+    if affine is not None:
+        return GridSpec(shape, affine)
+    spacing = np.asarray(resolution if resolution is not None else (1., 1., 1.), dtype=float).reshape(-1)[:3]
+    translation = np.asarray(origin if origin is not None else (0., 0., 0.), dtype=float).reshape(-1)[:3]
+    return GridSpec.axis_aligned(shape, np.where(np.isfinite(spacing) & (spacing > 0), spacing, 1.),
+                                 np.where(np.isfinite(translation), translation, 0.))
+
+
+def save_segmentation_file(path, segmentation, resolution=None, origin=None, provenance=None, *, affine=None):
     arr = checked_labels(segmentation)
     path = str(path)
     lower_path = path.lower()
@@ -218,85 +247,71 @@ def save_segmentation_file(path, segmentation, resolution=None, origin=None, pro
     if ext == ".npz":
         np.savez_compressed(path, segmentation=arr)
         return path
+    grid = _export_grid(arr.shape[:3], resolution, origin, affine)
     if ext in (".nii", ".nii.gz"):
-        spacing = np.asarray(resolution if resolution is not None else (1.0, 1.0, 1.0), dtype=float).reshape(-1)
-        spacing = np.where(np.isfinite(spacing[:3]) & (spacing[:3] > 0), spacing[:3], 1.0)
-        translation = np.asarray(origin if origin is not None else (0.0, 0.0, 0.0), dtype=float).reshape(-1)
-        translation = np.where(np.isfinite(translation[:3]), translation[:3], 0.0)
-        affine = np.eye(4, dtype=float)
-        affine[:3, :3] = np.diag(spacing)
-        affine[:3, 3] = translation
-        image = nib.Nifti1Image(arr, affine)
+        image = nib.Nifti1Image(arr, grid.affine)
         image.header.set_xyzt_units('mm')
         if provenance:
-            image.header["descrip"] = str(json.dumps(provenance, ensure_ascii=False))[:79]
+            image.header["descrip"] = json.dumps(provenance, ensure_ascii=True)[:79]
         nib.save(image, path)
         return path
     if ext not in (".h5", ".hdf5"):
         raise ValueError(f"unsupported segmentation save type: {path}")
     with h5py.File(path, "w") as f:
         f["segmentation"] = arr
-        if resolution is not None:
-            f["Resolution"] = np.asarray(resolution, dtype=np.float32).reshape(3)
-        if origin is not None:
-            f["Origin"] = np.asarray(origin, dtype=np.float32).reshape(3)
+        if affine is not None:
+            f["StoredAffineRAS"] = grid.affine
+            f.attrs["OriginConvention"] = "stored_voxel_center"
+        if resolution is not None or affine is not None:
+            f["Resolution"] = grid.spacing.astype(np.float32)
+        if origin is not None or affine is not None:
+            f["Origin"] = grid.origin.astype(np.float32)
         if provenance:
             f.attrs["provenance_json"] = json.dumps(provenance, ensure_ascii=False)
     return path
 
 
-def save_nifti_volume(path, volume, resolution=None, origin=None):
+def save_nifti_volume(path, volume, resolution=None, origin=None, *, affine=None):
     """Write a scalar image sequence for external editors such as SpatioTemporal Labeler."""
     arr = np.asarray(volume)
     if arr.ndim not in (3, 4):
         raise ValueError(f"NIfTI volume must be 3D or 4D, got shape={arr.shape}")
-    spacing = np.asarray(resolution if resolution is not None else (1.0, 1.0, 1.0), dtype=float).reshape(-1)
-    spacing = np.where(np.isfinite(spacing[:3]) & (spacing[:3] > 0), spacing[:3], 1.0)
-    translation = np.asarray(origin if origin is not None else (0.0, 0.0, 0.0), dtype=float).reshape(-1)
-    translation = np.where(np.isfinite(translation[:3]), translation[:3], 0.0)
-    affine = np.eye(4, dtype=float)
-    affine[:3, :3] = np.diag(spacing)
-    affine[:3, 3] = translation
-    nib.save(nib.Nifti1Image(np.asarray(arr, dtype=np.float32), affine), str(path))
+    grid = _export_grid(arr.shape[:3], resolution, origin, affine)
+    image = nib.Nifti1Image(np.asarray(arr, dtype=np.float32), grid.affine)
+    image.header.set_xyzt_units("mm")
+    nib.save(image, str(path))
     return str(path)
 
 
 def save_segmentation_to_source_h5(path, segmentation, resolution=None, origin=None, provenance=None, dataset_name="segmask", source_spatial_order=None, source_group=None):
     native_internal = np.asarray(segmentation, dtype=np.int16)
-    arr = native_internal
     source_order = tuple(str(x).upper() for x in (source_spatial_order or ()))
-    if source_order and source_order != _AUTOFLOW_INTERNAL_SPATIAL_ORDER:
-        arr = _reorient_spatial_only(
-            arr,
-            spatial_order=_AUTOFLOW_INTERNAL_SPATIAL_ORDER,
-            target_spatial_order=source_order,
-        )
-    arr = np.ascontiguousarray(arr, dtype=np.int16)
     ext = os.path.splitext(path)[1].lower()
     if ext not in (".h5", ".hdf5"):
         raise ValueError(f"source segmentation cache requires an H5 input: {path}")
     with h5py.File(path, "r+") as handle:
         group, group_name = _resolve_h5_data_group(handle, source_group=source_group)
-        scopes = [group] if group is handle else [group, handle]
-        existing = _find_h5_dataset_from_scopes(scopes, "segmask", "segmentation")
-        target_group = group
+        image = _find_h5_dataset(group, "img_complex", "flow", "img")
+        raw_grid = _stored_patient_grid(group, image.shape[:3]) if image is not None else None
+        if raw_grid is not None and not source_order:
+            axes = _read_h5_value_from_scopes((group, handle), "SpatialOrder")
+            source_order = tuple(_coerce_h5_text_array(axes, ("FH", "AP", "LR")))
+        arr = native_internal
+        if source_order and source_order != _AUTOFLOW_INTERNAL_SPATIAL_ORDER:
+            arr = _reorient_spatial_only(arr, _AUTOFLOW_INTERNAL_SPATIAL_ORDER, source_order)
+        arr = np.ascontiguousarray(arr, dtype=np.int16)
+        if raw_grid is not None and arr.shape[:3] != raw_grid.shape:
+            raise ValueError("The segmentation does not match the selected acquisition's stored voxel grid")
         target_name = str(dataset_name or "segmask")
+        if "/" in target_name or target_name in {".", ".."}:
+            raise ValueError("Segmentation cache names must be local to the selected H5 group")
+        existing = _find_h5_dataset(group, "segmask", "segmentation", "seg", target_name)
         if existing is not None:
-            target_group = existing.parent
-            target_name = str(existing.name.rsplit("/", 1)[-1])
-            del target_group[target_name]
-        else:
-            name_map = _h5_member_name_map(target_group)
-            actual = name_map.get(_canonical_h5_key(target_name))
-            if actual is not None:
-                del target_group[actual]
-                target_name = actual
-        ds = target_group.create_dataset(target_name, data=arr, compression="gzip")
+            target_name = existing.name.rsplit("/", 1)[-1]
         geometry_name = target_name + "_geometry1mm"
-        if geometry_name in target_group:
-            del target_group[geometry_name]
-        if geometry_name+"_4d" in target_group:
-            del target_group[geometry_name+"_4d"]
+        names = (target_name, geometry_name, geometry_name + "_4d")
+        staged = handle.create_group(None)
+        ds = staged.create_dataset(target_name, data=arr, compression="gzip")
         geometry_path = (provenance or {}).get("geometry_cache_path")
         if geometry_path:
             from ..geometry_grid import read_geometry_cache, segmentation_digest
@@ -304,25 +319,69 @@ def save_segmentation_to_source_h5(path, segmentation, resolution=None, origin=N
                 labels, info = read_geometry_cache(geometry_path)
                 if info.get("native_sha256") == segmentation_digest(native_internal):
                     info["origin_mm"] = np.asarray(origin if origin is not None else (0, 0, 0)).tolist()
-                    geometry = target_group.create_dataset(geometry_name, data=labels, compression="gzip")
+                    geometry = staged.create_dataset(geometry_name, data=labels, compression="gzip")
                     geometry.attrs["geometry_json"] = json.dumps(info)
                     temporal, _ = read_geometry_cache(geometry_path, temporal=True)
                     if temporal.ndim == 4:
-                        target_group.create_dataset(geometry_name+"_4d", data=temporal, compression="gzip")
+                        staged.create_dataset(geometry_name+"_4d", data=temporal, compression="gzip")
             except (OSError, KeyError, ValueError) as error:
                 ds.attrs["geometry_cache_status"] = f"not_embedded: {error}"
         ds.attrs["autoflow_source"] = "auto_segmentation"
         ds.attrs["autoflow_created_at"] = segmentation_timestamp()
-        if group_name is not None:
-            ds.attrs["autoflow_source_group"] = str(group_name)
+        ds.attrs["autoflow_source_group"] = group_name or "/"
         if source_order:
             ds.attrs["SpatialOrder"] = np.asarray(source_order, dtype="S4")
-        if resolution is not None:
-            ds.attrs["Resolution"] = np.asarray(resolution, dtype=np.float32).reshape(3)
-        if origin is not None:
-            ds.attrs["Origin"] = np.asarray(origin, dtype=np.float32).reshape(3)
+        if raw_grid is not None:
+            ds.attrs["StoredAffineRAS"] = raw_grid.affine
+            ds.attrs["Resolution"] = raw_grid.spacing
+            ds.attrs["Origin"] = raw_grid.origin
+            ds.attrs["OriginConvention"] = "stored_voxel_center"
+            # SpatialOrder is the file's published order. A transient loader override
+            # only affects conversion of the in-memory labels back to this raw array.
+            file_axes = _read_h5_value_from_scopes((group, handle), "SpatialOrder")
+            ds.attrs["SpatialOrder"] = np.asarray(_coerce_h5_text_array(file_axes, ("FH", "AP", "LR")), dtype="S4")
+        else:
+            if resolution is not None:
+                ds.attrs["Resolution"] = np.asarray(resolution, dtype=np.float32).reshape(3)
+            if origin is not None:
+                ds.attrs["Origin"] = np.asarray(origin, dtype=np.float32).reshape(3)
         if provenance:
             ds.attrs["provenance_json"] = json.dumps(provenance, ensure_ascii=False)
+        handle.flush()
+
+        previous = {name: group[name] for name in names if name in group}
+        published = []
+        inherited_links = []
+        try:
+            if existing is not None and group is handle:
+                # Keep the labels and geometry of children that currently read
+                # the shared root mask. Hard links retain the original data.
+                for child_name in _discover_h5_data_group_names(handle):
+                    if not child_name:
+                        continue
+                    child = handle[child_name]
+                    if _case_segmentation_dataset(handle, child) != existing:
+                        continue
+                    for name, original in previous.items():
+                        if name not in child:
+                            child[name] = original
+                            inherited_links.append((child, name))
+            for name in names:
+                if name in previous:
+                    del group[name]
+                if name in staged:
+                    group[name] = staged[name]
+                    published.append(name)
+            handle.flush()
+        except Exception:
+            for child, name in reversed(inherited_links):
+                del child[name]
+            for name in published:
+                del group[name]
+            for name, original in previous.items():
+                if name not in group:
+                    group[name] = original
+            raise
     return path
 
 

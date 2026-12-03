@@ -9,10 +9,14 @@ class ContentRenderControls(QtWidgets.QGroupBox):
     interactionChanged = QtCore.Signal(bool)
 
     def __init__(self, parent=None):
-        super().__init__("3D Volume", parent)
+        super().__init__(parent)
+        self.setFlat(True)
         self._loading = False
         form = QtWidgets.QFormLayout(self)
+        form.setContentsMargins(0, 4, 0, 4)
         self.mode = QtWidgets.QComboBox()
+        self.mode.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.mode.setMinimumContentsLength(10)
         for label, value in (("Volume", "composite"), ("Maximum intensity", "maximum"),
                              ("Orthogonal planes", "slices")):
             self.mode.addItem(label, value)
@@ -51,7 +55,8 @@ class ContentRenderControls(QtWidgets.QGroupBox):
         self.threshold.setRange(0, 0.99)
         self.threshold.setSingleStep(0.01)
         self.threshold.valueChanged.connect(self._changed)
-        form.addRow("Transparent below", self.threshold)
+        form.addRow("Cutoff", self.threshold)
+        self.threshold.setToolTip("Make normalized values below this cutoff transparent.")
         self.shade = QtWidgets.QCheckBox("Volume shading")
         self.shade.toggled.connect(self._changed)
         form.addRow(self.shade)
@@ -61,7 +66,6 @@ class ContentRenderControls(QtWidgets.QGroupBox):
         self._loading = True
         self.setVisible(obj is not None)
         if obj is not None:
-            self.setTitle("Selected 3D Volume")
             self.mode.setCurrentIndex(max(0, self.mode.findData(settings["mode"])))
             if self.cmap.findText(obj.cmap) < 0:
                 self.cmap.addItem(obj.cmap)

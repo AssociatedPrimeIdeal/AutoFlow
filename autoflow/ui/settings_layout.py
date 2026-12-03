@@ -11,8 +11,7 @@ def compact_action_sections(action, sections):
                                'anchor', 'direction', 'spacing_mode', 'spacing_ratio',
                                'cross_section_distance', 'anchor_offset_mm', 'start_distance', 'end_distance'},
         StepId.COMPUTE_DERIVED_METRICS: {'selected_families', 'pressure_method'},
-        StepId.COMPUTE_PWV: {'groups', 'plane_interval_mm', 'start_distance', 'end_distance',
-                            'waveform_key', 'transit_time_method', 'foot_method'},
+        StepId.COMPUTE_PWV: {'groups', 'plane_interval_mm', 'transit_time_method'},
         StepId.PLANE_STREAMLINES: {'pathline_seed_region', 'pathline_grid_spacing_mm',
                                   'pathline_max_seeds', 'pathline_seed_ratio', 'pathline_seed_info'},
     }
@@ -25,6 +24,6 @@ def compact_action_sections(action, sections):
         remaining = [field for field in fields if field.key.rsplit('.', 1)[-1] not in keys]
         if remaining:
             advanced.append((title, remaining))
-    if action in {StepId.COMPUTE_DERIVED_METRICS, StepId.PLANE_STREAMLINES}:
+    if action in {StepId.COMPUTE_DERIVED_METRICS, StepId.PLANE_STREAMLINES, StepId.COMPUTE_PWV}:
         return [('Basic', basic)] + [('Advanced::' + title, fields) for title, fields in advanced]
     return [('Basic', basic), ('Advanced', [field for _, fields in advanced for field in fields])]

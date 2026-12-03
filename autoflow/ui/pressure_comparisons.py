@@ -16,6 +16,12 @@ from .analysis_plotting import analysis_palette, style_analysis_figure
 PA_PER_MMHG = 133.322387415
 PAIR_METHODS = {'field': 'Reconstructed pressure field', 'advective': 'Advective pressure difference',
                 'bernoulli': 'Modified Bernoulli', 'virtual_work': 'Local virtual work (experimental)'}
+PAIR_METHOD_HELP = {
+    'field': 'Compares the reconstructed pressure across both cuts using a shared pressure reference.',
+    'advective': 'Estimates the advective component and assumes comparable flow through both cuts.',
+    'bernoulli': 'Uses peak velocities normal to the upstream and jet-throat cuts.',
+    'virtual_work': 'Experimental estimate from velocity in the connected vessel segment between both cuts.',
+}
 
 
 def calculate_pressure_comparison(payload):
@@ -111,9 +117,10 @@ class PressureComparisonMixin:
         name = planes[index].display_name if 0 <= index < len(planes) else ""
         return name or f"Plane {index}"
 
-    def _pressure_method_label(self, method):
+    def _pressure_method_label(self, method, reconstruction=None):
         if method == 'field':
-            return f'Reconstructed field ({self.workspace.derived_params.pressure_method.upper()})'
+            name = reconstruction or self.workspace.derived_params.pressure_method
+            return f'Reconstructed field ({name.upper()})'
         return PAIR_METHODS[method]
 
     def _pressure_parameter_receipt(self, method='field'):
@@ -290,6 +297,7 @@ class PressureComparisonMixin:
         selector.blockSignals(True)
         selector.setItemText(0, self._pressure_method_label('field'))
         selector.setCurrentIndex(selector.findData(method))
+        selector.setToolTip(PAIR_METHOD_HELP.get(method, ''))
         selector.setEnabled(bool(target))
         selector.blockSignals(False)
         record = groups.get(target)
@@ -360,54 +368,68 @@ class PressureComparisonMixin:
         if result is None or state.startswith(('Stale:', 'Updating', 'Plane calculation failed')):
             message = state or getattr(self, '_pressure_pending_reason', '') or 'Select two planes, then right-click in Browser → Calculate Pressure Difference.'
             self.label_pwv_status.setText(message)
-            self._clear_pwv_axes(message, title='Plane Pressure Difference')
+            self._clear_pwv_axes('', title='')
             return
         from .app import _flowrate_display_curve
-        values = np.asarray(result['pressure_difference_Pa_t'], dtype=float)
+        values_pa = np.asarray(result['pressure_difference_Pa_t'], dtype=float)
+        values = values_pa / PA_PER_MMHG
         current = int(np.clip(self.workspace.current_t, 0, max(0, values.size - 1)))
-        first, last = result['indices']
-        title = ' − '.join(self._pressure_plane_name(i) for i in (first, last))
         if np.any(np.isfinite(values)):
             self.fig_pwv.clear()
             axes = self.fig_pwv.add_subplot(111)
             colors = analysis_palette(self)
             x, y = _flowrate_display_curve(values, order=self._flowrate_spline_order())
-            axes.plot(x, y, color=colors['curve'])
-            axes.plot(np.arange(values.size), values, color=colors['curve'], marker='o', linestyle='none', markersize=3)
+            axes.plot(x + 1, y, color=colors['curve'])
+            axes.plot(np.arange(1, values.size + 1), values, color=colors['curve'],
+                      marker='o', linestyle='none', markersize=3)
             axes.axhline(0, color=colors['spine'], linewidth=.7)
-            axes.axvline(current, color=colors['cursor'], linestyle='--', linewidth=.8)
-            axes.set(title=title.replace(' − ', ' minus '), xlabel='Cardiac phase', ylabel='Pressure difference (Pa)')
-            secondary = axes.secondary_yaxis('right', functions=(lambda pa: pa / PA_PER_MMHG, lambda mmhg: mmhg * PA_PER_MMHG))
-            secondary.set_ylabel('mmHg', color=colors['detail_label'])
-            secondary.tick_params(colors=colors['detail_label'])
+            axes.axvline(current + 1, color=colors['cursor'], linestyle='--', linewidth=.8)
+            axes.set(xlabel='Cardiac phase', ylabel='Pressure difference (mmHg)')
             style_analysis_figure(self)
             self.canvas_pwv.draw_idle()
         else:
-            reasons = list(dict.fromkeys(reason for reason in result['reason_t'] if reason))
-            self._clear_pwv_axes('\n'.join(reasons) or 'No valid pressure samples.', title=title)
+            self._clear_pwv_axes('', title='')
+
         def number(value):
             return '—' if value is None or not np.isfinite(value) else f'{float(value):.4g}'
+
+        def mmhg(value):
+            return number(value / PA_PER_MMHG) if value is not None else '—'
+
         def both(value):
-            return '—' if value is None or not np.isfinite(value) else f'{number(value)} Pa / {number(value / PA_PER_MMHG)} mmHg'
-        notes = f"{int(np.count_nonzero(result['valid_t']))}/{values.size} phases available"
-        method = result.get('method', 'field')
-        if method == 'advective':
-            notes += '\nAdvective component only; assumes comparable flow through both cuts.'
-        elif method == 'bernoulli':
-            notes += '\nUses peak normal speeds at the upstream and jet-throat cuts.'
-        elif method == 'virtual_work':
-            notes += '\nExperimental strong-form virtual work on the connected velocity grid.'
-        distance = result.get('centerline_distance_mm')
-        if distance is not None:
-            notes += f'\nCentreline distance: {number(distance)} mm (phase {result["distance_phase"]})'
-        elif result.get('distance_reason'):
-            notes += '\nCentreline distance unavailable: ' + result['distance_reason']
-        if values.size and result['reason_t'][current]:
-            notes += '\n' + result['reason_t'][current]
+            return '—' if value is None or not np.isfinite(value) else f'{number(value)} Pa / {mmhg(value)} mmHg'
+
+        notes = []
+        available = int(np.count_nonzero(result['valid_t']))
+        if available < values.size:
+            notes.append(f'{available}/{values.size} valid phases')
+        if not available:
+            reasons = list(dict.fromkeys(reason for reason in result['reason_t'] if reason))
+            notes.extend(reasons or ['No valid pressure samples.'])
+        elif result['reason_t'][current]:
+            notes.append(result['reason_t'][current])
         if state:
-            notes += '\n' + state
-        value = values[current] if values.size else None
-        self.label_pwv_status.set_measurement(title, f'Phase {current}', number(value),
-            f'Pa / {number(value / PA_PER_MMHG) if value is not None else "—"} mmHg',
-            [('Cycle mean', both(result['mean_Pa'])), ('Peak |Δp|', both(result['peak_abs_Pa']))],
-            notes=notes, plain_text=f'{title}\nPhase {current}: {both(value)}\nCycle mean: {both(result["mean_Pa"])}\nPeak |Δp|: {both(result["peak_abs_Pa"])}\n{notes}')
+            notes.append(state)
+
+        distance = result.get('centerline_distance_mm')
+        distance_details = ''
+        if distance is not None:
+            phase = result.get('distance_phase')
+            distance_details = f'Centreline distance: {number(distance)} mm'
+            if phase is not None:
+                distance_details += f' (phase {phase + 1})'
+        elif result.get('distance_reason'):
+            distance_details = 'Centreline distance unavailable: ' + result['distance_reason']
+
+        first, last = result['indices']
+        pair = ' − '.join(self._pressure_plane_name(i) for i in (first, last))
+        phase_label = f'Phase {current + 1}/{values.size}' if values.size else ''
+        value_pa = values_pa[current] if values.size else None
+        statistics = [('Cycle mean', result['mean_Pa']), ('Peak |Δp|', result['peak_abs_Pa'])]
+        method = self._pressure_method_label(result.get('method', 'field'), result.get('reconstruction_method'))
+        report = [pair, f'Method: {method}',
+                  f'{phase_label}: {both(value_pa)}' if phase_label else '',
+                  *(f'{name}: {both(value)}' for name, value in statistics), *notes, distance_details]
+        self.label_pwv_status.set_measurement('', '', mmhg(value_pa), 'mmHg',
+            [(name, mmhg(value)) for name, value in statistics], notes='\n'.join(notes),
+            plain_text='\n'.join(line for line in report if line), details=distance_details)

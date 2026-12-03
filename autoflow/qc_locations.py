@@ -15,11 +15,10 @@ def qc_status(check):
     return status
 
 
-def _issue(check, ws, kind="global", plane_ids=(), path_ids=(), *, observed=None, unit=None, validity=None):
+def _issue(check, signature, kind="global", plane_ids=(), path_ids=(), *, observed=None, unit=None, validity=None):
     scope = {"scope_kind": kind, "plane_ids": list(plane_ids), "path_ids": list(path_ids),
              "label_ids": [], "phase_scope": "whole_cycle", "location_method": {
                  "plane": "plane_center", "path": "path_representative", "fork": "fork_node", "global": "none"}[kind]}
-    signature = workspace_signature(ws)
     identity = (check["id"], scope, signature)
     check.update(scope, rule_id=check["id"].split(":")[0], rule_version=2,
                  issue_id=hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20],
@@ -29,10 +28,11 @@ def _issue(check, ws, kind="global", plane_ids=(), path_ids=(), *, observed=None
     return check
 
 
-def annotate_checks(ws, checks):
+def annotate_checks(ws, checks, signature=None):
     """Add actionable children while retaining existing summary check IDs."""
+    signature = signature or workspace_signature(ws)
     for check in checks:
-        _issue(check, ws)
+        _issue(check, signature)
         details = []
         if check["id"] in {"planes.geometry", "hemodynamics.plane_metrics"}:
             paths = ws.centerline_paths_smooth or ws.centerline_paths
@@ -69,7 +69,7 @@ def annotate_checks(ws, checks):
                     child = {"id": check["id"]+":"+plane.plane_id, "stage": check["stage"], "title": f"Plane {index}",
                              "status": status, "summary": text, "threshold": check.get("threshold"),
                              "action": check.get("action") or "Recalculate this plane after reviewing its ROI.", "required": True}
-                    details.append(_issue(child, ws, "plane", [plane.plane_id],
+                    details.append(_issue(child, signature, "plane", [plane.plane_id],
                                           [plane.path_index] if plane.path_index >= 0 else [], observed=value, unit=unit,
                                           validity="stale" if state == "stale" else "current"))
         elif check["id"].startswith("centerline.flow_guard:"):
@@ -81,7 +81,7 @@ def annotate_checks(ws, checks):
             for child in check.get("details", []):
                 cycle = child.get("value", {})
                 paths = list(cycle.get("path_indices", []))
-                _issue(child, ws, "path", [p.plane_id for p in ws.planes if p.path_index in paths],
+                _issue(child, signature, "path", [p.plane_id for p in ws.planes if p.path_index in paths],
                        paths, observed=cycle, unit="mm")
                 child.update(label_ids=list(cycle.get("label_ids", [])), phase_scope="static_geometry",
                              location_method="graph_cycle_center", cycle_id=cycle.get("cycle_id"),
@@ -96,7 +96,7 @@ def annotate_checks(ws, checks):
                 child = dict(check, id=f"{check['id']}:path:{path_id}", title=f"Path {path_id} · whole cycle",
                              summary=f"Path-level internal consistency {float(value):.3f}.",
                              status="fail" if value < .6 else "warn")
-                details.append(_issue(child, ws, "path", [p.plane_id for p in ws.planes if p.path_index == path_id],
+                details.append(_issue(child, signature, "path", [p.plane_id for p in ws.planes if p.path_index == path_id],
                                       [path_id], observed=float(value), unit="ratio"))
             for fork_id, value in (check.get("value", {}).get("fork_ic", {}) or {}).items():
                 if value is None or not np.isfinite(value) or float(value) >= .8:
@@ -108,7 +108,7 @@ def annotate_checks(ws, checks):
                 paths = [int(i) for i in fork.get("left", [])+fork.get("right", [])]
                 child = dict(check, id=f"{check['id']}:fork:{fork_id}", title=f"Fork {fork_id} · whole cycle",
                              summary=f"Fork-level conservation consistency {float(value):.3f}.", status="fail" if value < .6 else "warn")
-                child = _issue(child, ws, "fork", [p.plane_id for p in ws.planes if p.path_index in paths], paths,
+                child = _issue(child, signature, "fork", [p.plane_id for p in ws.planes if p.path_index in paths], paths,
                                observed=float(value), unit="ratio")
                 child.update(fork_id=fork_id, node_id=int(fork.get("node", -1)))
                 details.append(child)
@@ -122,7 +122,7 @@ def annotate_checks(ws, checks):
                     detail.setdefault("title", detail["id"])
                     detail.setdefault("summary", "")
                     detail.setdefault("status", "not_run")
-                    _issue(detail, ws)
+                    _issue(detail, signature)
                 legacy_details(detail)
         legacy_details(check)
         if check["id"] == "hemodynamics.plane_metrics":

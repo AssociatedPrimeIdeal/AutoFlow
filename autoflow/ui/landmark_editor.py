@@ -5,7 +5,7 @@ import copy
 
 from PySide6 import QtCore, QtWidgets
 
-from ..plane_rules import PCA_CONNECTION_ANCHORS, normalize_label_plane_rules, supports_connection_flow_fallback
+from ..plane_rules import PCA_CONNECTION_ANCHORS, normalize_label_plane_rules, placement_count, supports_connection_flow_fallback
 
 
 ANCHORS = (
@@ -52,7 +52,8 @@ def placement_summary(rule):
             title += f" L{spec.get('level', 1)}"
         if spec["anchor"] in {"label_level", "label_terminal", "label_trunk", "label_reference", "label_branch", "label_reference_branch", "mca_ica_exit", "flow_inlet_branch", "flow_outlet_branch", "portal_branch"}:
             title += "; " + dict((value, label) for label, value in PATH_CHOICES)[spec.get("path_selection", "unique")]
-        position = ("before flow-oriented end " + f"{spec.get('offset_mm',5):g} mm" if spec["position"]=="before_end" else
+        position = (f"{spec['count']} planes every {spec['spacing_mm']:g} mm" if spec["position"] == "fixed_spacing" else
+                    "before flow-oriented end " + f"{spec.get('offset_mm',5):g} mm" if spec["position"]=="before_end" else
                     "after flow-oriented start " + f"{spec.get('offset_mm',5):g} mm" if spec["position"]=="after_start" else
                     "inside label +" + f"{spec.get('offset_mm', 5):g} mm" if spec["position"] == "near" else
                     "Random " + "–".join(f"{100 * float(x):.6g}%" for x in spec.get("fraction_range", [.1,.9]))
@@ -90,7 +91,7 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
         self.rule = None
         self.allow_fallback = False
         self.setWindowTitle(self.name + " — landmark placement plan")
-        self.resize(1320, 740)
+        self.resize(850, 495)
         layout = QtWidgets.QVBoxLayout(self)
         self.enabled = QtWidgets.QCheckBox("Enable measurements for " + self.name)
         self.enabled.setObjectName("landmark_enabled")
@@ -99,9 +100,9 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
         self.enabled.setToolTip("Each row defines a connection or path property and positions inside the target label. "
             "The pulmonary and portal defaults can use a label flow endpoint when a connection is missing. "
             "Missing placements and rejected sections retain per-label reasons.")
-        self.table = QtWidgets.QTableWidget(0, 11)
+        self.table = QtWidgets.QTableWidget(0, 12)
         self.table.setObjectName("landmark_placements")
-        self.table.setHorizontalHeaderLabels(["Starting anchor", "Label level", "Path selection", "Position method", "Offset (mm)", "Positions / range (%)", "No connection", "Level condition", "Scope", "Flow endpoint", "Connection fallback"])
+        self.table.setHorizontalHeaderLabels(["Anchor", "Level", "Paths", "Position", "Distance (mm)", "Position (%)", "No connection", "Level condition", "Scope", "Endpoint", "Fallback", "Planes"])
         for column, explanation in enumerate((
                 "Anatomical connection or path property used to locate this measurement.",
                 "Label-local level of the selected path.", "Which paths at that level receive measurements.",
@@ -113,8 +114,14 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
             self.table.horizontalHeaderItem(column).setToolTip(explanation)
         self.table.setColumnHidden(6, True)
         self.table.setColumnHidden(7, True)
-        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(5, QtWidgets.QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Interactive)
+        for column, width in enumerate((188, 66, 190, 205, 92, 96, 125, 135, 112, 155, 170, 66)):
+            self.table.setColumnWidth(column, width)
+        self.table.horizontalHeader().moveSection(11, 4)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setHorizontalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+        self.table.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+        self.table.setMinimumHeight(128)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         layout.addWidget(self.table, 1)
         actions = QtWidgets.QHBoxLayout()
@@ -128,13 +135,14 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
         actions.addWidget(add)
         actions.addWidget(remove)
         actions.addStretch()
-        self.count_label = QtWidgets.QLabel()
-        actions.addWidget(self.count_label)
         layout.addLayout(actions)
-        self.preview = QtWidgets.QLabel()
-        self.preview.setWordWrap(True)
-        self.preview.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-        layout.addWidget(self.preview)
+        self.advanced_toggle = QtWidgets.QToolButton()
+        self.advanced_toggle.setText("Advanced")
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setArrowType(QtCore.Qt.RightArrow)
+        self.advanced_toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self.advanced_toggle.toggled.connect(self.refresh)
+        layout.addWidget(self.advanced_toggle)
         advanced = QtWidgets.QGroupBox("Filters and smoothing")
         advanced.setToolTip("Inherit shared settings unless explicitly overridden for this label.")
         form = QtWidgets.QFormLayout(advanced)
@@ -179,7 +187,14 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
             control.setObjectName("landmark_" + key)
             self.overrides[key] = control
             form.addRow(title, control)
-        layout.addWidget(advanced)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setWidget(advanced)
+        scroll.setMaximumHeight(215)
+        scroll.hide()
+        self.advanced_toggle.toggled.connect(scroll.setVisible)
+        layout.addWidget(scroll)
         self.error = QtWidgets.QLabel()
         self.error.setWordWrap(True)
         self.error.setStyleSheet("color: #b42318")
@@ -211,7 +226,6 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
             anchor.addItem(title, value)
         anchor.setCurrentIndex(anchor.findData(spec["anchor"]))
         anchor.setProperty("reference_labels", spec.get("reference_labels"))
-        anchor.setMinimumWidth(220)
         level = QtWidgets.QSpinBox()
         level.setRange(1, 10000)
         level.setValue(spec.get("level", 1))
@@ -221,6 +235,7 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
         paths.setCurrentIndex(paths.findData(spec.get("path_selection", "unique")))
         position = QtWidgets.QComboBox()
         position.addItem("Offset inside label", "near")
+        position.addItem("Fixed spacing", "fixed_spacing")
         position.addItem("Fractions of label interval", "fractions")
         position.addItem("Random within selected branch", "random")
         position.addItem("Random from flow-oriented start", "flow_start_random")
@@ -234,13 +249,24 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
         offset = QtWidgets.QDoubleSpinBox()
         offset.setDecimals(3)
         offset.setRange(0, 10000)
-        offset.setValue(spec.get("offset_mm", 5.))
+        offset.setValue(spec.get("spacing_mm", spec.get("offset_mm", 5.)))
+        offset.setToolTip("Millimetres between sections in Fixed spacing, or a single offset for an offset method.")
+        quantity = QtWidgets.QSpinBox()
+        quantity.setRange(1, 100000)
+        quantity.setValue(spec.get("count", 2))
+        quantity.setToolTip("Number of evenly spaced planes. The first plane is one spacing from the anchor.")
+        self.table.setCellWidget(row, 11, quantity)
         source_positions = spec.get("fraction_range", [.1,.9]) if spec["position"] == "random" else spec.get("fractions", [.5])
         fractions = QtWidgets.QLineEdit(", ".join(f"{100 * float(x):.15g}" for x in source_positions))
         fractions.setToolTip("Fixed percentages such as 20, 50, 80. Random takes two bounds such as 10, 90 and draws a fresh position on every generation.")
         fractions.setProperty("source_text", fractions.text())
         fractions.setProperty("source_fractions", list(source_positions))
         for column, control in enumerate((anchor, level, paths, position, offset, fractions)):
+            if isinstance(control, QtWidgets.QComboBox):
+                control.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+                control.setMinimumContentsLength(6)
+                control.setToolTip(control.currentText())
+                control.currentTextChanged.connect(control.setToolTip)
             self.table.setCellWidget(row, column, control)
             signal = (control.currentIndexChanged if isinstance(control, QtWidgets.QComboBox) else
                       control.textChanged if isinstance(control, QtWidgets.QLineEdit) else control.valueChanged)
@@ -288,7 +314,7 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
 
     def edit_fallback(self, button):
         spec = button.property("fallback_spec") or {"anchor":"label_longest", "position":"fractions", "fractions":[.5]}
-        count = len(spec["fractions"]) if spec["position"] == "fractions" else 1
+        count = placement_count(spec)
         dialog = LandmarkPlanDialog(self.name + " fallback", {"plane_mode":"landmark", "plane_count":count,
                                     "placements":[spec]}, self, allow_fallback=False)
         try:
@@ -365,7 +391,9 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
             if False and spec["anchor"] == "label_level" and condition.property("connected_labels"):
                 spec["when_connected_to"] = list(condition.property("connected_labels"))
                 spec["otherwise_level"] = int(condition.property("otherwise_level"))
-            if spec["position"] in {"near","before_end","after_start"}:
+            if spec["position"] == "fixed_spacing":
+                spec.update(spacing_mm=offset.value(), count=self.table.cellWidget(row, 11).value())
+            elif spec["position"] in {"near","before_end","after_start"}:
                 spec["offset_mm"] = offset.value()
             else:
                 text = fractions.text().strip()
@@ -389,6 +417,9 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
         return placements
 
     def refresh(self, *_args):
+        advanced = self.advanced_toggle.isChecked()
+        self.advanced_toggle.setArrowType(QtCore.Qt.DownArrow if advanced else QtCore.Qt.RightArrow)
+        relevant_columns = set()
         for row in range(self.table.rowCount()):
             anchor, level, paths, position, offset, fractions = [self.table.cellWidget(row, i) for i in range(6)]
             if fractions is None:
@@ -403,23 +434,21 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
             if fallback is not None:
                 fallback.setEnabled(self.allow_fallback and anchor.currentData() == "label_connections")
             if condition is not None:
-                condition.setEnabled(anchor.currentData() == "label_level")
+                condition.setEnabled(False)
             inlet, fallback_combo = self.table.cellWidget(row, 9), self.table.cellWidget(row, 10)
             if inlet is not None: inlet.setEnabled(anchor.currentData() in {'flow_inlet_branch', 'flow_outlet_branch'})
             if fallback_combo is not None:
                 fallback_combo.setEnabled(supports_connection_flow_fallback(self.name, anchor.currentData()))
-            offset.setEnabled(position.currentData() in {"near","before_end","after_start"})
-            fractions.setEnabled(position.currentData() in {"fractions", "random", "flow_start_fractions", "flow_end_fractions"})
-        try:
-            placements = self.placements()
-            count = sum(len(spec["fractions"]) if spec["position"] == "fractions" else 1 for spec in placements)
-            self.count_label.setText(f"Declared positions: {count}")
-            self.preview.setText(placement_summary({
-                "plane_mode": "landmark", "plane_count": count if self.enabled.isChecked() else 0,
-                "placements": placements, "when_labels_present": self.original.get("when_labels_present"),
-            }))
-        except (TypeError, ValueError):
-            self.count_label.setText("Invalid percentages")
+            fixed = position.currentData() == "fixed_spacing"
+            self.table.cellWidget(row, 11).setEnabled(fixed)
+            offset.setEnabled(fixed or position.currentData() in {"near", "before_end", "after_start"})
+            fractions.setEnabled(not offset.isEnabled())
+            for column in (1, 2, 4, 5, 6, 7, 8, 9, 10, 11):
+                control = self.table.cellWidget(row, column)
+                if control is not None and control.isEnabled():
+                    relevant_columns.add(column)
+        for column in (1, 2, 4, 5, 6, 7, 8, 9, 10, 11):
+            self.table.setColumnHidden(column, column not in relevant_columns or (6 <= column <= 10 and not advanced))
 
     def accept(self):
         try:
@@ -427,8 +456,7 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
             rule.pop("main_path", None)
             rule["plane_mode"] = "landmark"
             rule["placements"] = self.placements()
-            rule["plane_count"] = (sum(len(spec["fractions"]) if spec["position"] == "fractions" else 1
-                                       for spec in rule["placements"]) if self.enabled.isChecked() else 0)
+            rule["plane_count"] = (sum(placement_count(spec) for spec in rule["placements"]) if self.enabled.isChecked() else 0)
             for key, control in self.overrides.items():
                 rule[key] = (control.currentData() if isinstance(control, QtWidgets.QComboBox) else
                              None if control.value() == control.minimum() else control.value())

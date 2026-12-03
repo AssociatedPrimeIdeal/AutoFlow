@@ -47,6 +47,17 @@ def readable_color(value, widget=None):
     return color
 
 
+def interface_accent(kind, widget=None):
+    dark = theme_colors(widget) is THEMES["dark"]
+    dark_color, light_color = {
+        "geometry": ("#8dbbfa", "#245b9d"),
+        "edit": ("#c8a9ef", "#684998"),
+        "measure": ("#77d6c0", "#106a5b"),
+        "review": ("#edc480", "#86530b"),
+    }[kind]
+    return dark_color if dark else light_color
+
+
 def workflow_status_colors(state, widget=None):
     if theme_colors(widget) is THEMES["dark"]:
         return {
@@ -272,6 +283,15 @@ QPushButton:disabled {
     border-color: @border;
     color: @disabled_text;
 }
+QToolButton[role="stageAction"] {
+    background: @control;
+    border: 1px solid @border;
+    border-radius: 6px;
+    padding: 3px 8px;
+    min-height: 26px;
+}
+QToolButton[role="stageAction"]:hover { background: @hover; border-color: @border_hover; }
+
 QPushButton[role="primary"], QToolButton[role="primary"] {
     background: @accent;
     border-color: @accent;
@@ -526,7 +546,53 @@ def apply_application_theme(app, theme="dark"):
     app.setStyleSheet(stylesheet)
 
 
-def standard_icon(widget, icon_name):
+def interface_icon(symbol, color):
+    pixmap = QtGui.QPixmap(32, 32)
+    pixmap.fill(QtCore.Qt.transparent)
+    painter = QtGui.QPainter(pixmap)
+    painter.scale(2, 2)
+    painter.setRenderHint(QtGui.QPainter.Antialiasing)
+    painter.setPen(QtGui.QPen(QtGui.QColor(color), 1.25, QtCore.Qt.SolidLine,
+                              QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+
+    def line(*points):
+        painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(*point) for point in points]))
+
+    if symbol in {"skeleton", "graph"}:
+        line((3, 12), (7, 8), (12, 3))
+        nodes = [(3, 12), (7, 8), (12, 3)]
+        if symbol == "graph":
+            line((7, 8), (12, 11))
+            nodes.append((12, 11))
+        for x, y in nodes:
+            painter.drawEllipse(QtCore.QPointF(x, y), 1.4, 1.4)
+    elif symbol == "planes":
+        line((2, 7), (8, 3), (14, 7), (8, 11), (2, 7))
+        line((2, 10), (8, 14), (14, 10))
+    elif symbol == "metrics":
+        line((2, 2), (2, 13), (14, 13))
+        painter.drawLine(5, 11, 5, 7)
+        painter.drawLine(8, 11, 8, 4)
+        painter.drawLine(11, 11, 11, 6)
+    elif symbol == "wave":
+        line((2, 9), (5, 9), (7, 4), (9, 12), (11, 7), (14, 7))
+    elif symbol == "document":
+        line((4, 2), (9, 2), (12, 5), (12, 14), (4, 14), (4, 2))
+        line((9, 2), (9, 5), (12, 5))
+        painter.drawLine(6, 8, 10, 8)
+        painter.drawLine(6, 11, 10, 11)
+    elif symbol == "video":
+        painter.drawRoundedRect(QtCore.QRectF(1.5, 3, 13, 10), 1.5, 1.5)
+        line((6, 5.5), (10, 8), (6, 10.5), (6, 5.5))
+    elif symbol == "orbit":
+        painter.drawArc(QtCore.QRectF(2, 2, 12, 12), 20 * 16, 290 * 16)
+        line((12, 2), (13.7, 6), (9.7, 5))
+    painter.end()
+    pixmap.setDevicePixelRatio(2)
+    return QtGui.QIcon(pixmap)
+
+
+def standard_icon(widget, icon_name, *, color=None):
     icon_id = getattr(QtWidgets.QStyle, str(icon_name), None)
     if icon_id is None:
         return QtGui.QIcon()
@@ -540,13 +606,13 @@ def standard_icon(widget, icon_name):
             QtCore.Qt.KeepAspectRatio,
             QtCore.Qt.SmoothTransformation,
         )
-    if str(icon_name).startswith(("SP_Media", "SP_Arrow", "SP_Browser")):
+    if color or str(icon_name).startswith(("SP_Media", "SP_Arrow", "SP_Browser")):
         tinted = QtGui.QPixmap(pixmap.size())
         tinted.fill(QtCore.Qt.transparent)
         painter = QtGui.QPainter(tinted)
         painter.drawPixmap(0, 0, pixmap)
         painter.setCompositionMode(QtGui.QPainter.CompositionMode_SourceIn)
-        painter.fillRect(tinted.rect(), widget.palette().color(QtGui.QPalette.ButtonText))
+        painter.fillRect(tinted.rect(), QtGui.QColor(color) if color else widget.palette().color(QtGui.QPalette.ButtonText))
         painter.end()
         pixmap = tinted
     pixmap.setDevicePixelRatio(1.0)

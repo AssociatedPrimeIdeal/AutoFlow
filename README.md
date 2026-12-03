@@ -52,7 +52,10 @@ For fresh complex-H5 joint segmentation and background correction, the default i
 
 In the GUI, choose **Open case** to load H5 or DICOM and use **Review & Export → View QC Report** to generate and open the full HTML report. Existing H5 masks open in Labeler at their native
 resolution. **File > Load DICOM** previews the acquisition headers before a new
-conversion or reopens an existing conversion for the same source folder.
+conversion or reopens a calibrated conversion for the same source folder. When
+reopening an older AutoFlow DICOM conversion through this action, the original
+DICOM headers supply the patient coordinates for a sibling `.geometry-v2.h5`.
+The old H5 and its annotations remain available.
 After loading H5 or DICOM, choose **Input & QC → Import Segmentation…** to
 load an external 3D or 4D mask. Use **Prepare Case**, **Build Centerlines & Planes**,
 and **Calculate Metrics** to run the missing or outdated steps in each stage. **Prepare Case** reuses valid segmentation and background correction. Single-step tools and settings are under **Actions**.

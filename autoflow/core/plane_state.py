@@ -65,7 +65,7 @@ def workspace_signature(ws, include_analysis=True):
     payload = (QUANTITATIVE_POLICY, id(ws), int(getattr(ws, "analysis_revision", 0)) if include_analysis else None,
                int(ws.input_state.metadata.get("metric_parameter_revision", 0)),
                tuple((plane_signature(p), metric_validity(p)) for p in ws.planes) if include_analysis else None,
-               int(ws.segmentation.revision), float(ws.rr),
+               int(ws.segmentation.revision), int(ws.input_state.metadata.get("velocity_revision", 0)), float(ws.rr),
                token(ws.flow_raw), token(ws.segmask_binary), token(ws.segmask_labels),
                noise, token(ws.mag_raw) if noise is not None else None,
                tuple(np.asarray(ws.venc).reshape(-1)) if noise is not None else None,
@@ -121,9 +121,11 @@ def selected_metric(ws, index, current_only=True):
         legacy = ws.derived.plane_metrics[int(index)]
         if not legacy.get("plane_id"):
             value = legacy
-    if value and value.get("rr_ms") is not None and not np.isclose(float(value["rr_ms"]), float(ws.rr), rtol=0, atol=1e-9):
+    if value and value.get("velocity_revision") is not None and int(value["velocity_revision"]) != int(ws.input_state.metadata.get("velocity_revision", 0)):
+        value = dict(value, validity="stale", stale_reason="Working velocity changed")
+    if value and value.get("validity") != "stale" and value.get("rr_ms") is not None and not np.isclose(float(value["rr_ms"]), float(ws.rr), rtol=0, atol=1e-9):
         value = dict(value, validity="stale", stale_reason="Cardiac-cycle timing changed")
-    if value:
+    if value and value.get("validity") != "stale":
         from ..algorithms.noise_removal import measurement_noise_parameters, applied_measurement_noise_parameters
         applied = value.get("measurement_noise", {})
         previous = applied_measurement_noise_parameters(applied)

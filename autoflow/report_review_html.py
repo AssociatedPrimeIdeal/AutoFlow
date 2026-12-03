@@ -159,9 +159,10 @@ def _plane(plane, metric_keys):
     name = plane["name"] or label_name
     return {"id": plane["id"], "index": plane["index"], "name": name,
             "p": plane["center"], "normal": plane["normal"], "pathId": plane["pathId"],
-            "series": [series.get(key, []) for key in metric_keys], "slices": slices,
+            "series": [series.get(key) or [] for key in metric_keys], "slices": slices,
             "summary": [plane["summary"]["cycleVolume"], metric.get("netflow_forward_mL_beat"),
                         metric.get("netflow_reverse_mL_beat")],
+            "wssWallCounts": metric.get("wss_wall_valid_sample_count_t") or [],
             "signedCycleVolume": plane["summary"]["cycleVolumeSigned"],
             "validity": plane["stateLabel"], "placement": plane["placement"]}
 
@@ -182,6 +183,7 @@ def render_review_document(snapshot, model, sections, evidence):
             plane["slices"] = []
             plane["p"] = plane["normal"] = None
         if not {"metrics", "curves"} & sections:
+            plane["wssWallCounts"] = []
             plane["series"] = [[] for _ in metrics]
             plane["summary"] = []
     assets = snapshot.get("review_assets", {}) if spatial_on else {}

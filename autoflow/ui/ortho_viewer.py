@@ -30,6 +30,30 @@ from ..algorithms.flow_display import clip_flow_lines
 from .viewer_display import OrthoDisplayMixin
 
 
+class ContourPhaseScope(QtWidgets.QWidget):
+    """Two mutually exclusive choices with one signal for a change of scope."""
+    toggled = QtCore.Signal(bool)
+
+    def __init__(self):
+        super().__init__()
+        row = QtWidgets.QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        group = QtWidgets.QButtonGroup(self)
+        self.current = QtWidgets.QRadioButton("Current phase")
+        self.all = QtWidgets.QRadioButton("All phases")
+        for button in (self.current, self.all):
+            row.addWidget(button)
+            group.addButton(button)
+        self.all.toggled.connect(self.toggled)
+        self.current.setChecked(True)
+
+    def setChecked(self, all_phases):
+        (self.all if all_phases else self.current).setChecked(True)
+
+    def isChecked(self):
+        return self.all.isChecked()
+
+
 class ReorderableSliceContainer(QtWidgets.QWidget):
     """Host orthogonal slices in an overview stack or plane review grid."""
 
@@ -329,12 +353,12 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             "Freehand: drag. Spline and Livewire: click to set anchors, then click the first anchor to close."
         )
         self.combo_contour_tool.currentIndexChanged.connect(self._contour_tool_changed)
-        self.check_roi_all_frames = QtWidgets.QCheckBox("All phases")
+        self.check_roi_all_frames = ContourPhaseScope()
         self.check_roi_all_frames.setChecked(True)
         self.check_roi_all_frames.setToolTip(
-            "Off: edit the current phase; later missing phases may reuse this contour. "
-            "On: copy the same plane-local contour to every phase of this plane. "
-            "Done fixes the selected scope."
+            "Current phase edits this phase. Missing phases may reuse this contour. "
+            "All phases copies the drawn contour to every phase of this plane. "
+            "Position and orientation apply to the full cycle."
         )
         self.check_roi_all_frames.toggled.connect(self._on_roi_scope_changed)
         self.btn_undo_plane_roi = QtWidgets.QToolButton()
@@ -408,12 +432,26 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         contour_ctrl.setContentsMargins(0, 0, 0, 0)
         contour_ctrl.addWidget(self.btn_undo_plane_roi, 0, 0)
         contour_ctrl.addWidget(self.btn_redo_plane_roi, 0, 1)
-        contour_ctrl.addWidget(self.btn_reset_plane_roi, 0, 2)
-        contour_ctrl.addWidget(self.combo_contour_tool, 1, 0, 1, 2)
-        contour_ctrl.addWidget(self.check_roi_all_frames, 1, 2)
+        self.contour_options = QtWidgets.QToolButton()
+        self.contour_options.setText("Contour tools")
+        self.contour_options.setCheckable(True)
+        self.contour_options.setArrowType(QtCore.Qt.RightArrow)
+        self.contour_options.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        contour_ctrl.addWidget(self.contour_options, 5, 0, 1, 3)
+        options = QtWidgets.QWidget()
+        options_layout = QtWidgets.QGridLayout(options)
+        options_layout.setContentsMargins(0, 0, 0, 0)
+        options_layout.addWidget(self.combo_contour_tool, 0, 0, 1, 2)
+        options_layout.addWidget(self.btn_reset_plane_roi, 1, 0)
+        options_layout.addWidget(self.btn_track_plane_roi, 1, 1)
+        contour_ctrl.addWidget(options, 6, 0, 1, 3)
+        self.contour_options.toggled.connect(options.setVisible)
+        self.contour_options.toggled.connect(lambda on: self.contour_options.setArrowType(
+            QtCore.Qt.DownArrow if on else QtCore.Qt.RightArrow))
+        options.hide()
+        contour_ctrl.addWidget(self.check_roi_all_frames, 4, 0, 1, 3)
         contour_ctrl.addWidget(self.btn_apply_plane_roi, 2, 0, 1, 2)
         contour_ctrl.addWidget(self.btn_cancel_plane_roi, 2, 2)
-        contour_ctrl.addWidget(self.btn_track_plane_roi, 3, 0, 1, 3)
         self.btn_track_plane_roi.hide()
         self.btn_apply_plane_roi.hide()
         self.btn_cancel_plane_roi.hide()
@@ -438,12 +476,13 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         layout.addLayout(slider_layout)
 
         self.label_value = QtWidgets.QLabel("Voxel: -   Value: -")
-        self.label_plane_metric = QtWidgets.QLabel("Plane metrics: -")
+        self.label_plane_metric = QtWidgets.QLabel("Flow —")
         self.label_plane_metric.setTextFormat(QtCore.Qt.PlainText)
-        self.label_value.setWordWrap(True)
-        self.label_plane_metric.setWordWrap(True)
-        layout.addWidget(self.label_value)
-        layout.addWidget(self.label_plane_metric)
+        self.label_value.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        values = QtWidgets.QHBoxLayout()
+        values.addWidget(self.label_value, 1)
+        values.addWidget(self.label_plane_metric)
+        layout.addLayout(values)
         self.slice_views = {name: SliceView(name, self) for name in PLANE_SPECS}
         for view in self.slice_views.values():
             view.set_default_view_fraction(self._slice_default_view_fraction)
@@ -476,6 +515,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self._velocity_colorbar_layout.addWidget(self.colorbar_widget, 0, 0, 1, 2, QtCore.Qt.AlignHCenter)
         layout.addLayout(self._velocity_colorbar_layout)
 
+        self.slice_views["axial"].view_box.contourEditRequested.connect(self._draw_on_selected_plane)
         for view in self.slice_views.values():
             view.view_box.planeTranslationStarted.connect(self.planeTranslationStarted)
             view.view_box.planeTranslationChanged.connect(self.planeTranslationChanged)
@@ -514,7 +554,6 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self._next_shortcut.activated.connect(lambda: self.timeStepRequested.emit(1))
 
     def set_plane_rotation_enabled(self, enabled):
-        self._plane_browse_offsets = dict.fromkeys(self._plane_browse_offsets, 0.0)
         self._plane_rotation_enabled = bool(enabled)
         if not enabled:
             self._plane_gesture_active = False
@@ -1181,6 +1220,16 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             self.btn_edit_contour.blockSignals(False)
         self._sync_velocity_colorbars()
 
+    def _draw_on_selected_plane(self):
+        parent = self.window()
+        if (self._selected_plane_idx is not None and self.btn_edit_contour.isEnabled()
+                and not self._playback_active and abs(self._plane_browse_offsets["axial"]) < 1e-8
+                and getattr(parent, "_edit_mode", None) is None
+                and getattr(parent, "_plane_edit_session", None) is None):
+            if hasattr(parent, "tree_objects") and len(parent.tree_objects.selectedItems()) > 1:
+                return
+            self.btn_edit_contour.setChecked(True)
+
     def _toggle_plane_roi_editor(self, checked):
         parent = self.window()
         if hasattr(parent, '_toggle_plane_contour_tool'):
@@ -1194,8 +1243,10 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             self._stop_plane_roi_editor()
             return
 
-        self._plane_browse_offsets = dict.fromkeys(self._plane_browse_offsets, 0.0)
-        self.refresh(update_plane=False)
+        if abs(self._plane_browse_offsets["axial"]) > 1e-8:
+            self._stop_plane_roi_editor()
+            self._show_contour_message("Return to the selected measurement slice (0 mm) to draw its contour.")
+            return
         plane = self.workspace.planes[int(plane_idx)]
         parent = self.window()
         if getattr(parent, "_plane_edit_session", None):
@@ -1608,7 +1659,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             return
         if self._roi_transaction is not None:
             self.refresh_plane_contours()
-            self.label_plane_metric.setText("Current plane · ROI preview")
+            self.label_plane_metric.setText("ROI preview")
         else:
             self.planeRoiChanged.emit(index)
 
@@ -1667,16 +1718,23 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
             old is new for old, new in zip(previous, planes)
         ):
             return
+        index = self._selected_plane_idx
+        same_cut = (self._plane_roi_workspace is self.workspace and index is not None
+                    and 0 <= index < min(len(previous), len(planes))
+                    and previous[index].plane_id == planes[index].plane_id
+                    and np.array_equal(previous[index].center, planes[index].center)
+                    and np.array_equal(previous[index].normal, planes[index].normal))
         self._stop_plane_roi_editor()
         self._plane_roi_undo.clear()
         self._plane_roi_redo.clear()
         self._plane_roi_workspace = self.workspace
         self._plane_roi_planes = planes
-        self._selected_plane_idx = None
         self._contour_display_override = None
         for key in ("plane_region", "plane_content", "plane_contours"):
             self._cache.pop(key, None)
-        self._slice_keys.clear()
+        if not same_cut:
+            self._selected_plane_idx = None
+            self._slice_keys.clear()
 
     def _snapshot_plane_roi(self, plane):
         return {
@@ -1844,11 +1902,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         else:
             text = "" if available else "Flow unavailable"
         self.label_streamline_status.setText(text)
-        editing = self._roi_transaction is not None
-        self.label_streamline_status.setMinimumHeight(self.label_streamline_status.fontMetrics().height() if editing else 0)
-        self.label_streamline_status.setVisible(editing or bool(text))
-        if hasattr(self, "label_plane_metric"):
-            self.label_plane_metric.setMinimumHeight(2 * self.label_plane_metric.fontMetrics().height() if editing else 0)
+        self.label_streamline_status.setVisible(bool(text))
 
     def _projection_streamline_mesh(self, t):
         from .streamline_jobs import streamline_requests
@@ -2055,10 +2109,8 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self._ensure_plane_edit_reference()
         has_plane = idx is not None and 0 <= int(idx) < len(self.workspace.planes)
         if has_plane and self._unified_plane_session() is None:
-            from ..algorithms.geometry_grid import measurement_segmentation
-            blocker = QtCore.QSignalBlocker(self.check_roi_all_frames)
-            self.check_roi_all_frames.setChecked(measurement_segmentation(self.workspace).binary is None)
-            del blocker
+            with QtCore.QSignalBlocker(self.check_roi_all_frames):
+                self.check_roi_all_frames.setChecked(True)
         self._sync_plane_view_order()
         self.btn_edit_contour.setEnabled(has_plane)
         self.contour_controls.setVisible(has_plane)
@@ -2184,46 +2236,32 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
 
     def _update_plane_metric_label(self):
         ws = self.workspace
-        if self._selected_plane_idx is None or self._selected_plane_idx >= len(ws.planes):
-            self.label_plane_metric.setText("Plane metrics: -")
+        index = self._selected_plane_idx
+        if index is None or not 0 <= index < len(ws.planes):
+            self.label_plane_metric.setText("Flow —")
             return
-        plane = ws.planes[self._selected_plane_idx]
-        name = plane.display_name or f"Plane {self._selected_plane_idx}"
-        metrics = plane.metrics or {}
+        plane = ws.planes[index]
         parent = self.window()
-        if hasattr(parent, '_plane_display_metric'):
-            metrics = parent._plane_display_metric(self._selected_plane_idx) or {}
+        metrics = parent._plane_display_metric(index) if hasattr(parent, '_plane_display_metric') else plane.metrics
+        metrics = metrics or {}
         preview = bool(metrics.get('_preview'))
         from ..core.plane_state import metric_validity
         validity = 'current' if preview else metric_validity(plane, metrics)
         if validity != "current":
             if self._unified_plane_session() is not None:
                 pending = parent._plane_jobs.is_running or parent._plane_flow_timer.isActive()
-                message = 'Updating flow preview' if pending else 'Draw a contour for flow preview'
+                message = 'Updating flow preview…' if pending else 'Draw a contour for flow preview'
             else:
-                message = "Needs recalculation" if validity == "stale" else "Not calculated"
-            self.label_plane_metric.setText(f"{name}: {message} · —")
+                message = "Recalculate flow" if validity == "stale" else "Flow unavailable"
+            self.label_plane_metric.setText(message)
             return
         t = int(ws.current_t)
         valid = metrics.get("sample_valid_t", [])
-        if t < len(valid) and not valid[t]:
-            self.label_plane_metric.setText(f"{name} · t={t}: Not assessable · Empty or non-finite ROI")
-            return
-        fr = metrics.get("flowrate_mL_s", [])
-        ar = metrics.get("area_mm2", [])
-        mv = metrics.get("meanv_cm_s_t", [])
-        cur_fr = float(fr[t]) if t < len(fr) else 0.0
-        cur_ar = float(ar[t]) if t < len(ar) else 0.0
-        cur_mv = float(mv[t]) if t < len(mv) else metrics.get("meanv_cm_s", 0.0)
-        path_direction = metrics.get("path_direction", "")
-        path_ic = metrics.get("path_ic", None)
-        txt = name + (" · Flow preview" if preview else "")
-        if path_direction:
-            txt += f" [{path_direction}]"
-        txt += f"   t={t} Flow Rate={cur_fr:.4g} mL/s Area={cur_ar:.4g} mm² Mean Velocity={cur_mv:.4g} cm/s Peak Velocity={metrics.get('peakv_cm_s', 0.0):.4g} cm/s"
-        if path_ic is not None:
-            txt += f"   Path IC={float(path_ic):.3f}"
-        self.label_plane_metric.setText(txt)
+        flow = metrics.get("flowrate_mL_s", [])
+        measured = flow[t] if t < len(flow) and (t >= len(valid) or valid[t]) else None
+        value = f"{measured:.4g} mL/s" if measured is not None and np.isfinite(measured) else "—"
+        title = "Flow preview" if preview else "Flow"
+        self.label_plane_metric.setText(f"{title}  {value}")
 
     def _on_colorbar_levels_changed(self):
         if self._updating_colorbar:
@@ -2463,14 +2501,15 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
                     else:
                         self.slice_views[plane].clear_contours()
                 self._style_slice(plane)
-                rotating = self._plane_rotation_enabled and selected_plane is not None and plane != "axial"
+                geometry_handles = self._plane_rotation_enabled and selected_plane is not None
+                rotating = geometry_handles and plane != "axial"
                 angle = 0.0
                 if rotating:
                     horizontal, vertical = self._plane_view_bases(selected_plane.normal)[plane]
                     nh, nv = np.dot(selected_plane.normal, horizontal), np.dot(selected_plane.normal, vertical)
                     rotating = np.hypot(nh, nv) > 1e-8
                     angle = np.degrees(np.arctan2(-nh, nv))
-                self.slice_views[plane].set_plane_translation(self._plane_rotation_enabled and selected_plane is not None)
+                self.slice_views[plane].set_plane_translation(geometry_handles)
                 self.slice_views[plane].set_plane_rotation(rotating, angle)
                 self._update_plane_reference_guides(plane, selected_plane)
                 seg_cfg = self.display_state(plane)["segmentation"]
@@ -3262,6 +3301,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self.ax_plane.set_ylim(extent[2], extent[3])
 
     def reset_state(self):
+        self._plane_browse_offsets = dict.fromkeys(self._plane_browse_offsets, 0.0)
         self.set_plane_rotation_enabled(False)
         self._draft_plane_basis = None
         from .display_settings import merge_display, saved_display_defaults
@@ -3298,7 +3338,7 @@ class OrthoViewer(OrthoDisplayMixin, QtWidgets.QWidget):
         self._plane_roi_planes = tuple(self.workspace.planes)
         self._contour_display_override = None
         self.label_value.setText("Voxel: -   Value: -")
-        self.label_plane_metric.setText("Plane metrics: -")
+        self.label_plane_metric.setText("Flow —")
         self.contour_controls.hide()
         self.btn_edit_contour.setEnabled(False)
         self.btn_noise_overlay.blockSignals(True)

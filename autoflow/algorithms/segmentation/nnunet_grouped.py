@@ -117,7 +117,7 @@ def _nnunet_4d_temporal_radius(channel_names):
         raise ValueError(f'4D nnUNet channel layout has {len(channel_names)} channels; expected {expected} for temporal radius {radius}')
     return radius
 
-def _generate_nnunet_4d_grouped(mag_nnunet, flow_nnunet, resolution_nnunet, model_path, dataset_json, selected_folds, checkpoint_name, resolved_device, label_map, safe_case_id, affine, pipeline_script, num_processes_segmentation_export, artifact_prefix, progress_callback, t_total_start, origin=None, gpu_memory_limit_gb=24, ram_memory_limit_gb=64, prediction_mode='all', prepare_only=False, prepared_directory=None):
+def _generate_nnunet_4d_grouped(mag_nnunet, flow_nnunet, resolution_nnunet, model_path, dataset_json, selected_folds, checkpoint_name, resolved_device, label_map, safe_case_id, affine, pipeline_script, num_processes_segmentation_export, artifact_prefix, progress_callback, t_total_start, origin=None, gpu_memory_limit_gb=24, ram_memory_limit_gb=64, prediction_mode='all', prepare_only=False, prepared_directory=None, artifact_affine=None):
     """Predict all temporal samples with one common crop and shared resampling."""
     pipeline = shared_helpers
     if str(resolved_device).strip().lower().startswith('cuda') and pipeline_script and Path(pipeline_script).is_file():
@@ -202,7 +202,7 @@ def _generate_nnunet_4d_grouped(mag_nnunet, flow_nnunet, resolution_nnunet, mode
             metadata = dict(model_path=str(model_path), selected_folds=list(selected_folds),
                 checkpoint_name=checkpoint_name, dataset_json=dataset_json,
                 safe_case_id=safe_case_id, temporal_radius=radius,
-                label_map=label_map, affine=np.asarray(affine),
+                label_map=label_map, affine=np.asarray(affine), artifact_affine=artifact_affine,
                 resolution_nnunet=np.asarray(resolution_nnunet),
                 origin=np.asarray(origin if origin is not None else (0, 0, 0)),
                 artifact_prefix=str(artifact_prefix or ''), selected_frames=selected_frames,
@@ -232,7 +232,7 @@ def _generate_nnunet_4d_grouped(mag_nnunet, flow_nnunet, resolution_nnunet, mode
         _emit_progress(progress_callback, stage='autoseg_read_prediction', message='Reading grouped 4D nnUNet predictions...', current=4, total=5, elapsed_sec=time.perf_counter() - t_total_start, grouped_preprocessing=True)
         seg_4d, cache_provenance, artifact_prediction = _collect_grouped_predictions(
             output_dir, safe_case_id, selected_frames, nt, label_map, affine,
-            artifact_prefix, resolution_nnunet, origin, device=torch_device)
+            artifact_prefix, resolution_nnunet, origin, device=torch_device, artifact_affine=artifact_affine)
         elapsed_total = time.perf_counter() - t_total_start
         _emit_progress(progress_callback, stage='autoseg_finalize', message='Finalizing grouped 4D auto segmentation volume...', current=5, total=5, elapsed_sec=elapsed_total, grouped_preprocessing=True)
         provenance = {'source': 'auto', 'backend': 'nnUNet4D', 'model_folder': str(model_path), 'pipeline_script': str(pipeline_script or ''), 'python_executable': str(sys.executable), 'checkpoint': str(checkpoint_name), 'device': str(resolved_device), 'folds': list(selected_folds), 'fold_mode': 'grouped', 'channel_names': list(channel_names), 'time_count': nt, 'temporal_radius': radius, 'grouped_preprocessing': True, 'normalization_policy': shared_helpers.GROUPED_TEMPORAL_PREPROCESS_VERSION, 'model_reused': model_reused, 'unique_source_maps': len(source_paths), 'label_map': {str(k): int(v) for (k, v) in label_map.items()}, 'case_id': str(safe_case_id), 'created_at': segmentation_timestamp(), 'command': [], 'preprocessing_device': 'model', 'feature_files': [], 'segmentation_nifti': '' if artifact_prediction is None else str(artifact_prediction), 'prediction_file': '' if artifact_prediction is None else str(artifact_prediction), 'elapsed_sec': float(elapsed_total)}
@@ -249,7 +249,7 @@ def _generate_nnunet_4d_grouped(mag_nnunet, flow_nnunet, resolution_nnunet, mode
 
 
 def _collect_grouped_predictions(output_dir, case_id, frames, total_frames, label_map,
-                                 affine, artifact_prefix, resolution_nnunet, origin, *, device=None):
+                                 affine, artifact_prefix, resolution_nnunet, origin, *, device=None, artifact_affine=None):
     paths = [Path(output_dir) / f'{case_id}__t{frame:03d}.nii.gz' for frame in frames]
     for path in paths:
         if not path.is_file():
@@ -271,7 +271,11 @@ def _collect_grouped_predictions(output_dir, case_id, frames, total_frames, labe
             prefix = Path(staging) / "prediction"
             native_path = prefix.with_suffix(".nii.gz")
             with ThreadPoolExecutor(max_workers=1) as pool:
-                native_export = pool.submit(_write_nifti_segmentation, seg_nnunet, affine, native_path)
+                if artifact_affine is None:
+                    native_export = pool.submit(_write_nifti_segmentation, seg_nnunet, affine, native_path)
+                else:
+                    from .io import save_segmentation_file
+                    native_export = pool.submit(save_segmentation_file, native_path, seg_nnunet, affine=artifact_affine)
                 cache = collect_geometry_cache(paths, segmentation, np.asarray(resolution_nnunet)[::-1],
                     np.asarray(origin if origin is not None else (0, 0, 0)), label_map, str(prefix), device=device)
                 native_export.result()
@@ -324,7 +328,7 @@ def finalize_prepared_grouped_case(path, output_dir, workers, device='cpu'):
     segmentation, cache, artifact = _collect_grouped_predictions(output_dir,
         metadata['safe_case_id'], metadata['selected_frames'], metadata['total_frames'],
         metadata['label_map'], metadata['affine'], metadata['artifact_prefix'],
-        metadata['resolution_nnunet'], metadata['origin'], device=device)
+        metadata['resolution_nnunet'], metadata['origin'], device=device, artifact_affine=metadata.get('artifact_affine'))
     provenance = dict(source='auto', backend='nnUNet4D', model_folder=metadata['model_path'],
         checkpoint=metadata['checkpoint_name'], folds=metadata['selected_folds'],
         channel_names=metadata['channel_names'], case_id=metadata['safe_case_id'],

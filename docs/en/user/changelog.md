@@ -6,6 +6,14 @@ Pushes to `dev` publish the next numbered Windows release after Linux regression
 
 ## Unreleased
 
+DICOM conversions now preserve measured pixel spacing, patient orientation and slice positions, including reversed and oblique stacks. Segmentation import, NIfTI export and the Labeler exchange use this patient geometry on both native and 1 mm grids. Reopening a legacy AutoFlow conversion via its original DICOM directory creates a sibling `.geometry-v2.h5` and keeps the old file and its annotations. In **Save Active Segmentation**, choose **NIfTI - active label grid** to keep acquired voxels or retain fine-grid edits. Choose **NIfTI - 1 mm editing grid** to export the resampled display mask. Ordinary H5 files without a patient affine retain their previous geometry.
+
+Opening a multi-acquisition H5 shows the available groups, VENC, cardiac phases and segmentation. The window title identifies the selected case. Each group's explicit VENC has priority over the root calibration. Segmentation write-back targets the active group, and Labeler uses separate sidecars for acquisitions that share an H5.
+
+Background phase correction on normalized physical velocity preserves velocities outside the wrapped VENC range. Unwrapping diagnostics use the selected encoding throughout. Selecting **Both** writes `lv_` and `hv_` arrays in `phase_unwrap.npz`. Applying or reverting changes to working velocity marks dependent measurements for recalculation. An empty-mask retry preserves an active unwrapping result.
+
+The plane editor identifies the plane and phase. **Apply** commits the draft, with **All phases** selected by default. Drag the cyan centre in any slice to move the plane, and start a contour stroke outside the handle in the measurement slice. A cross-case JSON import through **Place planes** calculates area, flow and velocity using the target case. PV and other vessel plans can combine fixed-spacing and percentage placements. Measurements can display an outdated curve as a dashed historical trace and recalculate the affected results. WSS curves leave gaps where a plane has no valid wall samples. The phase sample count and the fraction of phases with available WSS are shown in the measurement view and report; valid measured zero remains 0 Pa.
+
 The plane context menu now offers a method submenu under **Calculate Pressure Difference**. Choose the reconstructed field, advective pressure difference, modified Bernoulli or experimental local virtual work to calculate the ordered pair and open its curve in Measurements. The reconstructed-field option also supports experimental WLS in the GUI, CLI and Python.
 
 The full phantom generator now includes `dynamic-lumen.h5`, a 20-phase moving-wall tube with reference pressure, cross-sectional area, flow and segment storage for two fixed measurement planes.

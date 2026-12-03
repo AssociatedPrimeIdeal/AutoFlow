@@ -770,7 +770,11 @@ function planeDetails(){
  const flagged=data.issues.find(q=>q.link.plane===p.index&&q.link.phase===phase);
  const fov=p.placement?.fov_boundary;
  const fovNote=fov?.status==="warning"?"FOV boundary contact "+fmt(100*fov.contact_fraction)+"% at placement. Measurements use the visible ROI.":"";
- const note=[fovNote,flagged?.title||(p.validity.startsWith("Current")?"":p.validity)].filter(Boolean).join(" ");
+ const counts=p.wssWallCounts||[];
+ const isWss=metrics[metric]?.[1]==="Pa" && metrics[metric][0].includes("WSS");
+ const support=isWss && counts.length ? (counts[phase]>0 ? counts[phase]+" valid wall samples" : "No valid wall samples")
+  +" · "+p.series[metric].filter(Number.isFinite).length+"/"+counts.length+" phases available" : "";
+ const note=[support,fovNote,flagged?.title||(p.validity.startsWith("Current")?"":p.validity)].filter(Boolean).join(" ");
  $("planeNote").hidden=!note;
  $("planeNote").textContent=note;
  const card=i=>'<div><span class="small">'+metrics[i][0]+'</span><strong>'+fmt(values[i])+'</strong><span class="small">'+metrics[i][1]+'</span></div>';

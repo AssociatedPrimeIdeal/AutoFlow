@@ -22,8 +22,6 @@ class ReviewMixin:
         signature = workspace_signature(ws)
         camera = copy.deepcopy(self.plotter.camera_position)
         preview = self.scene._interaction_preview_active
-        overlay_enabled = getattr(getattr(self, "_qc_overlay", None), "enabled", False)
-        overlay_on_top = self.check_qc_marker_on_top.isChecked()
         label_actor = None
         def encoded(qimage):
             buffer = QtCore.QBuffer()
@@ -60,7 +58,7 @@ class ReviewMixin:
             if label_actor is not None:
                 self.plotter.remove_actor(label_actor, render=False)
             if hasattr(self, "_qc_overlay"):
-                self._qc_overlay.update(self._last_quality_report, enabled=overlay_enabled, on_top=overlay_on_top)
+                self._update_qc_overlay()
             self.plotter.camera_position = camera
             self.scene.set_interaction_preview(preview, render=False)
             self.scene.request_render()
@@ -137,14 +135,75 @@ class ReviewMixin:
         layout.addWidget(self.btn_mark_quality_reviewed)
         self.quality_table.itemSelectionChanged.connect(self._quality_selection_changed)
 
+    def _stage_checks(self):
+        from .app import _WORKFLOW_STEPS
+        stage = self._workflow_stage_key()
+        stages = {"input": {"Input & QC"}, "correction": {"Segmentation", "Preprocessing"},
+                  "centerline": {"Centerline & Planes"}, "hemodynamics": {"Hemodynamics"}}
+        steps = {step.value for step in _WORKFLOW_STEPS.get(stage, ())}
+        return [check for check in (self._last_quality_report or {}).get("checks", ())
+                if check.get("stage") in stages.get(stage, ())
+                or check["id"].removeprefix("execution.") in steps]
+
+    def _refresh_stage_qc(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from ..quality import build_quality_report
+        ws = self.workspace
+        if (not ws.data_loaded or self._workflow_stage_key() == "export" or self._edit_mode
+                or self._plane_edit_session or self._pipeline_thread or self._autoseg_thread):
+            self.stage_qc_button.hide()
+            if self._pipeline_thread or self._autoseg_thread:
+                self._stage_qc_timer.start(500)
+            return
+        signature = workspace_signature(ws)
+        key = (signature, repr(ws.pipeline.errors), tuple(ws.pipeline.completed.items()))
+        if self._stage_qc_future is not None:
+            if not self._stage_qc_future.done():
+                self._stage_qc_timer.start(200)
+                return
+            future, self._stage_qc_future = self._stage_qc_future, None
+            if self._stage_qc_key == key:
+                try:
+                    self._display_quality_report(future.result())
+                except Exception as exc:
+                    self.log(f"Stage QC unavailable: {exc}")
+                    self.stage_qc_button.hide()
+                    return
+        if key != self._stage_qc_key:
+            self.stage_qc_button.hide()
+            self._stage_qc_key = key
+            if self._stage_qc_executor is None:
+                self._stage_qc_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="AutoFlow-QC")
+            self._stage_qc_future = self._stage_qc_executor.submit(
+                build_quality_report, ws.copy_for_task(), dependency_signature=signature)
+            self._stage_qc_timer.start(200)
+            return
+        findings = [issue for issue in iter_issues({"checks": self._stage_checks()})
+                    if issue.get("status") in {"warn", "fail"} or issue.get("validity") == "stale"]
+        self.stage_qc_button.setVisible(bool(findings))
+        if findings:
+            title = findings[0]["title"]
+            if len(findings) > 1:
+                title += f" (+{len(findings) - 1})"
+            self.stage_qc_button.setText(title)
+            self.stage_qc_button.setToolTip("\n".join(f"{item['title']} — {item['summary']}" for item in findings[:8]))
+
     def _filter_qc_rows(self):
         if not hasattr(self, "quality_table"):
             return
+        checks = self._stage_checks()
+        stage_ids = {check["id"] for check in checks}
+        show_flow = self._workflow_stage_key() == "hemodynamics"
+        self.flow_report_tree.setVisible(show_flow)
+        self.flow_report_summary_label.setVisible(show_flow)
+        self.quality_summary_label.setText(" · ".join(f"{status.replace('_', ' ')} {sum(c['status'] == status for c in checks)}"
+            for status in ("fail", "warn", "pass", "not_run") if any(c["status"] == status for c in checks)))
         for index in range(self.quality_table.topLevelItemCount()):
             item = self.quality_table.topLevelItem(index)
             check = item.data(0, QtCore.Qt.ItemDataRole.UserRole) or {}
-            item.setHidden(not self.check_qc_all.isChecked() and (check.get("status") == "pass" or
-                           (check.get("status") == "not_run" and check.get("validity") != "stale")))
+            actionable = any(i.get("status") in {"warn", "fail"} or i.get("validity") == "stale"
+                             for i in iter_issues({"checks": [check]}))
+            item.setHidden(check.get("id") not in stage_ids or (not self.check_qc_all.isChecked() and not actionable))
             if check.get("details"):
                 item.setExpanded(True)
 
@@ -153,11 +212,15 @@ class ReviewMixin:
             return
         if not hasattr(self, "_qc_overlay"):
             self._qc_overlay = QCOverlay(self.scene, self._qc_marker_selected, self)
-        enabled = self._workflow_stage_key() == "review" and self.check_qc_markers.isChecked()
-        report = self._last_quality_report
-        if enabled and self.workspace.data_loaded and (report is None or report.get("dependency_signature") != workspace_signature(self.workspace)):
-            self._refresh_quality_panel()
-            return
+        enabled = (self.workspace.data_loaded and self._workflow_stage_key() != "export"
+                   and self._plane_edit_session is None and self._edit_mode is None
+                   and self.check_qc_markers.isChecked())
+        current = (self._last_quality_report or {}).get("dependency_signature")
+        if enabled and current != workspace_signature(self.workspace):
+            enabled = False
+            if not self._stage_qc_timer.isActive():
+                self._stage_qc_timer.start(200)
+        report = {"checks": self._stage_checks()} if enabled else None
         self._qc_overlay.update(report, enabled=enabled, on_top=self.check_qc_marker_on_top.isChecked())
 
     def _qc_marker_selected(self, ids):
@@ -169,6 +232,8 @@ class ReviewMixin:
             if action not in actions:
                 return
             ids = [actions[action]]
+        if self.review_panel.isHidden():
+            self._inspect_qc_in_3d()
         iterator = QtWidgets.QTreeWidgetItemIterator(self.quality_table)
         while iterator.value():
             item = iterator.value()

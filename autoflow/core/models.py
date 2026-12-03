@@ -548,8 +548,8 @@ class PlaneGenerationParams:
         if not np.isfinite(fov_fraction) or not 0 <= fov_fraction <= 1:
             raise ValueError("fov_boundary_max_fraction must be finite and between 0 and 1")
         import_mode = str(payload.get("import_mode", "world") or "world").strip().lower()
-        if import_mode not in {"world", "local", "path_relative"}:
-            raise ValueError("import_mode must be world, local, or path_relative")
+        if import_mode not in {"world", "local", "path_relative", "restore"}:
+            raise ValueError("import_mode must be world, local, path_relative, or restore")
         return PlaneGenerationParams(
             positions_file=str(payload.get("positions_file", "") or ""),
             import_mode=import_mode,
@@ -1248,9 +1248,9 @@ class SegmentationVersion:
     data: Optional[np.ndarray] = None
     provenance: Dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self):
+    def to_dict(self, array_value=np.ndarray.tolist):
         return {
-            "data": None if self.data is None else np.asarray(self.data, dtype=np.int16).tolist(),
+            "data": None if self.data is None else array_value(np.asarray(self.data, dtype=np.int16)),
             "provenance": copy.deepcopy(self.provenance),
         }
 
@@ -1333,12 +1333,13 @@ class SegmentationState:
         except Exception:
             return {"mode": "manual", "min_percent": 10.0, "max_percent": 100.0}
 
-    def to_dict(self):
+    def to_dict(self, array_value=np.ndarray.tolist):
         return {
-            "original": self.original.to_dict(),
-            "imported": self.imported.to_dict(),
-            "threshold": self.threshold.to_dict(),
-            "auto": self.auto.to_dict(),
+            "revision": int(self.revision),
+            "original": self.original.to_dict(array_value),
+            "imported": self.imported.to_dict(array_value),
+            "threshold": self.threshold.to_dict(array_value),
+            "auto": self.auto.to_dict(array_value),
             "active_source": self.active_source,
             "surface_grid_3d": self.surface_grid_3d,
             "visible": bool(self.visible),
@@ -1350,8 +1351,8 @@ class SegmentationState:
             "tool": self.tool,
             "brush_radius": int(self.brush_radius),
             "edit_all_timepoints": bool(self.edit_all_timepoints),
-            "working_labels_3d": None if self.working_labels_3d is None else np.asarray(self.working_labels_3d, dtype=np.int16).tolist(),
-            "working_labels_4d": None if self.working_labels_4d is None else np.asarray(self.working_labels_4d, dtype=np.int16).tolist(),
+            "working_labels_3d": None if self.working_labels_3d is None else array_value(np.asarray(self.working_labels_3d, dtype=np.int16)),
+            "working_labels_4d": None if self.working_labels_4d is None else array_value(np.asarray(self.working_labels_4d, dtype=np.int16)),
             "working_source": self.working_source,
             "dirty": bool(self.dirty),
             "mode": self.mode,
@@ -1390,6 +1391,7 @@ class SegmentationState:
             tool = "brush"
         retired_static_model = str(payload.get('auto_backend', 'nnUNet4D')).strip().lower() in {'nnunet', '3d'}
         return SegmentationState(
+            revision=int(payload.get("revision", 0)),
             original=SegmentationVersion.from_dict(payload.get("original", {})),
             imported=SegmentationVersion.from_dict(payload.get("imported", {})),
             threshold=SegmentationVersion.from_dict(payload.get("threshold", {})),
@@ -1949,9 +1951,9 @@ class Workspace:
         self._loaded_input_kwargs = {}
         self._loaded_joint_inputs = None
 
-    def snapshot_dict(self):
+    def snapshot_dict(self, array_value=np.ndarray.tolist):
         def arr(v):
-            return None if v is None else np.asarray(v).tolist()
+            return None if v is None else array_value(np.asarray(v))
         group_payload = {}
         for group_name, state in self.multilabel_groups.items():
             graph_state = state.get("graph", GraphData())
@@ -1995,7 +1997,8 @@ class Workspace:
             "paths": {"segmask_path": self.paths.segmask_path, "flow_path": self.paths.flow_path,
                       "workspace_path": self.paths.workspace_path, "output_dir": self.paths.output_dir,
                       "output_case_id": self.paths.output_case_id, "output_case_name": self.paths.output_case_name},
-            "pipeline": {"completed": dict(self.pipeline.completed), "skipped": dict(self.pipeline.skipped)},
+            "pipeline": {"completed": dict(self.pipeline.completed), "skipped": dict(self.pipeline.skipped),
+                         "errors": copy.deepcopy(self.pipeline.errors)},
             "loader_params": self.loader_params.to_dict(),
             "phase_unwrap_params": self.phase_unwrap_params.to_dict(),
             "noise_removal_params": self.noise_removal_params.to_dict(),
@@ -2014,7 +2017,7 @@ class Workspace:
             "derived_params": self.derived_params.to_dict(),
             "pwv_params": self.pwv_params.to_dict(),
             "input_state": self.input_state.to_dict(),
-            "segmentation": self.segmentation.to_dict(),
+            "segmentation": self.segmentation.to_dict(array_value),
             "resolution": arr(self.resolution),
             "origin": arr(self.origin),
             "spatial_order": list(self.spatial_order),
@@ -2110,7 +2113,8 @@ class Workspace:
         self._loaded_joint_inputs = None
         self.paths = PathsState(**{k: d.get("paths", {}).get(k, "") for k in ["segmask_path", "flow_path", "workspace_path", "output_dir", "output_case_id", "output_case_name"]})
         self.pipeline = PipelineFlags(completed=dict(d.get("pipeline", {}).get("completed", {})),
-                                      skipped=dict(d.get("pipeline", {}).get("skipped", {})))
+                                      skipped=dict(d.get("pipeline", {}).get("skipped", {})),
+                                      errors=copy.deepcopy(d.get("pipeline", {}).get("errors", {})))
         self.loader_params = LoaderParams.from_dict(d.get("loader_params", {}))
         self.phase_unwrap_params = PhaseUnwrappingConfig.from_dict(d.get("phase_unwrap_params", {}))
         self.noise_removal_params = NoiseRemovalConfig.from_dict(d.get("noise_removal_params", {}))
@@ -2149,8 +2153,10 @@ class Workspace:
         self.venc = np.asarray(d.get("venc", [1, 1, 1]), dtype=float)
         self.rr = float(d.get("rr", 1000.0))
 
-        def nparr(k, dt=np.float64):
+        def nparr(k, dt=None):
             v = d.get(k)
+            if dt is None and not isinstance(v, np.ndarray):
+                dt = np.float64
             return None if v is None else np.asarray(v, dtype=dt)
 
         self.segmask_raw = nparr("segmask_raw", np.int16)
@@ -2194,8 +2200,8 @@ class Workspace:
                 "skeleton_points": None if state.get("skeleton_points") is None else np.asarray(state.get("skeleton_points"), dtype=float),
                 "skeleton_mask": None if state.get("skeleton_mask") is None else np.asarray(state.get("skeleton_mask"), dtype=bool),
                 "graph": GraphData(
-                    points=np.asarray(graph_state.get("points", []), dtype=float).reshape(-1, 3) if graph_state.get("points") else np.empty((0, 3)),
-                    edges=np.asarray(graph_state.get("edges", []), dtype=int).reshape(-1, 2) if graph_state.get("edges") else np.empty((0, 2), dtype=int),
+                    points=np.asarray(graph_state.get("points", []), dtype=float).reshape(-1, 3) if graph_state.get("points") is not None else np.empty((0, 3)),
+                    edges=np.asarray(graph_state.get("edges", []), dtype=int).reshape(-1, 2) if graph_state.get("edges") is not None else np.empty((0, 2), dtype=int),
                 ),
                 "branch_labels": None if state.get("branch_labels") is None else np.asarray(state.get("branch_labels"), dtype=np.int16),
                 "centerline_paths": [np.asarray(x, dtype=float) for x in state.get("centerline_paths", [])],
@@ -2231,8 +2237,8 @@ class Workspace:
         restore_geometry_arrays(self, d.get('segmentation_grid_npz'))
         gd = d.get("graph", {})
         self.graph = GraphData(
-            points=np.asarray(gd.get("points", []), dtype=float).reshape(-1, 3) if gd.get("points") else np.empty((0, 3)),
-            edges=np.asarray(gd.get("edges", []), dtype=int).reshape(-1, 2) if gd.get("edges") else np.empty((0, 2), dtype=int))
+            points=np.asarray(gd.get("points", []), dtype=float).reshape(-1, 3) if gd.get("points") is not None else np.empty((0, 3)),
+            edges=np.asarray(gd.get("edges", []), dtype=int).reshape(-1, 2) if gd.get("edges") is not None else np.empty((0, 2), dtype=int))
         self.branch_labels = nparr("branch_labels")
         self.centerline_paths = [np.asarray(x, dtype=float) for x in d.get("centerline_paths", [])]
         self.centerline_node_paths = [list(map(int, x)) for x in d.get("centerline_node_paths", [])]

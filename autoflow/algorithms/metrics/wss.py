@@ -313,6 +313,7 @@ def compute_wss_metrics(mask4d, flow, spacing, origin=(0, 0, 0),
     if workers == 1:
         return _compute_wss_serial(mask, field, spacing, origin=origin, **parameters)
     from joblib import Parallel, delayed
+    from joblib.externals.loky.process_executor import TerminatedWorkerError
     count = mask.shape[3]
     with tempfile.TemporaryDirectory(prefix="autoflow_wss_") as directory:
         progress_path = os.path.join(directory, "progress.log")
@@ -321,7 +322,12 @@ def compute_wss_metrics(mask4d, flow, spacing, origin=(0, 0, 0),
             return Parallel(n_jobs=workers, backend="loky", max_nbytes="10M", mmap_mode="r")(
                 delayed(_wss_phase_group)(phases, mask, field, spacing, origin, parameters, progress_path)
                 for phases in groups.values())
-        results = _wait_plane_processes(calculate, progress_path, count, report_progress, stage="wss")
+        try:
+            results = _wait_plane_processes(calculate, progress_path, count, report_progress, stage="wss")
+        except TerminatedWorkerError:
+            report_progress({"stage": "wss", "current": 0, "total": count,
+                             "message": "A WSS worker exited. Retrying serially…"})
+            return _compute_wss_serial(mask, field, spacing, origin=origin, **parameters)
     surfaces = [None] * count
     volume = np.zeros(field.shape[:4], dtype=np.float32)
     for phases, result in results:

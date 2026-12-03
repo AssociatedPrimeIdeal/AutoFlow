@@ -43,6 +43,17 @@ def _find_h5_dataset_from_scopes(scopes, *aliases):
     return None
 
 
+def _case_segmentation_dataset(handle, group):
+    scopes = (group,) if group == handle else (group, handle)
+    dataset = _find_h5_dataset_from_scopes(scopes, "segmask", "segmentation", "seg")
+    if dataset is None:
+        return None
+    owner = _decode_h5_string(dataset.attrs.get("autoflow_source_group", ""))
+    if owner and owner.strip("/") != group.name.strip("/"):
+        return None
+    return dataset
+
+
 def _find_h5_attr(group, *aliases):
     name_map = _h5_attr_name_map(group)
     for alias in aliases:
@@ -60,6 +71,22 @@ def _read_h5_value(group, *aliases, default=None):
     if attr is not None:
         return attr
     return default
+
+
+def _stored_patient_grid(group, shape):
+    """Read only this acquisition's stored-voxel to patient-RAS transform."""
+    from ...grid import GridSpec
+
+    dataset = _find_h5_dataset(group, "StoredAffineRAS")
+    if dataset is not None and dataset.shape != (4, 4):
+        raise ValueError(f"Invalid StoredAffineRAS for acquisition {group.name}: expected a 4 by 4 matrix")
+    affine = dataset[()] if dataset is not None else _find_h5_attr(group, "StoredAffineRAS")
+    if affine is None:
+        return None
+    try:
+        return GridSpec(shape, affine)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid StoredAffineRAS for acquisition {group.name}: {exc}") from exc
 
 
 def _read_h5_value_from_scopes(scopes, *aliases, default=None):

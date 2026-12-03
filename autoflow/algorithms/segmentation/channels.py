@@ -57,6 +57,15 @@ def _nnunet_spatial_affine(resolution, spatial_shape):
     return affine
 
 
+def _nnunet_export_affine(native_shape, native_affine_ras):
+    """Map the unchanged model-layout output indices to patient RAS mm."""
+    if native_affine_ras is None:
+        return None
+    from ...grid import GridSpec
+    native = GridSpec(native_shape, native_affine_ras)
+    return native.reoriented(_AUTOFLOW_INTERNAL_SPATIAL_ORDER, _NNUNET_TARGET_SPATIAL_ORDER).affine
+
+
 def _ensure_nnunet_mag_flow(mag, flow):
     mag = np.asarray(mag, dtype=np.float32)
     flow = np.asarray(flow, dtype=np.float32)

@@ -105,12 +105,20 @@ class SelectionInfoPanel(QtWidgets.QFrame):
                 self.grid.addWidget(value_label, index, 1, 1, 1 if unit else 2)
                 if unit:
                     self.grid.addWidget(unit_label, index, 2)
-                self._row_labels.append((value_label, unit_label))
+                self._row_labels.append((name_label, value_label, unit_label))
             self._row_keys = keys
-        for (value_label, unit_label), (_name, value, unit) in zip(self._row_labels, rows):
+        for (_name_label, value_label, unit_label), (_name, value, unit) in zip(self._row_labels, rows):
             value_label.setText(str(value))
             if unit_label is not None:
                 unit_label.setText(unit)
         self.rows.setVisible(bool(rows))
         self.note.setText(notes or "")
         self.note.setVisible(bool(notes))
+
+    def hide_duplicate_rows(self, names):
+        for name, value, unit in self._row_labels:
+            visible = name.text() not in names
+            name.setVisible(visible)
+            value.setVisible(visible)
+            if unit is not None:
+                unit.setVisible(visible)

@@ -189,6 +189,7 @@ class SliceViewBox(pg.ViewBox):
     brushSizeStepRequested = QtCore.Signal(int)
     windowLevelDragged = QtCore.Signal(float, float)
     viewDoubleClicked = QtCore.Signal(str)
+    contourEditRequested = QtCore.Signal()
     contourStrokeStarted = QtCore.Signal(str, float, float)
     contourStrokeMoved = QtCore.Signal(str, float, float)
     contourStrokeFinished = QtCore.Signal(str)
@@ -290,6 +291,13 @@ class SliceViewBox(pg.ViewBox):
     def _rotation_hit(self, scene_position):
         return self.rotation_hit_test(scene_position)
 
+    def plane_center_hit(self, scene_position):
+        if not self.plane_translation_enabled:
+            return False
+        center = self.mapViewToScene(QtCore.QPointF(0, 0))
+        radius = 9 if self.plane == "axial" else 16
+        return np.hypot(scene_position.x() - center.x(), scene_position.y() - center.y()) <= radius
+
     def cancel_plane_gesture(self):
         self._plane_drag_cancelled = self._rotating_plane or self._translating_plane
         self._rotating_plane = self._translating_plane = False
@@ -303,16 +311,14 @@ class SliceViewBox(pg.ViewBox):
                     self._plane_drag_cancelled = False
                 event.accept()
                 return
-        if (self._translating_plane or (self.plane_translation_enabled and not self.contour_editable
+        if (self._translating_plane or (self.plane_translation_enabled
                 and not self.editable and event.button() == QtCore.Qt.MouseButton.LeftButton
                 and not event.modifiers())):
-            if event.isStart():
-                center = self.mapViewToScene(QtCore.QPointF(0, 0))
+            if event.isStart() and self.plane_center_hit(event.buttonDownScenePos()):
                 pressed = event.buttonDownScenePos()
-                if np.hypot(pressed.x()-center.x(), pressed.y()-center.y()) <= 16:
-                    self._translation_origin = self.mapSceneToView(pressed)
-                    self._translating_plane = True
-                    self.planeTranslationStarted.emit(self.plane)
+                self._translation_origin = self.mapSceneToView(pressed)
+                self._translating_plane = True
+                self.planeTranslationStarted.emit(self.plane)
             if self._translating_plane:
                 point = self.mapSceneToView(event.scenePos())-self._translation_origin
                 self.planeTranslationChanged.emit(self.plane, float(point.x()), float(point.y()))
@@ -541,6 +547,8 @@ class SliceView(QtWidgets.QFrame):
         self.segmentation_boundaries = []
         self.contour_items = []
         self.draft_stroke_item = pg.PlotCurveItem(pen=pg.mkPen("#ffdf67", width=2.5), antialias=True)
+        self._pending_contour_press = None
+        self._forward_contour_release = False
         self._drawing_contour = False
         self.draft_stroke_item.setZValue(45)
         self.draft_stroke_item.hide()
@@ -789,6 +797,27 @@ class SliceView(QtWidgets.QFrame):
 
     def eventFilter(self, watched, event):
         box = self.view_box
+        if watched is self.plot.viewport() and box.plane == "axial":
+            kind = event.type()
+            if kind == QtCore.QEvent.MouseButtonPress:
+                self._pending_contour_press = None
+                if (event.button() == QtCore.Qt.LeftButton and not event.modifiers()
+                        and not box.editable and not box.contour_editable and not box.plane_translation_enabled):
+                    screen = event.position().toPoint()
+                    point = box.contour_point(self.plot.mapToScene(screen))
+                    if point is not None:
+                        self._pending_contour_press = screen, point
+            elif kind == QtCore.QEvent.MouseMove and self._pending_contour_press is not None:
+                start, point = self._pending_contour_press
+                distance = (event.position().toPoint() - start).manhattanLength()
+                if event.buttons() & QtCore.Qt.LeftButton and distance >= QtWidgets.QApplication.startDragDistance():
+                    self._pending_contour_press = None
+                    box.contourEditRequested.emit()
+                    if box.contour_editable:
+                        self._drawing_contour = self._forward_contour_release = True
+                        box.contourStrokeStarted.emit(box.plane, point.x(), point.y())
+            elif kind == QtCore.QEvent.MouseButtonRelease:
+                self._pending_contour_press = None
         if (watched is self.plot.viewport() and box.contour_editable and box.contour_mode == "freehand"
                 and event.type() in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseMove,
                                      QtCore.QEvent.MouseButtonRelease)):
@@ -796,6 +825,8 @@ class SliceView(QtWidgets.QFrame):
             scene_pos = self.plot.mapToScene(event.position().toPoint())
             point = box.contour_point(scene_pos)
             if kind == QtCore.QEvent.MouseButtonPress and event.button() == QtCore.Qt.LeftButton and not event.modifiers() and point is not None:
+                if box.plane_center_hit(scene_pos):
+                    return False  # Forward the press to the ViewBox drag handler.
                 self._drawing_contour = True
                 box.contourStrokeStarted.emit(box.plane, point.x(), point.y())
                 return True
@@ -805,6 +836,9 @@ class SliceView(QtWidgets.QFrame):
                 if kind == QtCore.QEvent.MouseButtonRelease and event.button() == QtCore.Qt.LeftButton:
                     self._drawing_contour = False
                     box.contourStrokeFinished.emit(box.plane)
+                    if self._forward_contour_release:
+                        self._forward_contour_release = False
+                        return False
                 return True
         if (event.type() in (QtCore.QEvent.Type.ShortcutOverride, QtCore.QEvent.Type.KeyPress)
                 and self.view_box.contour_editable and self.view_box.contour_mode != "freehand"

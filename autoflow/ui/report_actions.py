@@ -105,12 +105,6 @@ class ReportActionsMixin:
                 return path
         return self._generate_case_qc()
 
-    def _on_open_batch_qc(self):
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open batch QC report",
-            str(self._results_root()), "HTML (*.html)")
-        if path:
-            self._open_report_file(path, title="Batch QC", key="batch_qc")
-
     def _on_generate_qc_videos(self):
         if self._pipeline_running_guard('generating QC videos') or not self.workspace.data_loaded:
             return
