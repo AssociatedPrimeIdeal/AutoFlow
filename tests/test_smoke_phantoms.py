@@ -18521,7 +18521,9 @@ def test_gui_case_files_and_direct_contour_phantom(monkeypatch, tmp_path):
         app.processEvents()
         before = np.array(view.view_box.viewRange())
         offset = dict(viewer._plane_browse_offsets)
-        points = 3.6 * np.column_stack((np.cos(np.linspace(0, 2*np.pi, 33)), np.sin(np.linspace(0, 2*np.pi, 33))))
+        # Enclose the square ROI with room for viewport pixel rounding.
+        angles = np.linspace(0, 2 * np.pi, 33)
+        points = 5.5 * np.column_stack((np.cos(angles), np.sin(angles)))
         pixels = [view.plot.mapFromScene(view.view_box.mapViewToScene(QtCore.QPointF(*xy))) for xy in points]
         viewport = view.plot.viewport()
         QtTest.QTest.mousePress(viewport, QtCore.Qt.LeftButton, pos=pixels[0])
