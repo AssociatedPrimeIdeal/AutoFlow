@@ -59,7 +59,7 @@ def cut_label_pair_contacts(mask, labels, pairs, connectivity=26):
     return result
 
 
-def merge_groups_on_contacts(specs, configured, label_map, labels, params_for_group):
+def merge_groups_on_contacts(specs, configured, label_map, labels, params_for_group, *, independent_labels=()):
     """Join only groups with an observed configured label-pair interface."""
     parents = list(range(len(specs)))
 
@@ -84,6 +84,8 @@ def merge_groups_on_contacts(specs, configured, label_map, labels, params_for_gr
                     a, b = (int(label_map.get(value, value)) for value in raw_pair)
                 except (TypeError, ValueError):
                     continue  # A custom/legacy label map may omit a named class.
+                if a in independent_labels or b in independent_labels:
+                    continue
                 if ((a in specs[left]['labels'] and b in specs[right]['labels']) or
                         (b in specs[left]['labels'] and a in specs[right]['labels'])):
                     pairs.append(tuple(sorted((a, b))))

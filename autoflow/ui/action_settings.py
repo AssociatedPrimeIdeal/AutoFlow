@@ -270,6 +270,7 @@ def _action_sections(action, ws):
         filtering = lambda v: v[s + "remove_small_cc"]
         return [("Skeleton", [
             number(s + "geometry_spacing_mm", "Skeleton spacing (mm)", 1, 1),
+            flag(s + "posterior_split_pca", "Thin PCA labels separately"),
             option("segmentation.surface_grid_3d", "3D segmentation surface",
                    ("Image resolution", "native"), ("1 mm", "1mm")),
             flag(s + "remove_small_cc", "Remove small components"),

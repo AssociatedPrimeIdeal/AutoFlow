@@ -120,10 +120,10 @@ class AutoFlowConfig:
     remove_small_cc: bool = True
     special_merge_radius_mm: float = 1.5
     special_contact_labels: Sequence[str] = field(default_factory=lambda: list(DEFAULT_SPECIAL_CONTACT_LABELS))
-    min_cc_volume: float = 50.0
-    cc_filter_mode: str = "hybrid"
+    min_cc_volume: float = 200.0
+    cc_filter_mode: str = "absolute"
     cc_rel_min_ratio: float = 0.10
-    min_edge_points: int = 9
+    min_edge_points: int = 10
     graph_connectivity: int = 26
     cycle_flow_threshold: float = 0.25
     cycle_preserve_connectivity: bool = True
@@ -329,9 +329,9 @@ def build_workspace(config: Optional[AutoFlowConfig] = None) -> Workspace:
     ws.skeleton_params.special_merge_radius_mm = max(0.0, float(getattr(cfg, "special_merge_radius_mm", 1.5)))
     ws.skeleton_params.special_contact_labels = [str(value).strip() for value in (getattr(cfg, "special_contact_labels", None) or DEFAULT_SPECIAL_CONTACT_LABELS) if str(value).strip()]
     ws.skeleton_params.min_cc_volume_mm3 = float(cfg.min_cc_volume)
-    ws.skeleton_params.cc_filter_mode = str(cfg.cc_filter_mode or "hybrid")
+    ws.skeleton_params.cc_filter_mode = str(cfg.cc_filter_mode or "absolute")
     ws.skeleton_params.cc_rel_min_ratio = float(cfg.cc_rel_min_ratio)
-    ws.skeleton_params.min_edge_points = max(0, int(getattr(cfg, "min_edge_points", 9)))
+    ws.skeleton_params.min_edge_points = max(0, int(getattr(cfg, "min_edge_points", 10)))
     ws.skeleton_params.graph_connectivity = validate_graph_connectivity(cfg.graph_connectivity)
     ws.skeleton_params.cycle_flow_threshold, ws.skeleton_params.cycle_preserve_connectivity = validate_cycle_cleanup_parameters(
         cfg.cycle_flow_threshold, cfg.cycle_preserve_connectivity)

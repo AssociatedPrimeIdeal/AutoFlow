@@ -44,12 +44,10 @@ def _remove_components(labels, cleaned, voxel_volume, threshold):
             continue
         check_cancelled()
         components, count = ndi.label(local == label, _SPACETIME if spacetime else _SPATIAL)
-        if count < 2:
+        if not count:
             continue
         if spacetime:
             components, count = _connect_cycle_endpoints(components, count)
-            if count < 2:
-                continue
             sizes = np.zeros(count + 1, dtype=np.intp)
             for frame in range(components.shape[-1]):
                 check_cancelled()
@@ -58,7 +56,7 @@ def _remove_components(labels, cleaned, voxel_volume, threshold):
         else:
             sizes = np.bincount(components.ravel(), minlength=count + 1)
 
-        drop = (sizes < sizes[1:].max()) & (sizes * voxel_volume < threshold)
+        drop = sizes * voxel_volume < threshold
         drop[0] = False
         if not drop.any():
             continue
@@ -73,7 +71,7 @@ def _remove_components(labels, cleaned, voxel_volume, threshold):
     return removed
 
 
-def remove_transient_islands(labels, spacing, max_volume_mm3=20.0, *, mode="3d"):
+def remove_transient_islands(labels, spacing, max_volume_mm3=200.0, *, mode="3d"):
     """Remove small disconnected components, using peak per-frame volume in 4D."""
     labels = np.asarray(labels)
     voxel_volume = float(np.prod(spacing))

@@ -688,8 +688,8 @@ def compute_pwv_groups(
             group_mask = filter_connected_components(
                 group_mask,
                 resolution,
-                mode=getattr(skeleton_params, "cc_filter_mode", "hybrid"),
-                min_volume_mm3=getattr(skeleton_params, "min_cc_volume_mm3", 50.0),
+                mode=getattr(skeleton_params, "cc_filter_mode", "absolute"),
+                min_volume_mm3=getattr(skeleton_params, "min_cc_volume_mm3", 200.0),
                 rel_min_ratio=getattr(skeleton_params, "cc_rel_min_ratio", 0.01),
             )
         if not np.any(group_mask):

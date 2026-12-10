@@ -77,18 +77,23 @@ def _processing_steps(workspace):
     return list(steps.values())
 
 
-def _plane_rule_outcomes(plane_qc):
+def _plane_rule_outcomes(plane_qc, preprocess_qc=None):
     qc = plane_qc.get("plane_layout", plane_qc)
     rejected = [row for row in qc.get("planes", []) if not row.get("valid", True)]
     errors = {row["label_name"]: row.get("reasons", {}) for row in qc.get("errors", [])}
+    mask = {row["label"]: {key: row[key] for key in ("input_union_voxels", "voted_voxels", "retained_group_voxels")
+                           if key in row} for row in (preprocess_qc or {}).get("labels", [])}
     return [
         {
-            "label": row["label_name"], "status": row["status"],
+            "label": row["label_name"], "labelId": row["segmentation_label"], "status": row["status"],
             "requested": row["requested_plane_count"], "placed": row["actual_plane_count"],
             "reason": row.get("reason"), "excluded": row.get("excluded_plane_counts", {}),
             "placements": row.get("placements", []), "condition": row.get("label_presence_condition"),
             "configured_per_path": row.get("plane_count_per_main_path"),
             "failure_reasons": list(errors.get(row["label_name"]) or row.get("selection_warnings", [])),
+            "candidates": row.get("candidates", []), "topologyCandidates": row.get("topology_candidates", []),
+            "groupExcludedCandidates": row.get("group_excluded_candidates", []),
+            "maskCounts": mask.get(row["segmentation_label"], {}),
             "omitted": list(row.get("omitted_positions", [])) + [
                 item for item in rejected if item.get("segmentation_label") == row["segmentation_label"]
             ],
@@ -181,7 +186,7 @@ def build_report_snapshot(workspace, *, images=(), selected_plane_ids=None, qual
         "processing_steps": _processing_steps(workspace) if include_spatial else [],
         "processing_audit": build_processing_audit(audit_groups),
         "extracted_paths": _extracted_paths(workspace) if include_spatial else [],
-        "plane_rule_outcomes": _plane_rule_outcomes(workspace.derived.plane_qc or {}),
+        "plane_rule_outcomes": _plane_rule_outcomes(workspace.derived.plane_qc or {}, workspace.segmentation_preprocess_qc),
         "graph_review_outputs": {group: state.get("graph_review_outputs", {})
                                  for group, state in workspace.multilabel_groups.items()} if include_spatial else {},
         "planes": planes, "quality": quality, "pwv": copy.deepcopy(workspace.derived.pwv_results),

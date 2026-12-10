@@ -321,10 +321,10 @@
 | `brush_radius` | int | `3` | 分割画笔的半径，以编辑网格体素计。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
 | `edit_all_timepoints` | bool | `true` | 将编辑范围扩展到所有期相。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
 | `transient_island_mode` | choice | `"3d"` | 选择逐帧 3D 连通或跨心动周期 4D 连通；后者按分量的单期最大体积判断。 | `autoflow/algorithms/segmentation/temporal_cleanup.py` |
-| `transient_island_max_volume_mm3` | float | `20.0` | 移除体积严格小于阈值的可清理孤岛，单位 mm³。设 0 关闭。 | `autoflow/algorithms/segmentation/temporal_cleanup.py` |
+| `transient_island_max_volume_mm3` | float | `200.0` | 移除体积严格小于阈值的可清理孤岛，单位 mm³。设 0 关闭。 | `autoflow/algorithms/segmentation/temporal_cleanup.py` |
 | `cleanup_4d_components` | bool | `false` | 是否执行跨期连通分量清理。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
 | `cleanup_4d_mode` | string | `"absolute"` | 选择 4D 连通分量保留策略。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
-| `cleanup_4d_min_volume_mm3` | float | `50.0` | 清理 4D 连通分量时使用的最小物理体积（mm³）。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
+| `cleanup_4d_min_volume_mm3` | float | `200.0` | 清理 4D 连通分量时使用的最小物理体积（mm³）。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
 | `mode` | string | `"input"` | Segmentation workflow mode: use input, import an external mask, threshold scalar data, or run the automatic backend. | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
 | `input_source` | string | `"original"` | 选择工作区使用的掩膜来源。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
 | `import_path` | string | `""` | 指定外部分割文件的位置。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
@@ -332,8 +332,8 @@
 | `threshold_value.mode` | string | `"manual"` | manual uses explicit scalar-range percentages; supported automatic modes choose thresholds from the image. | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
 | `threshold_value.min_percent` | float | `10.0` | 阈值范围的下界百分比。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
 | `threshold_value.max_percent` | float | `100.0` | 阈值范围的上界百分比。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
-| `threshold_keep_largest_cc` | bool | `true` | 从阈值结果保留最大连通区域。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
-| `threshold_min_component_volume_mm3` | float | `0.0` | 从阈值结果排除小于设定体积的分量（mm³）。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
+| `threshold_keep_largest_cc` | bool | `false` | 从阈值结果保留最大连通区域。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
+| `threshold_min_component_volume_mm3` | float | `200.0` | 从阈值结果排除小于设定体积的分量（mm³）。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
 | `threshold_closing` | bool | `true` | 对阈值掩膜执行闭运算，填补细小间隙。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
 | `threshold_opening` | bool | `false` | 对阈值掩膜执行开运算，去掉小突起。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
 | `auto_backend` | string | `"nnUNet4D"` | 选择自动分割后端；可用性取决于模型与运行环境。 | `autoflow/algorithms/segmentation/nnunet_static.py; autoflow/ui/segmentation.py` |
@@ -437,7 +437,7 @@
 | `skeleton_color`, `graph_color`, `path_color`, `plane_color` | colour strings | group colour fallback | same | Colour for the corresponding scene object; no numerical effect | same |
 | `scene_color` | colour string | browser colour fallback | same | Compatibility group scene colour used when a per-kind colour is absent | same |
 | `preprocess` | object | inherit skeleton defaults | same | Per-group preprocessing overrides below | `autoflow/algorithms/preprocess.py` |
-| `merge_contacts` | object: target group name → list of label-name/ID pairs | anterior → vertebrobasilar via ipsilateral ICA–PCA and MCA–PCA pairs | `labels.label_groups.<name>` in `labels.json` | Actual contact on the voted 1-mm labels triggers merging; retain restrictions on other cross-group interfaces | `autoflow/algorithms/group_contacts.py`, `autoflow/core/pipeline.py` |
+| `merge_contacts` | object: target group name → list of label-name/ID pairs | anterior → vertebrobasilar via ipsilateral ICA–PCA and MCA–PCA pairs | `labels.label_groups.<name>` in `labels.json` | Observed contact on the voted 1-mm labels can merge groups. The default independent PCA inlet rules suppress those PCA merges. | `autoflow/algorithms/group_contacts.py`, `autoflow/core/pipeline.py` |
 | `preprocess.gaussian_enabled` | bool | inherited | same | Enable Gaussian mask smoothing before extraction | same |
 | `preprocess.gaussian_sigma` | float | inherited | same | Gaussian width in voxels | same |
 | `preprocess.dilation_iters` | int | inherited | same | Grow foreground by morphological iterations | same |
@@ -622,15 +622,15 @@
 | `remove_small_cc` | bool | `true` | 开启后按连通分量的体积规则保留血管。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
 | `special_merge_radius_mm` | float | `1.5` | 特殊接触标签在骨架合并时使用的物理邻域半径（mm）。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
 | `special_contact_labels` | list | `["BCT","LCarotid","LSA","HA","SMA","LRA","RRA"]` | 使用特殊接触处理的解剖标签名单。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
-| `min_cc_volume_mm3` | float | `50.0` | 绝对体积筛选使用的最小连通分量体积（mm³）。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
-| `cc_filter_mode` | string | `"hybrid"` | 选择绝对体积、相对体积、两者组合或只保留最大连通分量。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
+| `min_cc_volume_mm3` | float | `200.0` | 绝对体积筛选使用的最小连通分量体积（mm³）。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
+| `cc_filter_mode` | string | `"absolute"` | 选择绝对体积、相对体积、两者组合或只保留最大连通分量。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
 | `cc_rel_min_ratio` | float | `0.1` | 相对于最大分量的最小体积比例。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
-| `min_edge_points` | int | `9` | 末端小分支的边数门限；调大之前检查需要保留的短分支。 | `autoflow/algorithms/graph.py` |
+| `min_edge_points` | int | `10` | 末端小分支的边数门限；调大之前检查需要保留的短分支。 | `autoflow/algorithms/graph.py` |
 | `graph_connectivity` | int enum: 6, 26 | `26` | 6 只连接共享面的体素；26 还连接共享边或角的体素。 | `autoflow/algorithms/graph.py; autoflow/core/pipeline.py` |
 | `cycle_flow_threshold` | float | `0.25` | 环路候选路径的 Flow-C 一致性门限，低于门限的候选可被删除。 | `autoflow/algorithms/graph_cycles.py` |
 | `cycle_preserve_connectivity` | bool | `true` | 清环时保护连通性及标签覆盖。 | `autoflow/algorithms/graph.py` |
 | `loop_path_cleanup_enabled` | bool | `true` | 对候选环路路径启用额外的清理。 | `autoflow/algorithms/graph.py` |
-| `loop_path_excluded_labels` | array | `["PCA","MCA","ACA","BA"]` | 在环路路径清理中豁免的解剖标签。 | `autoflow/algorithms/graph.py` |
+| `loop_path_excluded_labels` | array | `[]` | Anatomical label names to exempt from whole-path loop cleanup. | `autoflow/algorithms/graph_loop_paths.py` |
 | `loop_path_flow_threshold` | float | `0.6` | 环路路径清理的流动一致性阈值。 | `autoflow/algorithms/graph.py` |
 | `loop_path_preserve_label_contacts` | bool | `false` | 清理环路路径时保护标签间的接触关系。 | `autoflow/algorithms/graph.py` |
 | `junction_cluster_enabled` | bool | `true` | 把符合条件的紧密分叉簇简化，减少局部冗余小环。 | `autoflow/algorithms/graph_junctions.py` |
@@ -1518,7 +1518,7 @@ result = run_case("case.h5", output_dir="results/case", config=config)
 | `--cycle-flow-threshold` | float | 未覆盖 | 环路候选路径的 Flow-C 一致性门限，低于门限的候选可被删除。 |
 | `--cycle-preserve-connectivity` | 开关 | 未覆盖 | 清环时保护连通性及标签覆盖。 |
 | `--no-cycle-preserve-connectivity` | 开关 | 未覆盖 | Allow Flow filtering to split or erase components and eliminate labels; unknown-label edges remain outside filtering. |
-| `--min-edge-points` / `--min-edge-count` | int | 未覆盖 | Minimum retained graph-edge count in a terminal branch (default: 9, removes up to 8 edges); 0 or 1 disables pruning. |
+| `--min-edge-points` / `--min-edge-count` | int | 未覆盖 | Minimum retained graph-edge count in a terminal branch (default: 10, removes up to 9 edges); 0 or 1 disables pruning. |
 | `--seed-ratio` | float | 未覆盖 | 随机比例播种时申请的种子占有效体素的比例。 |
 | `--tube-radius` | float | 未覆盖 | 配置存储管状轨迹的物理半径（mm）。三维流线界面的 Tube diameter 按体素直径输入。 |
 | `--pressure-method` | ppe、ste、least_squares | 未覆盖 | 选择从速度场估计相对压力的算法。 |
@@ -1638,10 +1638,10 @@ result = run_case("case.h5", output_dir="results/case", config=config)
 | `remove_small_cc` | bool | `true` | `AutoFlowConfig`; `skeleton.remove_small_cc` | 开启后按连通分量的体积规则保留血管。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
 | `special_merge_radius_mm` | float | `1.5` | `AutoFlowConfig`; `skeleton.special_merge_radius_mm` | 特殊接触标签在骨架合并时使用的物理邻域半径（mm）。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
 | `special_contact_labels` | Sequence[str] | `["BCT","LCarotid","LSA","HA","SMA","LRA","RRA"]` | `AutoFlowConfig`; `skeleton.special_contact_labels` | 使用特殊接触处理的解剖标签名单。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
-| `min_cc_volume` | float | `50.0` | `AutoFlowConfig`; `skeleton.min_cc_volume_mm3` | 绝对体积筛选使用的最小连通分量体积（mm³）。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
-| `cc_filter_mode` | str | `"hybrid"` | `AutoFlowConfig`; `skeleton.cc_filter_mode` | 选择绝对体积、相对体积、两者组合或只保留最大连通分量。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
+| `min_cc_volume` | float | `200.0` | `AutoFlowConfig`; `skeleton.min_cc_volume_mm3` | 绝对体积筛选使用的最小连通分量体积（mm³）。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
+| `cc_filter_mode` | str | `"absolute"` | `AutoFlowConfig`; `skeleton.cc_filter_mode` | 选择绝对体积、相对体积、两者组合或只保留最大连通分量。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
 | `cc_rel_min_ratio` | float | `0.1` | `AutoFlowConfig`; `skeleton.cc_rel_min_ratio` | 相对于最大分量的最小体积比例。 | `autoflow/algorithms/preprocess.py; autoflow/algorithms/skeleton.py` |
-| `min_edge_points` | int | `9` | `AutoFlowConfig`; `skeleton.min_edge_points` | 末端小分支的边数门限；调大之前检查需要保留的短分支。 | `autoflow/algorithms/graph.py` |
+| `min_edge_points` | int | `10` | `AutoFlowConfig`; `skeleton.min_edge_points` | 末端小分支的边数门限；调大之前检查需要保留的短分支。 | `autoflow/algorithms/graph.py` |
 | `graph_connectivity` | int enum: 6, 26 | `26` | `AutoFlowConfig`; `skeleton.graph_connectivity` | 6 只连接共享面的体素；26 还连接共享边或角的体素。 | `autoflow/algorithms/graph.py` |
 | `cycle_flow_threshold` | float | `0.25` | `AutoFlowConfig`; `skeleton.cycle_flow_threshold` | 环路候选路径的 Flow-C 一致性门限，低于门限的候选可被删除。 | `autoflow/algorithms/graph_cycles.py` |
 | `cycle_preserve_connectivity` | bool | `true` | `AutoFlowConfig`; `skeleton.cycle_preserve_connectivity` | 清环时保护连通性及标签覆盖。 | same |

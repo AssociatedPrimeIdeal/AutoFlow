@@ -24,6 +24,8 @@ The 3D marker offers six animals with a fixed patient-left heart, a labelled cub
 
 Freehand contour editing shows the pen tip and current stroke on the measurement slice. Speed-coloured overlays share the image legend slot during editing. Streamline geometry presets express spacing and tube diameter in voxels with jet as the default colormap. Pathlines add anatomical direction colouring and a half-voxel sampling shortcut for smooth turns.
 
+The shared plane plan places both PCAs at 10%, both MCAs at 20%, and bilateral vertebral and venous outflow planes at 40% and 50%. BA, SMV, SV and both pulmonary daughters use 8 mm at their existing anatomical references. Load **Defaults** in an existing workspace and regenerate planes to apply the offsets. See [default branch rules](../features/planes.md).
+
 The shared plane plan disables automatic measurements for LTS, RTS, SSS and StrS. Enable the labels in a custom plan to place their measurement planes.
 
 Automatic basic metrics use a square-root rule based on the number of plane-phase evaluations, with a serial threshold for small workloads. **Basic Metrics → Maximum processes** overrides the default limit of the available logical CPU count. Skeleton generation keeps each phase of the 1 mm group masks contiguous for component filtering.
@@ -42,9 +44,9 @@ The GUI's **Preprocessing** stage combines segmentation and background correctio
 
 LPCA planes use the anterior-most eligible BA–LPCA transition on a physical fork arm. The entry must lie within eight working voxel lengths of the fork and the continuous LPCA interval must be at least two working voxel lengths long. RPCA planes use the medial BA entry with a superior tie-breaker. If the BA entry cannot be resolved, each PCA uses its unique upstream flow-entry path. Placement uses 10% of the continuous PCA interval from the selected entry. MCA planes use a sustained outward MCA arm when the ICA connection leads into a mixed ACA/PCA junction.
 
-Graph generation supports whole-path loop cleanup immediately after Flow-C. The default `skeleton.json` settings apply a strict C < 0.60 upper bound, allow direct label contacts to disappear, and exclude PCA, MCA, ACA and BA. See [Graph and paths](../features/graph-paths.md) for the run order and the configuration keys.
+Graph generation supports whole-path loop cleanup immediately after Flow-C. The default `skeleton.json` settings apply a strict C < 0.60 upper bound and allow direct label contacts to disappear. Whole-path cleanup now uses an empty default label exclusion list, so PCA, MCA, ACA and BA participate when eligible. See [Graph and paths](../features/graph-paths.md) for the run order and the configuration keys.
 
-The default portal plan places a plane 10 mm upstream of each independent SMV or SV inlet, using the arc-length midpoint for shorter inlets. When SMV and SV share a confirmed three-way skeleton junction, its physical vertex is the distance origin. The resolver can confirm the same junction across short label transitions. The plan places three planes along the common PV trunk before its first liver-side fork. The plane-layout QC records inlets and PV routes that cannot be measured. See [portal plane placement](../features/planes.md#portal-inlets-and-the-common-pv-trunk).
+The default portal plan places a plane 8 mm upstream of each independent SMV or SV inlet, using the arc-length midpoint for shorter inlets. When SMV and SV share a confirmed three-way skeleton junction, its physical vertex is the distance origin. The resolver can confirm the same junction across short label transitions. The plan places three planes along the common PV trunk before its first liver-side fork. The plane-layout QC records inlets and PV routes that cannot be measured. See [portal plane placement](../features/planes.md#portal-inlets-and-the-common-pv-trunk).
 
 ## v2.0.0
 

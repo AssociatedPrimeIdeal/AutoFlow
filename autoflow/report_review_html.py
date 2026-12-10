@@ -158,7 +158,7 @@ def _plane(plane, metric_keys):
     label_name = re.sub(r" \[ID \d+\]$", "", plane["labelName"])
     name = plane["name"] or label_name
     return {"id": plane["id"], "index": plane["index"], "name": name,
-            "p": plane["center"], "normal": plane["normal"], "pathId": plane["pathId"],
+            "p": plane["center"], "normal": plane["normal"], "pathId": plane["pathId"], "labelId": plane["labelId"],
             "series": [series.get(key) or [] for key in metric_keys], "slices": slices,
             "summary": [plane["summary"]["cycleVolume"], metric.get("netflow_forward_mL_beat"),
                         metric.get("netflow_reverse_mL_beat")],
@@ -200,6 +200,7 @@ def render_review_document(snapshot, model, sections, evidence):
               "paths": spatial["paths"] if spatial_on else [],
               "extractedPaths": snapshot.get("extracted_paths", []) if spatial_on else [],
               "planeRules": snapshot.get("plane_rule_outcomes", []) if "qc" in sections else [],
+              "labelNames": {row["id"]: row["name"] for row in model["labelDefinitions"]},
               "surface": _surface(spatial) if spatial_on else [[], [], []],
               "boundary": spatial["segmentation"]["points"] if spatial_on else [],
               "skeleton": spatial["skeleton"] if spatial_on else [],

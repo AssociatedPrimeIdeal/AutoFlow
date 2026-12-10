@@ -1,17 +1,17 @@
-"""Select one label-bounded graph arm; never join arms through a fork."""
+"""Resolve label-bounded branches and anatomically confirmed routes."""
 
 from collections import defaultdict, deque
 
 import networkx as nx
 import numpy as np
 
-from ..plane_rules import PCA_CONNECTION_ANCHORS
+from ..plane_rules import FH_BRANCH_POLICIES, PCA_CONNECTION_ANCHORS
 from ..task_control import check_cancelled
 from .label_trunks import REFERENCE_LABELS
 
 
 BRANCH_ANCHORS = {'label_branch', 'label_reference_branch', 'flow_inlet_branch', 'flow_outlet_branch',
-                  'portal_branch', 'portal_common_trunk', 'portal_inlet', 'mca_ica_exit', 'mpa_connected_trunk', 'ba_pca_shortest_entry'} | PCA_CONNECTION_ANCHORS
+                  'portal_branch', 'portal_common_trunk', 'portal_inlet', 'mca_ica_exit', 'continuous_mca_exit', 'mpa_connected_trunk', 'ba_pca_shortest_entry', 'ba_pca_medial_entry', 'pca_medial_inlet', 'continuous_pca_inlet'} | PCA_CONNECTION_ANCHORS
 
 
 class LabelBranches:
@@ -23,28 +23,33 @@ class LabelBranches:
     def rows(self, value):
         if value in self.cache:
             return self.cache[value]
-        ctx, rows = self.context, []
-        for (index, label), spans in sorted(ctx.spans.items()):
+        rows = []
+        for (index, label), spans in sorted(self.context.spans.items()):
             if label != value:
                 continue
-            info = ctx.infos[index] if index < len(ctx.infos) else {}
-            hierarchy = info.get('hierarchy', {})
             for span in spans:
-                points = np.asarray(ctx.paths[index][span['sample_start']:span['sample_end']+1])
-                if len(points) < 2:
-                    continue
-                ends = tuple(ctx.edges[index][side == 'end'] if span.get('touches_path_'+side) else
-                    (str(info.get('group_name','')), 'label_end', index, span['segment_index'], side)
-                    for side in ('start','end'))
-                radii = ctx.trunk_radii(index, points)
-                dl = np.linalg.norm(np.diff(points,axis=0),axis=1)
-                support = float(np.sum(dl*(.5*(radii[:-1]+radii[1:])+.5*ctx.trunk_spacing.min())**2))
-                rows.append(dict(path_index=index, span=span, points=points, nodes=ends,
-                    closed=ends[0]==ends[1], length_mm=float(dl.sum()), support_mm3=support,
-                    flow_sign=hierarchy.get('flow_sign'), direction_status=hierarchy.get('direction_status'),
-                    group_name=str(info.get('group_name',''))))
+                row = self._interval_row(index, span)
+                if row is not None:
+                    rows.append(row)
         self.cache[value] = rows
         return rows
+
+    def _interval_row(self, index, span):
+        ctx = self.context
+        info = ctx.infos[index] if index < len(ctx.infos) else {}
+        group = str(info.get('group_name', ''))
+        hierarchy = info.get('hierarchy', {})
+        points = np.asarray(ctx.paths[index][span['sample_start']:span['sample_end'] + 1])
+        if len(points) < 2:
+            return None
+        ends = tuple(ctx.edges[index][side == 'end'] if span.get('touches_path_' + side) else
+                     (group, 'label_end', index, span['segment_index'], side) for side in ('start', 'end'))
+        radii = ctx.trunk_radii(index, points)
+        dl = np.linalg.norm(np.diff(points, axis=0), axis=1)
+        support = float(np.sum(dl * (.5 * (radii[:-1] + radii[1:]) + .5 * ctx.trunk_spacing.min()) ** 2))
+        return dict(path_index=index, span=span, points=points, nodes=ends, closed=ends[0] == ends[1],
+                    length_mm=float(dl.sum()), support_mm3=support, flow_sign=hierarchy.get('flow_sign'),
+                    direction_status=hierarchy.get('direction_status'), group_name=group)
 
     @staticmethod
     def identity(row):
@@ -124,14 +129,15 @@ class LabelBranches:
                       'anterior': 'minimum_y_mm'}.get(mode, 'selected_x_mm')
             self.audit.append({endpoint_selection: mode, detail: target, 'candidate_count': len(choices)})
         policy = spec.get('path_selection','unique')
-        if policy == 'hf_longest':
+        if policy in FH_BRANCH_POLICIES:
             eligible = []
             for candidate in choices:
                 delta = np.abs(np.asarray(candidate['branch_end_point_mm']) -
                                np.asarray(candidate['branch_start_point_mm']))
-                if delta[2] > 1e-8 and delta[2] + 1e-8 >= max(delta[0], delta[1]):
-                    candidate['branch_hf_span_mm'] = float(delta[2])
-                    eligible.append(candidate)
+                if policy == 'hf_longest' and (delta[2] <= 1e-8 or delta[2] + 1e-8 < max(delta[0], delta[1])):
+                    continue
+                candidate['branch_hf_span_mm'] = float(delta[2])
+                eligible.append(candidate)
             self.audit.append(dict(hf_candidates=[dict(path_index=c['branch_path_index'],
                 length_mm=c['branch_length_mm'],hf_span_mm=c['branch_hf_span_mm']) for c in eligible]))
             if not eligible:
@@ -336,6 +342,40 @@ class LabelBranches:
                     break
         return list({(c["branch_path_index"], c["branch_segment_index"], c["chain"][0]["reverse"]): c
                      for c in choices}.values())
+
+    def _local_inlet_candidates(self, choice, rows):
+        """Find sustained label intervals immediately attached to an arterial entry."""
+        minimum_mm = 2 * float(self.context.trunk_spacing.min())
+        if len(choice["chain"]) != 1 or choice["branch_length_mm"] >= minimum_mm:
+            return [choice]
+
+        stem, = choice["chain"]
+        reverse, index = stem["reverse"], stem["path_index"]
+        if not stem["span"].get("touches_path_start" if reverse else "touches_path_end"):
+            return []
+        node = self.context.edges[index][not reverse]
+        outlets = [
+            row for row in rows
+            if row["path_index"] != index and not row["closed"]
+            and row["length_mm"] >= minimum_mm and row["flow_sign"] in (-1, 1)
+            and row["nodes"][row["flow_sign"] == -1] == node
+        ]
+        self.audit.append(dict(inlet_stem_path_index=index,
+            local_outlet_path_indices=[row["path_index"] for row in outlets]))
+        return [
+            {
+                **choice, **self.selection(row, reverse=row["flow_sign"] == -1),
+                "anchor_nodes": choice["anchor_nodes"],
+                "boundary_path_indices": choice["boundary_path_indices"],
+                "branch_entry_point_mm": choice.get("branch_entry_point_mm", choice["branch_start_point_mm"]),
+                "branch_inlet_stem_path_index": index,
+            }
+            for row in outlets
+        ]
+
+    def _local_inlet_segment(self, choice, rows):
+        candidates = self._local_inlet_candidates(choice, rows)
+        return candidates[0] if len(candidates) == 1 else None
 
     def _enclosed_reference(self, row, reverse, value, reference):
         """A label island on an arm is not an independent parent vessel."""
@@ -611,10 +651,7 @@ class LabelBranches:
         first = next((label for label in labels if label > 0), None)
         return first == pv
 
-    def flow_endpoint_fallback(self, name, value, spec, missing_reason):
-        inlet = name not in {"SMV", "SV"}
-        endpoint_name = 'flow_start' if inlet else 'flow_end'
-        rows = self.rows(value)
+    def _flow_endpoint_choices(self, rows, inlet, provenance):
         incoming, outgoing, uncertain = defaultdict(set), defaultdict(set), defaultdict(set)
         for index, row in enumerate(rows):
             if row['flow_sign'] in (-1, 1):
@@ -633,36 +670,49 @@ class LabelBranches:
             if neighbours or uncertain[endpoint]-{index}:
                 continue
             selection = self.selection(row, reverse=reverse)
-            effective = dict(spec)
-            effective.pop('connection_fallback', None)
-            effective["path_selection"] = "unique"
-            effective.update(anchor='flow_inlet_branch' if inlet else 'label_branch')
-            if inlet:
-                if effective['position'] in {'fractions', 'random'}:
-                    effective['fraction_reference'] = 'flow_start'
-            elif spec['anchor'] == 'portal_inlet' and spec['position'] == 'fractions':
-                effective['fraction_reference'] = 'flow_end'
-            else:
-                effective['position'] = 'before_end'
-            selection.update(placement_spec=effective, connection_fallback=True,
-                requested_anchor=spec['anchor'], fallback_reason=missing_reason,
-                fallback_endpoint=endpoint_name,
-                branch_selection_anchor='flow_inlet_branch' if inlet else 'flow_outlet_branch')
+            selection.update(provenance)
             choices.append(selection)
-        if spec['anchor'] == 'portal_inlet' and len(choices) > 1:
-            preferred = [choice for choice in choices if self._pv_downstream_of_outlet(choice)]
-            self.audit.append(dict(portal_outlet_candidates=len(choices),
-                                   outlet_candidates_leading_to_pv=len(preferred)))
-            if preferred:
-                choices = preferred
-        missing = 'flow_direction_unavailable' if rows and not any(r['flow_sign'] in (-1,1) for r in rows) else 'flow_endpoint_branch_not_found'
-        effective = choices[0]['placement_spec'] if choices else spec
+        return choices
+
+    def _prefer_portal_outlets(self, choices):
+        if len(choices) <= 1:
+            return choices
+        preferred = [choice for choice in choices if self._pv_downstream_of_outlet(choice)]
+        self.audit.append(dict(portal_outlet_candidates=len(choices),
+                               outlet_candidates_leading_to_pv=len(preferred)))
+        return preferred or choices
+
+    def flow_endpoint_fallback(self, name, value, spec, missing_reason):
+        inlet = name not in {"SMV", "SV"}
+        endpoint_name = 'flow_start' if inlet else 'flow_end'
+        portal = spec['anchor'] == 'portal_inlet'
+        effective = {key: item for key, item in spec.items() if key != 'connection_fallback'}
+        effective.update(path_selection='unique', anchor='flow_inlet_branch' if inlet else 'label_branch')
+        if inlet:
+            if effective['position'] in {'fractions', 'random'}:
+                effective['fraction_reference'] = 'flow_start'
+        elif portal and spec['position'] == 'fractions':
+            effective['fraction_reference'] = 'flow_end'
+        else:
+            effective['position'] = 'before_end'
+        provenance = dict(placement_spec=effective, connection_fallback=True,
+            requested_anchor=spec['anchor'], fallback_reason=missing_reason, fallback_endpoint=endpoint_name,
+            branch_selection_anchor='flow_inlet_branch' if inlet else 'flow_outlet_branch')
+        rows = self.rows(value)
+        choices = self._flow_endpoint_choices(rows, inlet, provenance)
+        if portal:
+            choices = self._prefer_portal_outlets(choices)
+        missing = ('flow_direction_unavailable' if rows and not any(row['flow_sign'] in (-1, 1) for row in rows)
+                   else 'flow_endpoint_branch_not_found')
         chosen, reason = self.choose(choices, effective, missing)
+        point_key = 'branch_start_point_mm' if inlet else 'branch_end_point_mm'
         self.audit.append(dict(connection_fallback='flow_endpoint', fallback_reason=missing_reason,
-            endpoint=endpoint_name, candidate_count=len(choices), selected_count=len(chosen), reason=reason))
+            endpoint=endpoint_name, candidate_count=len(choices), selected_count=len(chosen), reason=reason,
+            endpoint_candidates=[dict(path_index=choice['branch_path_index'],
+                segment_index=choice['branch_segment_index'], point_mm=choice[point_key]) for choice in choices]))
         return chosen, reason
 
-    def resolve(self, name, spec):
+    def resolve(self, name, spec, *, is_supported=None):
         self.audit = []
         value = int(self.context.labels.get(name,int(name) if str(name).isdigit() else 0))
         rows = self.rows(value)
@@ -685,6 +735,18 @@ class LabelBranches:
                     selection.update(placement_spec=effective, requested_anchor=anchor,
                         connection_fallback=True, fallback_reason=reason, fallback_endpoint='flow_end')
                 return choices, outcome
+        elif anchor == 'pca_medial_inlet':
+            from .ba_pca import independent_pca_inlet
+
+            choices, reason = independent_pca_inlet(self, name, value, spec)
+        elif anchor == 'continuous_pca_inlet':
+            from .pca_trunks import continuous_pca_inlet
+
+            choices, reason = continuous_pca_inlet(self, name, value, spec, is_supported)
+        elif anchor == 'ba_pca_medial_entry':
+            from .ba_pca import medial_pca_entry
+
+            choices, reason = medial_pca_entry(self, name, value, spec)
         elif anchor == 'ba_pca_shortest_entry':
             from .ba_pca import shortest_ba_pca_entry
             choices, reason = shortest_ba_pca_entry(self, value)
@@ -708,6 +770,9 @@ class LabelBranches:
             choices, reason = self.portal(spec)
         elif anchor in {'portal_common_trunk', 'portal_inlet'}:
             choices, reason = self.portal_routes(name, spec)
+        elif anchor == "continuous_mca_exit":
+            choices, reason = self.references(name, value, dict(spec, anchor="mca_ica_exit"))
+            choices = [self._local_inlet_segment(choice, rows) or choice for choice in choices]
         elif anchor in {'label_reference_branch', 'mca_ica_exit'}:
             choices,reason = self.references(name,value,spec)
         elif name == "BA" and spec.get("path_selection") == "hf_longest" and (options := self._junction_options(
@@ -747,7 +812,7 @@ class LabelBranches:
                         uncertain[node].add(index)
             choices = []
             for index,row in enumerate(rows):
-                if directed and row['flow_sign'] not in (-1,1):
+                if directed and row['flow_sign'] not in (-1,1) and spec.get("flow_direction_fallback") != "midpoint":
                     continue
                 reverse = row['flow_sign']==-1
                 flow_start = int(reverse)

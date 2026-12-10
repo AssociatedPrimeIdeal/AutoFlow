@@ -395,8 +395,8 @@ def preprocess_mask_for_skeleton(mask_3d, params=None, resolution=None, *, retur
         resolution = np.array([1.0, 1.0, 1.0])
     resolution = np.asarray(resolution, dtype=float).reshape(3)
     component_options = dict(
-        mode=getattr(params, "cc_filter_mode", "hybrid"),
-        min_volume_mm3=getattr(params, "min_cc_volume_mm3", 50.0),
+        mode=getattr(params, "cc_filter_mode", "absolute"),
+        min_volume_mm3=getattr(params, "min_cc_volume_mm3", 200.0),
         rel_min_ratio=getattr(params, "cc_rel_min_ratio", 0.10),
         connectivity=SKELETON_CC_CONNECTIVITY,
     )

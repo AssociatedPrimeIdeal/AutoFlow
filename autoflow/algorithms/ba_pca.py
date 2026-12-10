@@ -1,11 +1,11 @@
-"""Select a PCA inlet using only the route from the inferior BA endpoint."""
+"""Resolve PCA entries from the BA route, ipsilateral ICA, or measured inflow."""
 from collections import defaultdict
 
 import networkx as nx
 import numpy as np
 
 
-def shortest_ba_pca_entry(branches, value):
+def enumerate_ba_entries(branches, value):
     from .planes import _sample_path_labels
 
     context = branches.context
@@ -107,6 +107,85 @@ def shortest_ba_pca_entry(branches, value):
     ]})
     if not candidates:
         return [], "ba_pca_entry_unreachable"
+    return candidates, ""
+
+
+def shortest_ba_pca_entry(branches, value):
+    candidates, reason = enumerate_ba_entries(branches, value)
+    if not candidates:
+        return [], reason
     shortest = min(row["branch_ba_distance_mm"] for row in candidates)
     selected = [row for row in candidates if abs(row["branch_ba_distance_mm"] - shortest) <= 1e-6]
     return (selected, "") if len(selected) == 1 else ([], "ambiguous_ba_pca_entry")
+
+
+def independent_pca_inlet(branches, name, value, spec):
+    rows = branches.rows(value)
+    effective = dict(spec, anchor="flow_inlet_branch", fraction_reference="flow_start")
+    provenance = dict(placement_spec=effective, branch_selection_anchor="flow_inlet_branch")
+    candidates = branches._flow_endpoint_choices(rows, True, provenance)
+    reason = ("flow_direction_unavailable" if rows and not any(row["flow_sign"] in (-1, 1) for row in rows)
+              else "flow_endpoint_branch_not_found")
+    return _select_medial_entry(branches, name, candidates, "flow_inlet", reason, independent=True)
+
+
+def medial_pca_entry(branches, name, value, spec):
+    candidates, reason = enumerate_ba_entries(branches, value)
+    source = "ba_route"
+    if not candidates and spec.get("connection_fallback") == "flow_endpoint":
+        parents = ("LICA", "LCarotid") if name == "LPCA" else ("RICA",)
+        candidates, _ = branches.references(name, value, dict(
+            spec, anchor="label_reference_branch", path_selection="all",
+            reference_labels=parents, _topological_only=True,
+        ))
+        source = "ipsilateral_ica"
+        if candidates:
+            for candidate in candidates:
+                candidate.update(connection_fallback=True, requested_anchor=spec["anchor"], fallback_reason=reason)
+        else:
+            source = "flow_inlet"
+            effective = dict(spec, anchor="flow_inlet_branch", path_selection="unique", fraction_reference="flow_start")
+            provenance = dict(placement_spec=effective, connection_fallback=True, requested_anchor=spec["anchor"],
+                              fallback_reason=reason, fallback_endpoint="flow_start",
+                              branch_selection_anchor="flow_inlet_branch")
+            rows = branches.rows(value)
+            candidates = branches._flow_endpoint_choices(rows, True, provenance)
+            reason = ("flow_direction_unavailable" if rows and not any(row["flow_sign"] in (-1, 1) for row in rows)
+                      else "flow_endpoint_branch_not_found")
+    return _select_medial_entry(branches, name, candidates, source, reason)
+
+
+def _select_medial_entry(branches, name, candidates, source, reason, *, independent=False):
+    from .pca_skeleton import medial_coordinate
+
+    if not candidates:
+        return [], reason
+
+    for candidate in candidates:
+        anchor_nodes = candidate["anchor_nodes"]
+        point = candidate.get("branch_entry_point_mm")
+        if point is None:
+            point = anchor_nodes[0]["point_mm"] if anchor_nodes else candidate["branch_start_point_mm"]
+        candidate["branch_entry_point_mm"] = point
+
+    def rank(candidate):
+        tie_break = (-candidate["branch_length_mm"] if independent
+                     else candidate.get("branch_ba_distance_mm", float("inf")))
+        return round(medial_coordinate(name, candidate["branch_entry_point_mm"][0]), 5), round(tie_break, 6)
+
+    best = min(rank(candidate) for candidate in candidates)
+    winners = [candidate for candidate in candidates if rank(candidate) == best]
+    selected = winners[0] if len(winners) == 1 else None
+    branches.audit.append({"medial_entry": {
+        "source": source,
+        "selected_path": selected["branch_path_index"] if selected is not None else None,
+        "candidates": [{"path_index": candidate["branch_path_index"],
+                        "segment_index": candidate["branch_segment_index"],
+                        "point_mm": candidate["branch_entry_point_mm"],
+                        "ba_distance_mm": candidate.get("branch_ba_distance_mm")}
+                       for candidate in candidates],
+    }})
+    if selected is None:
+        return [], "ambiguous_label_branch" if independent else "ambiguous_ba_pca_entry"
+    selected.update(path_selection="medial_pca_entry", branch_pca_entry_source=source)
+    return [selected], ""

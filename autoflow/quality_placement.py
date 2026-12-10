@@ -5,7 +5,8 @@ from .algorithms.placement_warnings import placement_warning_codes
 EXPLANATIONS = {
     'plane_mode_fallback': 'The requested by-label plan could not use a label map or numeric label rules; global per-path fixed-step placement was used.',
     'connection_anchor_fallback': 'No observed connection was usable in this component; the configured alternate anchor was used.',
-    'short_interval_midpoint': 'The interval is shorter than twice the requested offset; placement moved to its midpoint.',
+    'short_interval_midpoint': 'The requested offset exceeds the interval length, so the plane uses its midpoint.',
+    'flow_direction_midpoint': 'Flow direction is unavailable on the selected branch, so the plane uses its midpoint.',
     'placement_search_shift': 'The nominal position failed geometry/support checks; the plane moved within the same label interval.',
     'conditional_level_fallback': 'The requested neighbouring labels were not connected; the configured alternate label level was used.',
     'multiple_connection_anchors': 'One label rule expanded onto several observed connections; confirm that all locations are intended.',

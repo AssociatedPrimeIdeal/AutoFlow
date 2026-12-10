@@ -1213,8 +1213,8 @@ def build_base_workspace():
         ws.plane_gen_params.plane_mode = "count"
         ws.plane_gen_params.plane_count = 1
     ws.skeleton_params.remove_small_cc = globals().get("REMOVE_SMALL_CC", True)
-    ws.skeleton_params.min_cc_volume_mm3 = globals().get("MIN_CC_VOLUME", 50.0)
-    ws.skeleton_params.cc_filter_mode = globals().get("CC_FILTER_MODE", "hybrid")
+    ws.skeleton_params.min_cc_volume_mm3 = globals().get("MIN_CC_VOLUME", 200.0)
+    ws.skeleton_params.cc_filter_mode = globals().get("CC_FILTER_MODE", "absolute")
     ws.skeleton_params.cc_rel_min_ratio = globals().get("CC_REL_MIN_RATIO", 0.10)
     ws.streamline_params.max_steps = globals().get("MAX_STEPS", 200)
     ws.streamline_params.min_seeds = globals().get("MIN_SEEDS", 50)

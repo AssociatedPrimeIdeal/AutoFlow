@@ -16,8 +16,9 @@ def build_label_plane_candidates(paths, segmentation_labels, label_map, *,
                                  spacing=(1, 1, 1), origin=(0, 0, 0), path_info=None,
                                  smoothing_window=None, smoothing_polyorder=2, inter_time=10,
                                  _prepared_centerlines=None, smoothing_contexts=None,
+                                 labels_by_path_group=None, group_excluded_candidates=None,
                                  **smoothing_kwargs):
-    """Preserve graph identity and every contiguous label-contained segment."""
+    """Collect contiguous label intervals on paths owned by the label's group."""
     if np.asarray(segmentation_labels).ndim != 3:
         raise ValueError("Label plane placement requires a 3-D majority-voted segmentation")
     smooth_paths, candidates = [], {}
@@ -50,10 +51,17 @@ def build_label_plane_candidates(paths, segmentation_labels, label_map, *,
         _, runs = _label_runs(smooth, segmentation_labels, spacing, origin, neighborhood=0)
         endpoint_labels = _sample_path_labels(points[[0, -1]], segmentation_labels, spacing, origin)
         info = infos[path_index] if path_index < len(infos) else {}
+        group_name = str(info.get("group_name", ""))
+        group_labels = (labels_by_path_group or {}).get(group_name)
         segment_counts = {}
         for run_index, (label, lo, hi, _length) in enumerate(runs):
             if hi <= lo or cumulative[hi] - cumulative[lo] <= 1e-8:
                 continue
+            destination = candidates
+            if group_labels is not None and label not in group_labels:
+                if group_excluded_candidates is None:
+                    continue
+                destination = group_excluded_candidates
             segment_index = segment_counts.get(label, 0)
             segment_counts[label] = segment_index + 1
             touches_start = (run_index == 0 and int(endpoint_labels[0]) == label
@@ -62,7 +70,7 @@ def build_label_plane_candidates(paths, segmentation_labels, label_map, *,
                            and cumulative[-1] - cumulative[hi] <= tolerance)
             start_node = int(info.get("start_node", -1)) if touches_start else -1
             end_node = int(info.get("end_node", -1)) if touches_end else -1
-            candidates.setdefault(int(label), []).append({
+            destination.setdefault(int(label), []).append({
                 "path_index": path_index, "segment_index": segment_index,
                 "label_level": (info.get("hierarchy", {}).get("label_local_levels", {}).get(str(label)) + 1
                     if info.get("hierarchy", {}).get("label_local_levels", {}).get(str(label)) is not None else None),
@@ -73,7 +81,7 @@ def build_label_plane_candidates(paths, segmentation_labels, label_map, *,
                 "length_mm": float(cumulative[hi] - cumulative[lo]),
                 "smoothing_label_restored_samples": int(np.count_nonzero(restored)),
                 "start_point": smooth[lo].tolist(), "end_point": smooth[hi].tolist(),
-                "group_name": str(info.get("group_name", "")),
+                "group_name": group_name,
                 "start_node": start_node, "end_node": end_node,
                 "touches_path_start": bool(touches_start), "touches_path_end": bool(touches_end),
                 "junction_nodes": sorted({node for node in (start_node, end_node) if node >= 0}),
@@ -83,7 +91,8 @@ def build_label_plane_candidates(paths, segmentation_labels, label_map, *,
     return smooth_paths, candidates
 
 
-def _matched_label_plane_candidates(paths, segmentation_labels, label_map, **kwargs):
+def _matched_label_plane_candidates(paths, segmentation_labels, label_map, *,
+                                    group_excluded_candidates=None, **kwargs):
     """Use matched samples for unsmoothed topology and smoothed placement.
 
     Keep the existing point-window smoothing and interpolation. Prepare each
@@ -112,6 +121,7 @@ def _matched_label_plane_candidates(paths, segmentation_labels, label_map, **kwa
         _prepared_centerlines=prepared)
     topology_paths, topology_candidates = build_label_plane_candidates(
         paths, segmentation_labels, label_map, **kwargs,
+        group_excluded_candidates=group_excluded_candidates,
         _prepared_centerlines=[(dense, dense) for dense, _smooth in prepared])
     return placement_paths, candidates, topology_paths, topology_candidates
 
@@ -241,13 +251,16 @@ def _select_main_paths(options, paths, smooth_paths, side, flow, mask, spacing, 
 def generate_label_planes(paths, segmentation_labels, label_map, rules, *,
                           flow_xyzt3=None, segmask_binary_4d=None, fork_points=None,
                           branch_labels_3d=None, filter_defaults=None, flow_spacing=None,
-                          source_segmentation=None, **kwargs):
-    """Generate label-specific planes and apply any case-level label condition."""
+                          source_segmentation=None, labels_by_path_group=None, **kwargs):
+    """Generate label-specific planes using active group memberships when supplied."""
     rules = normalize_label_plane_rules(rules)
     # Root identity and placement share sample indices. Only placement uses
     # smoothing; root selection continues to use the unsmoothed geometry.
+    group_excluded_candidates = {}
+    geometry_kwargs = dict(kwargs, labels_by_path_group=labels_by_path_group)
     smooth_paths, candidates, topology_paths, topology_candidates = _matched_label_plane_candidates(
-        paths, segmentation_labels, label_map, **kwargs)
+        paths, segmentation_labels, label_map, group_excluded_candidates=group_excluded_candidates,
+        **geometry_kwargs)
     from .landmark_planes import ConnectionGraph, generate_landmark_label_planes
     context_kwargs = dict(segmentation_labels=segmentation_labels, spacing=kwargs.get('spacing',(1,1,1)),
         origin=kwargs.get('origin',(0,0,0)), radius_contexts=kwargs.get('smoothing_contexts'))
@@ -289,20 +302,24 @@ def generate_label_planes(paths, segmentation_labels, label_map, rules, *,
         placement_paths = smooth_paths
         label_candidates, label_topology_candidates = candidates, topology_candidates
         label_topology_paths = topology_paths
+        label_group_exclusions = group_excluded_candidates
         if any(rule[key] is not None for key in ("smoothing_window", "smoothing_polyorder", "inter_time", *SMOOTHING_DEFAULTS)):
-            geometry_kwargs = dict(kwargs)
+            rule_geometry_kwargs = dict(geometry_kwargs)
+            label_group_exclusions = {}
             density = rule["inter_time"] or kwargs.get("inter_time", 10)
             window = (rule["smoothing_window"] if rule["smoothing_window"] is not None else
                       (kwargs.get("smoothing_window") or 15) / kwargs.get("inter_time", 10))
-            geometry_kwargs.update(inter_time=density, smoothing_window=max(1, int(round(window * density))),
+            rule_geometry_kwargs.update(inter_time=density, smoothing_window=max(1, int(round(window * density))),
                 smoothing_polyorder=rule["smoothing_polyorder"] if rule["smoothing_polyorder"] is not None
                 else kwargs.get("smoothing_polyorder", 2))
-            geometry_kwargs.update({key: rule[key] for key in SMOOTHING_DEFAULTS if rule[key] is not None})
+            rule_geometry_kwargs.update({key: rule[key] for key in SMOOTHING_DEFAULTS if rule[key] is not None})
             placement_paths, label_candidates, label_topology_paths, label_topology_candidates = _matched_label_plane_candidates(
-                paths, segmentation_labels, label_map, **geometry_kwargs)
+                paths, segmentation_labels, label_map, group_excluded_candidates=label_group_exclusions,
+                **rule_geometry_kwargs)
         options = label_candidates.get(value, [])
         topology_options = label_topology_candidates.get(value, [])
-        for candidate in options + topology_options:
+        group_exclusions = label_group_exclusions.get(value, [])
+        for candidate in options + topology_options + group_exclusions:
             candidate["segmentation_label"] = value
         qc = {"label_name": name, "segmentation_label": value,
               "plane_count_per_main_path": int(rule["plane_count"]), "main_path": rule.get("main_path", "landmark"),
@@ -310,6 +327,8 @@ def generate_label_planes(paths, segmentation_labels, label_map, rules, *,
               "requested_plane_count": 0, "actual_plane_count": 0,
               "rule": dict(rule), "candidates": options, "topology_candidates": topology_options,
               "status": "label_absent"}
+        if group_exclusions:
+            qc["group_excluded_candidates"] = group_exclusions
         if condition_applied is not None:
             qc["label_presence_condition_applied"] = condition_applied
             qc["label_presence_condition"] = {"required": condition["labels"],
@@ -321,7 +340,8 @@ def generate_label_planes(paths, segmentation_labels, label_map, rules, *,
         if value not in present:
             continue
         if not topology_options:
-            qc.update(status="no_label_path", reason="no_label_path", requested_plane_count=int(rule["plane_count"]))
+            reason = "no_label_path_in_vessel_group" if group_exclusions else "no_label_path"
+            qc.update(status="no_label_path", reason=reason, requested_plane_count=int(rule["plane_count"]))
             continue
         if rule["plane_mode"] == "landmark":
             context = connection_graph

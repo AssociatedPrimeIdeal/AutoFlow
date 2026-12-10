@@ -177,7 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="min_edge_points",
         type=int,
         default=None,
-        help="Minimum retained graph-edge count in a terminal branch (default: 9, removes up to 8 edges); 0 or 1 disables pruning.",
+        help="Minimum retained graph-edge count in a terminal branch (default: 10, removes up to 9 edges); 0 or 1 disables pruning.",
     )
 
     parser.add_argument("--seed-ratio", type=float, default=None, help="Seed ratio for streamline rendering.")

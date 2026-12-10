@@ -114,7 +114,7 @@ def generate_threshold_segmentation(
     scalar_name="pcmra",
     threshold="auto",
     keep_largest_cc=False,
-    min_component_volume_mm3=0.0,
+    min_component_volume_mm3=200.0,
     closing=False,
     opening=False,
 ):

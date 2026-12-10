@@ -34,7 +34,8 @@ def _edge_is_in_label(points, label, segmentation_labels, spacing, origin=(0, 0,
 
 
 def build_graph_from_points(points, spacing, connectivity=26, *, segmentation_labels=None, origin=(0, 0, 0),
-                            separated_label_values=(), blocked_label_pairs=(), triangle_records=None, review_stages=None):
+                            separated_label_values=(), blocked_label_pairs=(), face_only_label_pairs=(),
+                            triangle_records=None, review_stages=None):
     """Connect voxel-center skeleton points by face (6) or face/edge/corner (26)."""
     connectivity = validate_graph_connectivity(connectivity)
     points = np.asarray(points, dtype=float).reshape(-1, 3)
@@ -54,7 +55,8 @@ def build_graph_from_points(points, spacing, connectivity=26, *, segmentation_la
     edges = np.asarray(pairs, dtype=int).reshape(-1, 2) if len(pairs) > 0 else np.empty((0, 2), dtype=int)
     separated = {int(value) for value in separated_label_values if int(value) > 0}
     blocked = {frozenset(map(int, pair)) for pair in blocked_label_pairs}
-    if segmentation_labels is not None and (len(separated) > 1 or blocked) and len(edges):
+    face_only = {frozenset(map(int, pair)) for pair in face_only_label_pairs}
+    if segmentation_labels is not None and (len(separated) > 1 or blocked or face_only) and len(edges):
         # Separate skeleton passes must not acquire direct branch-to-branch
         # contacts when the merged point set is searched for voxel neighbors.
         # Trunk interfaces are retained: only two distinct configured branch
@@ -64,8 +66,12 @@ def build_graph_from_points(points, spacing, connectivity=26, *, segmentation_la
             ends = points[[left, right]]
             count = max(3, int(np.ceil(np.max(np.abs((ends[1] - ends[0]) / spacing)) * 4)) + 1)
             samples = ends[0] + np.linspace(0., 1., count)[:, None] * (ends[1] - ends[0])
-            values = set(_sample_graph_labels(samples, segmentation_labels, spacing, origin))
-            keep.append(len(values & separated) < 2 and not any(pair <= values for pair in blocked))
+            sampled = _sample_graph_labels(samples, segmentation_labels, spacing, origin)
+            values = set(sampled)
+            endpoint_labels = frozenset((sampled[0], sampled[-1]))
+            crosses_face = np.count_nonzero(np.abs(scaled[right] - scaled[left]) > 1e-7) == 1
+            keep.append(len(values & separated) < 2 and not any(pair <= values for pair in blocked)
+                        and (endpoint_labels not in face_only or crosses_face))
         edges = edges[np.asarray(keep, dtype=bool)]
     graph = GraphData(points=points, edges=edges)
     if review_stages is not None:
@@ -171,16 +177,18 @@ def remove_terminal_rings(graph):
     return GraphData(points=graph.points[keep], edges=remap[graph.edges[keep_edges]]), records
 
 
-def remove_short_terminal_branches(graph, min_edge_points=9, *, min_edge_count=None, records=None):
+def remove_short_terminal_branches(graph, min_edge_points=10, *, min_edge_count=None, records=None):
     """Remove short terminal branches from a skeleton graph.
 
     The graph built from voxel skeleton points contains one graph edge per
     pair of neighbouring skeleton points.  This helper therefore measures a
     terminal branch by the number of consecutive graph edges from a degree-1
     endpoint to the next junction (or to the other endpoint of a simple
-    component). The default removes arms with up to eight edges and retains
-    nine-edge arms. Junction-to-junction links are preserved. ``min_edge_count``
-    is accepted as a descriptive alias for callers that use edge terminology.
+    component). The default removes arms with up to nine edges and retains
+    ten-edge arms. Each round removes the short arms found in its input graph,
+    then rechecks node degrees so newly exposed short arms can be removed.
+    Junction-to-junction links survive while both ends are junctions.
+    ``min_edge_count`` is accepted as an alias for ``min_edge_points``.
 
     After removal, retained nodes are compacted and reindexed.  The original
     skeleton mask and points remain available separately for visualization.
@@ -190,61 +198,61 @@ def remove_short_terminal_branches(graph, min_edge_points=9, *, min_edge_count=N
     try:
         threshold = int(min_edge_points)
     except (TypeError, ValueError):
-        threshold = 9
+        threshold = 10
     threshold = max(0, threshold)
     if threshold <= 1 or len(getattr(graph, "edges", [])) == 0:
         return graph
 
-    G = graph_to_networkx(graph)
-    if G.number_of_edges() == 0:
-        return graph
+    network = graph_to_networkx(graph)
+    removed_edges = set()
 
-    degree = dict(G.degree())
-    endpoints = sorted(int(node) for node, value in degree.items() if int(value) == 1)
-    visited_edges = set()
-    edges_to_remove = set()
+    while True:
+        degree = dict(network.degree())
+        endpoints = sorted(node for node, count in degree.items() if count == 1)
+        visited_edges = set()
+        short_edges = set()
 
-    for start in endpoints:
-        for neighbor in sorted(G.neighbors(start)):
-            first_edge = tuple(sorted((int(start), int(neighbor))))
+        for start in endpoints:
+            neighbor = next(iter(network[start]))
+            first_edge = tuple(sorted((start, neighbor)))
             if first_edge in visited_edges:
                 continue
-            path_edges = []
-            path_nodes = [int(start), int(neighbor)] if records is not None else None
-            previous = int(start)
-            current = int(neighbor)
+            path_edges = [first_edge]
+            path_nodes = [start, neighbor]
+            previous, current = start, neighbor
             visited_edges.add(first_edge)
-            path_edges.append(first_edge)
 
-            # Walk until the next endpoint, a junction, or a malformed graph
-            # boundary.  Degree-2 nodes are the interior of one logical arm.
-            while int(degree.get(current, 0)) == 2:
-                neighbors = sorted(int(value) for value in G.neighbors(current))
-                next_nodes = [value for value in neighbors if value != previous]
+            # Degree-two nodes are the interior of a single arm.
+            while degree[current] == 2:
+                next_nodes = sorted(node for node in network[current] if node != previous)
                 if not next_nodes:
                     break
-                nxt = int(next_nodes[0])
+                nxt = next_nodes[0]
                 edge = tuple(sorted((current, nxt)))
                 if edge in visited_edges:
                     break
                 path_edges.append(edge)
-                if path_nodes is not None:
-                    path_nodes.append(nxt)
+                path_nodes.append(nxt)
                 visited_edges.add(edge)
                 previous, current = current, nxt
 
             if len(path_edges) < threshold:
-                edges_to_remove.update(path_edges)
+                short_edges.update(path_edges)
                 if records is not None:
                     records.append({"decision": "removed", "reason": f"{len(path_edges)} edges, minimum {threshold}",
                                     "points_mm": np.asarray(graph.points)[path_nodes].tolist()})
 
-    if not edges_to_remove:
+        if not short_edges:
+            break
+        network.remove_edges_from(short_edges)
+        removed_edges.update(short_edges)
+
+    if not removed_edges:
         return graph
     retained_edges = [
         (int(edge[0]), int(edge[1]))
         for edge in np.asarray(graph.edges, dtype=int).reshape(-1, 2)
-        if tuple(sorted((int(edge[0]), int(edge[1])))) not in edges_to_remove
+        if tuple(sorted((int(edge[0]), int(edge[1])))) not in removed_edges
     ]
     if not retained_edges:
         return GraphData()

@@ -1,5 +1,6 @@
 {
   "geometry_spacing_mm": 1.0,
+  "posterior_split_pca": false,
   "remove_small_cc": true,
   "special_merge_radius_mm": 1.5,
   "special_contact_labels": [
@@ -11,15 +12,15 @@
     "LRA",
     "RRA"
   ],
-  "min_cc_volume_mm3": 50.0,
-  "cc_filter_mode": "hybrid",
+  "min_cc_volume_mm3": 200.0,
+  "cc_filter_mode": "absolute",
   "cc_rel_min_ratio": 0.1,
-  "min_edge_points": 9,
+  "min_edge_points": 10,
   "graph_connectivity": 26,
   "cycle_flow_threshold": 0.25,
   "cycle_preserve_connectivity": true,
   "loop_path_cleanup_enabled": true,
-  "loop_path_excluded_labels": ["PCA", "MCA", "ACA", "BA"],
+  "loop_path_excluded_labels": [],
   "loop_path_flow_threshold": 0.60,
   "loop_path_preserve_label_contacts": false,
   "junction_cluster_enabled": true,

@@ -68,10 +68,9 @@
         {
           "anchor": "label_reference_branch",
           "path_selection": "unique",
-          "position": "fractions",
-          "fractions": [
-            0.3
-          ],
+          "position": "fixed_spacing",
+          "count": 1,
+          "spacing_mm": 8.0,
           "connection_fallback": "flow_endpoint"
         }
       ]
@@ -83,10 +82,9 @@
         {
           "anchor": "label_reference_branch",
           "path_selection": "unique",
-          "position": "fractions",
-          "fractions": [
-            0.3
-          ],
+          "position": "fixed_spacing",
+          "count": 1,
+          "spacing_mm": 8.0,
           "connection_fallback": "flow_endpoint"
         }
       ]
@@ -125,9 +123,9 @@
           "path_selection": "all",
           "position": "fractions",
           "fractions": [
-            0.1,
+            0.2,
             0.3,
-            0.5
+            0.4
           ]
         }
       ]
@@ -142,9 +140,9 @@
           "path_selection": "all",
           "position": "fractions",
           "fractions": [
-            0.1,
+            0.2,
             0.3,
-            0.5
+            0.4
           ]
         }
       ]
@@ -173,7 +171,7 @@
           "anchor": "portal_inlet",
           "connection_fallback": "flow_endpoint",
           "position": "near",
-          "offset_mm": 10.0
+          "offset_mm": 8.0
         }
       ]
     },
@@ -185,7 +183,7 @@
           "anchor": "portal_inlet",
           "connection_fallback": "flow_endpoint",
           "position": "near",
-          "offset_mm": 10.0
+          "offset_mm": 8.0
         }
       ]
     },
@@ -199,7 +197,7 @@
           "path_selection": "unique",
           "position": "fractions",
           "fractions": [
-            0.3,
+            0.4,
             0.5
           ],
           "inlet_selection": "lowest_z"
@@ -216,7 +214,7 @@
           "path_selection": "unique",
           "position": "fractions",
           "fractions": [
-            0.3,
+            0.4,
             0.5
           ],
           "inlet_selection": "lowest_z"
@@ -233,8 +231,8 @@
           "path_selection": "unique",
           "position": "fractions",
           "fractions": [
-            0.2,
-            0.4
+            0.4,
+            0.5
           ],
           "inlet_selection": "lowest_z"
         }
@@ -247,11 +245,10 @@
         {
           "anchor": "label_branch",
           "scope": "label",
-          "path_selection": "hf_longest",
-          "position": "fractions",
-          "fractions": [
-            0.5
-          ]
+          "path_selection": "longest_fh_span",
+          "position": "after_start",
+          "offset_mm": 8.0,
+          "flow_direction_fallback": "midpoint"
         }
       ]
     },
@@ -316,8 +313,7 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "ba_pca_shortest_entry",
-          "connection_fallback": "flow_endpoint",
+          "anchor": "continuous_pca_inlet",
           "position": "fractions",
           "fractions": [
             0.1
@@ -330,8 +326,7 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "ba_pca_shortest_entry",
-          "connection_fallback": "flow_endpoint",
+          "anchor": "continuous_pca_inlet",
           "position": "fractions",
           "fractions": [
             0.1
@@ -344,12 +339,12 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "mca_ica_exit",
+          "anchor": "continuous_mca_exit",
           "connection_fallback": "flow_endpoint",
           "path_selection": "unique",
           "position": "fractions",
           "fractions": [
-            0.1
+            0.2
           ]
         }
       ]
@@ -359,12 +354,12 @@
       "plane_count": 1,
       "placements": [
         {
-          "anchor": "mca_ica_exit",
+          "anchor": "continuous_mca_exit",
           "connection_fallback": "flow_endpoint",
           "path_selection": "unique",
           "position": "fractions",
           "fractions": [
-            0.1
+            0.2
           ]
         }
       ]
@@ -390,10 +385,15 @@
       "placements": [
         {
           "anchor": "label_reference_branch",
+          "reference_labels": [
+            "AAO",
+            "ARCH"
+          ],
           "connection_fallback": "flow_endpoint",
           "path_selection": "unique",
+          "inlet_selection": "lowest_z",
           "position": "near",
-          "offset_mm": 10.0
+          "offset_mm": 5.0
         }
       ]
     },
@@ -407,8 +407,8 @@
           "path_selection": "unique",
           "position": "fractions",
           "fractions": [
-            0.2,
-            0.4
+            0.4,
+            0.5
           ],
           "inlet_selection": "lowest_z"
         }
@@ -426,9 +426,11 @@
               "AAO",
               "ARCH"
             ],
+            "connection_fallback": "flow_endpoint",
             "path_selection": "unique",
+            "inlet_selection": "lowest_z",
             "position": "near",
-            "offset_mm": 10.0
+            "offset_mm": 5.0
           }
         ]
       }
@@ -439,10 +441,15 @@
       "placements": [
         {
           "anchor": "label_reference_branch",
+          "reference_labels": [
+            "AAO",
+            "ARCH"
+          ],
           "connection_fallback": "flow_endpoint",
           "path_selection": "unique",
+          "inlet_selection": "lowest_z",
           "position": "near",
-          "offset_mm": 10.0
+          "offset_mm": 5.0
         }
       ]
     },
@@ -456,8 +463,8 @@
           "path_selection": "unique",
           "position": "fractions",
           "fractions": [
-            0.2,
-            0.4
+            0.4,
+            0.5
           ],
           "fraction_reference": "flow_end",
           "outlet_selection": "lowest_z"
@@ -474,8 +481,8 @@
           "path_selection": "unique",
           "position": "fractions",
           "fractions": [
-            0.2,
-            0.4
+            0.4,
+            0.5
           ],
           "fraction_reference": "flow_end",
           "outlet_selection": "lowest_z"

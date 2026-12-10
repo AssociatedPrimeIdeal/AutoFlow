@@ -792,18 +792,20 @@ def test_loop_path_cleanup_phantom_preserves_excluded_label_chains(monkeypatch):
     labels[tuple(points[4:8].astype(int).T)] = 2
     ws = apply_config_bundle_to_workspace(Workspace(), load_config_bundle())
     assert ws.skeleton_params.loop_path_cleanup_enabled
-    assert ws.skeleton_params.loop_path_excluded_labels == ["PCA", "MCA", "ACA", "BA"]
+    assert ws.skeleton_params.loop_path_excluded_labels == []
+    assert type(ws.skeleton_params).from_dict({}).loop_path_excluded_labels == []
     assert ws.skeleton_params.loop_path_flow_threshold == .60
     assert ws.skeleton_params.loop_path_preserve_label_contacts is False
     saved = ws.skeleton_params.to_dict()
     assert type(ws.skeleton_params).from_dict(saved).to_dict() == saved
     ws.skeleton_params.label_groups["custom"] = {"preprocess": {
-        "loop_path_flow_threshold": None, "loop_path_preserve_label_contacts": True}}
+        "loop_path_flow_threshold": None, "loop_path_preserve_label_contacts": True,
+        "loop_path_excluded_labels": ["PCA", "MCA"]}}
     custom = ws.skeleton_params.params_for_group("custom")
     assert custom.loop_path_flow_threshold is None
     assert custom.loop_path_preserve_label_contacts is True
     excluded = loop_paths.resolve_loop_path_exclusions({"vessel": 1, "LMCA": 2, "RPCA": 3},
-                                                       ws.skeleton_params.loop_path_excluded_labels)
+                                                       custom.loop_path_excluded_labels)
     assert excluded == {2, 3}
     monkeypatch.setattr(loop_paths, "weighted_flow_direction", lambda p, *_: {
         "flow_confidence": .1 if p[:, 1].max() > 6 else .2 if p[:, 1].min() < 6 else .8
@@ -1098,8 +1100,14 @@ def test_shared_carotid_phantom_has_one_group_and_preserves_arterial_connections
     assert len([value for spec in specs for value in spec['labels']]) == len(present)
 
 
-def test_pca_phantom_default_groups_share_posterior_skeleton():
+def test_pca_phantom_restores_independent_skeleton_when_requested():
     ws = build_workspace(AutoFlowConfig.from_config_dir(cc_filter_mode='largest'))
+    assert not ws.skeleton_params.posterior_split_pca
+    for label in ("LPCA", "RPCA"):
+        placement, = ws.plane_gen_params.label_rules[label]["placements"]
+        assert placement["anchor"] == "continuous_pca_inlet"
+        ws.plane_gen_params.label_rules[label] = _legacy_landmark_rule("pca_medial_inlet", fractions=[.1])
+    ws.skeleton_params.posterior_split_pca = True
     labels = np.zeros((30, 12, 7), np.int16)
     labels[2:8, 2:5, 2:5] = 28     # separated from LPCA
     labels[10:20, 2:5, 2:5] = 26
@@ -1115,6 +1123,54 @@ def test_pca_phantom_default_groups_share_posterior_skeleton():
     assert {name: group['labels'] for name, group in ws.multilabel_groups.items()} == expected
     assert np.array_equal(ws.segmask_labels_3d, labels)
     assert all(not group['contact_merge'] for group in ws.multilabel_groups.values())
+    state = ws.multilabel_groups["vertebrobasilar_arteries"]
+    posterior = state["posterior_skeleton"]
+    from autoflow.algorithms.skeleton import generate_skeleton_from_mask3d
+
+    support = state["skeleton_geometry_mask"]
+    geometry_labels = ws.skeleton_labels
+    common = generate_skeleton_from_mask3d(support & np.isin(geometry_labels, [21, 26, 27]), ws.skeleton_spacing)[1]
+    trunk_only = generate_skeleton_from_mask3d(support & (geometry_labels == 21), ws.skeleton_spacing)[1]
+    ba = geometry_labels == 21
+    assert np.any(common[ba] != trunk_only[ba])
+    np.testing.assert_array_equal(state["skeleton_mask"][ba], common[ba])
+    for label in (26, 27):
+        pca = geometry_labels == label
+        separate = generate_skeleton_from_mask3d(support & pca, ws.skeleton_spacing)[1]
+        np.testing.assert_array_equal(state["skeleton_mask"][pca], separate[pca])
+    assert not posterior["joins"]
+    assert not posterior["face_only_label_pairs"]
+    assert [[21, 26], [21, 27], [26, 27]] == posterior["blocked_label_pairs"]
+    assert ws.skeleton_geometry["independent_pca_labels"] == [26, 27]
+    assert ws.skeleton_geometry.pop("posterior_shared_trunk")
+    assert engine._pca_skeleton_changed(ws)
+    ws.skeleton_params.min_edge_points = 0
+    assert engine._step_generate_graph(ws, write_output=False).success
+    assert ws.skeleton_geometry["posterior_shared_trunk"]
+    assert not engine._pca_skeleton_changed(ws)
+    from autoflow.algorithms.graph import _sample_graph_labels
+    graph = ws.multilabel_groups["vertebrobasilar_arteries"]["graph"]
+    sampled = _sample_graph_labels(graph.points, ws.skeleton_labels, ws.skeleton_spacing)
+    assert {21, 26, 27} <= set(sampled)
+    assert all(sampled[a] == sampled[b] for a, b in graph.edges)
+
+    for side in ("LPCA", "RPCA"):
+        ws.plane_gen_params.label_rules[side] = _legacy_landmark_rule("ba_pca_medial_entry", fractions=[.1])
+    assert engine._step_generate_graph(ws, write_output=False).success
+    restored = ws.multilabel_groups["vertebrobasilar_arteries"]["posterior_skeleton"]
+    assert {join["side"] for join in restored["joins"]} == {"LPCA", "RPCA"}
+    assert restored["face_only_label_pairs"] == [[21, 26], [21, 27]]
+
+    ws.skeleton_params.posterior_split_pca = False
+    assert engine._pca_skeleton_changed(ws)
+    assert engine._step_generate_skeleton(ws).success
+    state = ws.multilabel_groups["vertebrobasilar_arteries"]
+    expected_mask = generate_skeleton_from_mask3d(state["skeleton_geometry_mask"], ws.skeleton_spacing)[1]
+    np.testing.assert_array_equal(state["skeleton_mask"], expected_mask)
+    assert "posterior_skeleton" not in state
+    assert not ws.skeleton_geometry["posterior_split_pca"]
+    assert not engine._pca_skeleton_changed(ws)
+    assert not SkeletonParams.from_dict(ws.skeleton_params.to_dict()).posterior_split_pca
 
 
 @pytest.mark.parametrize('name,code', [('LPCA', 26), ('RPCA', 27)])
@@ -1200,6 +1256,12 @@ def test_cerebral_contact_phantom_only_merges_configured_ipsilateral_pairs(left,
     labels = np.zeros((18, 3, 3), np.int16)
     labels[1:8, 1, 1], labels[8:15, 1, 1] = values
     before = labels.copy()
+    if right in {"LPCA", "RPCA"}:
+        ws.skeleton_params.posterior_split_pca = True
+        ws.plane_gen_params.label_rules[right] = _legacy_landmark_rule("pca_medial_inlet", fractions=[.1])
+    assert len(PipelineEngine()._build_group_specs(ws, labels)) == 2
+    if right in {"LPCA", "RPCA"}:
+        ws.plane_gen_params.label_rules[right] = _legacy_landmark_rule("ba_pca_fork_entry", fractions=[.1])
     specs = PipelineEngine()._build_group_specs(ws, labels)
     assert len(specs) == (1 if merge else 2)
     assert np.array_equal(labels, before)
@@ -1222,6 +1284,7 @@ def test_cerebral_contact_phantom_respects_graph_connectivity_and_saved_custom_g
     labels = np.zeros((5, 5, 5), np.int16)
     labels[1, 1, 1], labels[2, 2, 2] = 28, 26
     engine = PipelineEngine()
+    ws.plane_gen_params.label_rules["LPCA"] = _legacy_landmark_rule("ba_pca_fork_entry", fractions=[.1])
     assert len(engine._build_group_specs(ws, labels)) == 1
     ws.skeleton_params.graph_connectivity = 6
     assert len(engine._build_group_specs(ws, labels)) == 2
@@ -1237,6 +1300,7 @@ def test_cerebral_contact_phantom_pipeline_blocks_other_interfaces_and_preserves
     ws = build_workspace(AutoFlowConfig.from_config_dir(output_dir=str(tmp_path)))
     labels = np.zeros((30, 14, 9), np.int16)
     labels[2:14, 2:5, 3:6], labels[14:27, 2:5, 3:6] = 28, 26
+    ws.plane_gen_params.label_rules["LPCA"] = _legacy_landmark_rule("ba_pca_fork_entry", fractions=[.1])
     if other_interface:
         labels[2:14, 9:12, 3:6], labels[14:27, 9:12, 3:6] = 30, 21
     ws.segmask_raw = labels.copy()
@@ -1394,14 +1458,15 @@ def test_short_terminal_graph_branches_use_minimum_edge_points():
     filtered = remove_short_terminal_branches(graph, min_edge_points=3, records=records)
     assert [r["points_mm"] for r in records] == [points[[4, 0]].tolist(), points[[6, 5, 0]].tolist()]
     assert {tuple(edge) for edge in filtered.edges.tolist()} == {(0, 1), (1, 2), (2, 3)}
-    assert SkeletonParams.from_dict({}).min_edge_points == 9
+    assert SkeletonParams.from_dict({}).min_edge_points == 10
     assert SkeletonParams.from_dict({"min_edge_points": 0}).min_edge_points == 0
+    assert SkeletonParams.from_dict({"min_edge_points": 9}).min_edge_points == 9
     assert SkeletonParams.from_dict({"min_edge_count": 4}).min_edge_points == 4
 
-    # The shared default removes the eight-edge arm and keeps the nine-edge arm.
+    # The shared default removes the nine-edge arm and keeps the ten-edge arm.
     points = [[0., 0., 0.]]
     edges = []
-    for direction, length in [((1, 0, 0), 9), ((0, 1, 0), 8), ((0, 0, 1), 3)]:
+    for direction, length in [((1, 0, 0), 10), ((0, 1, 0), 9), ((0, 0, 1), 8)]:
         previous = 0
         for step in range(1, length + 1):
             index = len(points)
@@ -1410,19 +1475,42 @@ def test_short_terminal_graph_branches_use_minimum_edge_points():
             previous = index
     boundary_graph = GraphData(points=np.asarray(points), edges=np.asarray(edges))
     default_filtered = remove_short_terminal_branches(boundary_graph)
-    assert len(default_filtered.edges) == 9
-    np.testing.assert_array_equal(default_filtered.points, boundary_graph.points[:10])
-    assert len(remove_short_terminal_branches(boundary_graph, min_edge_points=8).edges) == 17
+    assert len(default_filtered.edges) == 10
+    np.testing.assert_array_equal(default_filtered.points, boundary_graph.points[:11])
+    assert len(remove_short_terminal_branches(boundary_graph, min_edge_points=9).edges) == 19
     np.testing.assert_array_equal(remove_short_terminal_branches(boundary_graph, min_edge_points=0).edges, boundary_graph.edges)
     np.testing.assert_array_equal(boundary_graph.points, points)
-    assert AutoFlowConfig().min_edge_points == 9
-    assert AutoFlowConfig.from_config_dir().min_edge_points == 9
-    assert SkeletonParams().params_for_group("aorta_systemic_branches").min_edge_points == 9
+    assert AutoFlowConfig().min_edge_points == 10
+    assert AutoFlowConfig.from_config_dir().min_edge_points == 10
+    assert SkeletonParams().params_for_group("aorta_systemic_branches").min_edge_points == 10
     from autoflow.config import DEFAULT_CONFIG_BUNDLE
-    assert bundle_to_autoflow_kwargs(DEFAULT_CONFIG_BUNDLE)["min_edge_points"] == 9
+    assert bundle_to_autoflow_kwargs(DEFAULT_CONFIG_BUNDLE)["min_edge_points"] == 10
     from autoflow.ui.parameter_help import parameter_help
-    assert "Default 9" in parameter_help("skeleton_params.min_edge_points", "Minimum terminal edge count")
+    assert "Default 10" in parameter_help("skeleton_params.min_edge_points", "Minimum terminal edge count")
 
+
+
+def test_terminal_pruning_rechecks_new_endpoints_until_stable():
+    points = np.arange(14 * 3, dtype=float).reshape(14, 3)
+    trunk = [[0, 1], [1, 2], [2, 3], [0, 4], [4, 5], [5, 6]]
+    edges = np.array(trunk + [[0, 7], [7, 8], [7, 9],
+                             [8, 10], [8, 11], [9, 12], [9, 13]])
+    graph = GraphData(points=points.copy(), edges=edges.copy())
+
+    removed = []
+    filtered = remove_short_terminal_branches(graph, min_edge_count=3, records=removed)
+
+    np.testing.assert_array_equal(filtered.points, points[:7])
+    np.testing.assert_array_equal(filtered.edges, trunk)
+    assert [row["points_mm"] for row in removed] == [
+        points[[tip, parent]].tolist()
+        for tip, parent in [(10, 8), (11, 8), (12, 9), (13, 9), (8, 7), (9, 7), (7, 0)]
+    ]
+    final_round = []
+    assert remove_short_terminal_branches(filtered, min_edge_points=3, records=final_round) is filtered
+    assert final_round == []
+    np.testing.assert_array_equal(graph.points, points)
+    np.testing.assert_array_equal(graph.edges, edges)
 
 
 def test_topology_fork_detection_is_independent_of_path_orientation():
@@ -1913,10 +2001,29 @@ def test_shipped_plane_plans_load_into_workspace():
     from autoflow.plane_rules import default_label_plane_rules, load_plane_rules_file
 
     config = AutoFlowConfig.from_config_dir()
-    assert config.plane_mode == "by_label" and config.cc_filter_mode == "hybrid"
-    assert config.cc_rel_min_ratio == .10 and config.min_cc_volume == 50.
+    assert config.plane_mode == "by_label" and config.cc_filter_mode == "absolute"
+    assert config.cc_rel_min_ratio == .10 and config.min_cc_volume == 200.
     defaults = build_workspace(config).plane_gen_params.label_rules
     assert defaults == default_label_plane_rules()
+    arch = [{
+        "anchor": "label_reference_branch", "reference_labels": ["AAO", "ARCH"],
+        "connection_fallback": "flow_endpoint", "path_selection": "unique",
+        "inlet_selection": "lowest_z", "position": "near", "offset_mm": 5.0,
+    }]
+    assert defaults["BCT"]["placements"] == defaults["LSA"]["placements"] == arch
+    assert defaults["LCarotid"]["when_labels_present"]["placements"] == arch
+    for names, fractions in (
+        (("RICA", "LCarotid", "LVA", "RVA", "LVenousOutflow", "RVenousOutflow"), [.4, .5]),
+        (("LRA", "RRA"), [.2, .3, .4]),
+        (("LPCA", "RPCA"), [.1]),
+        (("LMCA", "RMCA"), [.2]),
+    ):
+        assert all(defaults[label]["placements"][0]["fractions"] == fractions for label in names)
+    for label in ("BA", "SMV", "SV"):
+        assert defaults[label]["placements"][0]["offset_mm"] == 8.0
+    for label in ("LPA", "RPA"):
+        spec = defaults[label]["placements"][0]
+        assert (spec["position"], spec["count"], spec["spacing_mm"]) == ("fixed_spacing", 1, 8.0)
     for label in ("LTS", "RTS", "SSS", "StrS"):
         assert defaults[label]["plane_count"] == 0
         assert defaults[label]["placements"][0]["fractions"] == [.1]
@@ -1924,11 +2031,10 @@ def test_shipped_plane_plans_load_into_workspace():
         assert defaults[label]["plane_count"] == 2
     assert PlaneGenerationParams.from_dict({"use_center_plane": False}).plane_mode == "distance"
     directory = DATA_DIR.parent / "configs" / "plane_plans"
-    for name in ("default", "match"):
-        plan = directory / f"{name}.json"
-        loaded = load_plane_rules_file(plan)
-        assert loaded, name
-        assert build_workspace(AutoFlowConfig(plane_config=str(plan))).plane_gen_params.label_rules == loaded
+    plan = directory / "default.json"
+    loaded = load_plane_rules_file(plan)
+    assert loaded == defaults
+    assert build_workspace(AutoFlowConfig(plane_config=str(plan))).plane_gen_params.label_rules == loaded
 
 
 def _landmark_phantom(paths, labels, endpoints, label_map, hierarchy=None):
@@ -1942,6 +2048,42 @@ def _landmark_phantom(paths, labels, endpoints, label_map, hierarchy=None):
               "hierarchy": (hierarchy or [{}] * len(paths))[index]}
              for index, (u, v) in enumerate(endpoints)]
     return volume, infos
+
+
+@pytest.mark.parametrize("connected", [True, False])
+@pytest.mark.parametrize("branch", ["LCarotid", "BCT", "LSA"])
+def test_aortic_branch_phantom_uses_lowest_eligible_start(connected, branch):
+    from autoflow.algorithms.label_planes import generate_label_planes
+    from autoflow.plane_rules import default_label_plane_rules
+
+    mapping = {"AAO": 1, "ARCH": 3, branch: 34}
+    x = np.arange(5., 46.)
+    paths = [np.column_stack((x, np.full_like(x, 20.), np.full_like(x, z))) for z in (16., 8.)]
+    labels = [np.full(len(x), mapping[branch]) for _ in paths]
+    if connected:
+        labels[0][:8] = mapping["ARCH"]
+        labels[1][:8] = mapping["AAO"]
+    else:
+        for y, name in ((32., "ARCH"), (44., "AAO")):
+            paths.append(np.column_stack((x, np.full_like(x, y), np.full_like(x, 8.))))
+            labels.append(np.full(len(x), mapping[name]))
+    endpoints = [(2*i, 2*i+1) for i in range(len(paths))]
+    hierarchy = [{"flow_sign": 1, "direction_status": "reliable"} for _ in paths]
+    volume, infos = _landmark_phantom(paths, labels, endpoints, mapping, hierarchy)
+    rule = default_label_plane_rules()[branch]
+    planes, _, _, _ = generate_label_planes(paths, volume, mapping, {branch: rule},
+        path_info=infos, smoothing_method="none", inter_time=1)
+
+    plane, = planes
+    assert plane.path_index == 1
+    assert plane.placement.get("connection_fallback", False) is (not connected)
+    assert plane.placement["branch_target_distance_mm"] == pytest.approx(5.)
+    if connected:
+        assert plane.placement["anchor"] == "label_reference_branch"
+        assert mapping["AAO"] in plane.placement["connected_labels"]
+    else:
+        assert plane.placement["requested_anchor"] == "label_reference_branch"
+        assert plane.placement["fallback_endpoint"] == "flow_start"
 
 
 @pytest.mark.parametrize("case", ["fork", "merged", "ambiguous", "outlet"])
@@ -1996,6 +2138,63 @@ def test_mpa_connected_trunk_phantom(case):
             assert placement["anchor"] == "flow_outlet_branch"
             assert placement["fraction_reference"] == "flow_end"
             assert placement["requested_anchor"] == "mpa_connected_trunk"
+
+
+@pytest.mark.parametrize("name, code", [("SV", 16), ("DAO", 4), ("17", 17)])
+def test_label_plane_group_membership_phantom(name, code):
+    from autoflow.algorithms.label_planes import generate_label_planes
+
+    axis = np.arange(5., 36.)
+    paths = [np.column_stack((axis, np.full_like(axis, y), np.full_like(axis, 10.)))
+             for y in (12., 25.)]
+    mapping = {name: code}
+    volume, infos = _landmark_phantom(paths, [np.full(len(axis), code)] * 2,
+                                      [(0, 1), (2, 3)], mapping, [{"flow_sign": 1}] * 2)
+    infos[0]["group_name"] = "target"
+    infos[1]["group_name"] = "other"
+    rule = _legacy_landmark_rule("flow_inlet_branch", fractions=[.5])
+    rule["placements"][0].update(scope="label", path_selection="unique")
+    rule["smoothing_window"] = 1
+    options = dict(path_info=infos, smoothing_method="none", inter_time=1)
+
+    planes, _, _, qc = generate_label_planes(paths, volume, mapping, {name: rule}, **options)
+    assert not planes and qc[0]["selection_warnings"] == ["ambiguous_label_branch"]
+
+    group_labels = {"target": {code, 14}, "other": {10}}
+    planes, _, _, qc = generate_label_planes(paths, volume, mapping, {name: rule},
+                                               labels_by_path_group=group_labels, **options)
+    assert [plane.path_index for plane in planes] == [0]
+    assert [row["path_index"] for row in qc[0]["candidates"]] == [0]
+    assert [row["path_index"] for row in qc[0]["topology_candidates"]] == [0]
+    assert qc[0]["group_excluded_candidates"][0]["path_index"] == 1
+
+    planes, _, _, qc = generate_label_planes(paths[1:], volume, mapping, {name: rule},
+        path_info=infos[1:], labels_by_path_group=group_labels, smoothing_method="none", inter_time=1)
+    assert not planes and qc[0]["reason"] == "no_label_path_in_vessel_group"
+
+
+def test_portal_label_gap_phantom_leaves_competing_flow_outlets_ambiguous():
+    from autoflow.algorithms.label_branches import LabelBranches
+    from autoflow.algorithms.label_planes import build_label_plane_candidates
+    from autoflow.algorithms.landmark_planes import ConnectionGraph
+    from autoflow.plane_rules import default_label_plane_rules
+
+    label = 16
+    native = np.full((14, 14, 9), label, dtype=np.int16)
+    native[4, 5, 4] = 0
+    x = np.arange(4., 20.25, .25)
+    path = np.column_stack((x, x + .75, np.full_like(x, 8.)))
+    infos = [{"group_name": "portal", "start_node": 0, "end_node": 1, "hierarchy": {"flow_sign": 1}}]
+    paths, candidates = build_label_plane_candidates(
+        [path], native, {"SV": label}, path_info=infos, spacing=(2., 2., 2.),
+        labels_by_path_group={"portal": {label, 10}}, _prepared_centerlines=[(path, path)])
+    context = ConnectionGraph(paths, candidates, infos, {"SV": label}, segmentation_labels=native,
+                              spacing=(2., 2., 2.))
+    branches = LabelBranches(context)
+    spec = default_label_plane_rules()["SV"]["placements"][0]
+    selected, reason = branches.flow_endpoint_fallback("SV", label, spec, "portal_inlet_not_found")
+    assert not selected and reason == "ambiguous_label_branch"
+    assert len(branches.rows(label)) == 2
 
 
 def _legacy_landmark_rule(anchor, *, fractions=None, offset=5.):
@@ -2270,7 +2469,7 @@ def test_portal_inlet_phantom_preserves_separate_vessels_and_finds_common_trunk(
     by_name = {name: [p for p in planes if p.segmentation_label == value] for name, value in mapping.items()}
     assert [p.path_index for p in by_name["SV"]] == [0]
     assert sorted(p.path_index for p in by_name["SMV"]) == smv_paths
-    assert all(p.placement["branch_target_distance_mm"] == pytest.approx(10.)
+    assert all(p.placement["branch_target_distance_mm"] == pytest.approx(8.)
                for p in by_name["SV"] + by_name["SMV"])
     assert [p.center[0] for p in by_name["PV"]] == pytest.approx([
         pv_start + fraction * (56. - pv_start) for fraction in (.2, .5, .8)])
@@ -2327,10 +2526,10 @@ def test_portal_inlet_short_arm_uses_midpoint_and_recovers_physical_fork(transit
     assert {name: len(picked) for name, picked in by_name.items()} == {"PV": 3, "SMV": 1, "SV": 1}
     smv, = by_name["SMV"]
     assert smv.placement["short_interval_midpoint"]
-    assert smv.placement["requested_offset_mm"] == 10.
+    assert smv.placement["requested_offset_mm"] == 8.
     assert smv.placement["branch_target_distance_mm"] == pytest.approx(smv.placement["branch_placement_length_mm"] / 2)
     sv, = by_name["SV"]
-    assert sv.placement["branch_target_distance_mm"] == pytest.approx(10.)
+    assert sv.placement["branch_target_distance_mm"] == pytest.approx(8.)
     assert all(p.placement["branch_confluence_source"] == "skeleton_fork" for p in planes)
     assert all(p.placement["anchor_nodes"][0]["point_mm"] == [*entry, 10.] for p in planes)
     pv_start = 24. if transition in ("smv", "smv_pv") else 22.
@@ -2340,7 +2539,7 @@ def test_portal_inlet_short_arm_uses_midpoint_and_recovers_physical_fork(transit
     smv_start, sv_start = {"none": (23, 21), "smv": (24, 20),
                            "smv_pv": (24, 16), "pv_prefix": (22, 15)}[transition]
     assert smv.center == pytest.approx([22., (18. + smv_start) / 2, 10.])
-    assert sv.center == pytest.approx([sv_start - 10., 24., 10.])
+    assert sv.center == pytest.approx([sv_start - 8., 24., 10.])
     assert smv.placement["branch_placement_length_mm"] == pytest.approx(smv_start - 18.)
     assert sv.placement["branch_placement_length_mm"] == pytest.approx(sv_start - 5.)
 
@@ -2384,10 +2583,10 @@ def test_default_portal_fallback_phantom_uses_only_the_final_flow_exit(disconnec
     by_name = {name: [p for p in planes if p.segmentation_label == value] for name, value in mapping.items()}
     fallback, = by_name[disconnected]
     assert fallback.path_index == 3
-    distance = exit_length / 2 if exit_length < 10 else 10
+    distance = exit_length / 2 if exit_length < 8 else 8
     assert fallback.center == pytest.approx([30 + exit_length - distance, 10., 10.])
     assert fallback.normal == pytest.approx([1., 0., 0.])
-    assert fallback.placement["short_interval_midpoint"] == (exit_length < 10)
+    assert fallback.placement["short_interval_midpoint"] == (exit_length < 8)
     assert fallback.placement["fallback_endpoint"] == "flow_end"
     assert fallback.placement["branch_placement_length_mm"] == pytest.approx(exit_length)
     assert fallback.placement["fallback_reason"] == "portal_inlet_not_found"
@@ -3112,7 +3311,7 @@ def test_group_preprocessing_phantom_filters_after_morphology_and_keeps_bilatera
     source = np.zeros((35, 35, 35), dtype=bool)
     source[3:8, 3:8, 3:8] = True
     source[15:31, 20, 20] = True  # Below 50 mm3 before dilation, above it after.
-    params = SkeletonParams(gaussian_enabled=False, dilation_iters=1)
+    params = SkeletonParams(gaussian_enabled=False, dilation_iters=1, min_cc_volume_mm3=50.0)
     result, details = preprocess_mask_for_skeleton(source, params, return_details=True)
     assert np.all(result[source])
     assert np.array_equal(details["retained_source_mask"], source)
@@ -3121,7 +3320,7 @@ def test_group_preprocessing_phantom_filters_after_morphology_and_keeps_bilatera
     assert not ws.skeleton_params.do_closing
     assert all(ws.skeleton_params.params_for_group(name).closing_iters == 0
                for name in ws.skeleton_params.label_groups)
-    assert ws.skeleton_params.cc_filter_mode == "hybrid"
+    assert ws.skeleton_params.cc_filter_mode == "absolute"
     assert ws.skeleton_params.cc_rel_min_ratio == .1
     labels = np.zeros((35, 35, 35), dtype=np.int16)
     labels[2:10, 2:10, 2:10] = 17
@@ -13340,18 +13539,19 @@ def test_transient_island_cleanup_phantom_uses_physical_volume_and_is_repeatable
     labels[8, 10, 4, 3] = 1  # A separate phase does not protect this 3D component.
     labels[14, 14, 4, 2] = 1
     labels[14, 15, 4, 2] = 2  # Protect the island at an inter-label contact.
-    labels[18, 18, 4, 2] = 2  # Tied largest components are protected.
+    labels[18, 18, 4, 2] = 2  # A disconnected component is below the limit even when tied.
 
     spacing = (1., 2., 2.)
     expected = labels.copy()
     expected[8, 3:7, 3, 1] = 0
     expected[8, 10, 4, :] = 0
-    cleaned, removed = remove_transient_islands(labels, spacing)
-    assert removed == 6
+    expected[18, 18, 4, 2] = 0
+    cleaned, removed = remove_transient_islands(labels, spacing, max_volume_mm3=20.)
+    assert removed == 7
     np.testing.assert_array_equal(cleaned, expected)
     assert np.all(labels[8, 3:7, 3, 1] == 1)
 
-    repeated, removed = remove_transient_islands(cleaned, spacing)
+    repeated, removed = remove_transient_islands(cleaned, spacing, max_volume_mm3=20.)
     assert removed == 0
     np.testing.assert_array_equal(repeated, cleaned)
 
@@ -13375,12 +13575,12 @@ def test_4d_island_cleanup_phantom_links_cycle_using_peak_physical_volume():
 
     expected = labels.copy()
     expected[9, 9:13, 6, :] = 0
-    cleaned, removed = remove_transient_islands(labels, spacing, mode="4d")
+    cleaned, removed = remove_transient_islands(labels, spacing, max_volume_mm3=20., mode="4d")
     assert removed == 20
     np.testing.assert_array_equal(cleaned, expected)
-    assert remove_transient_islands(cleaned, spacing, mode="4d")[1] == 0
+    assert remove_transient_islands(cleaned, spacing, max_volume_mm3=20., mode="4d")[1] == 0
 
-    rotated, removed = remove_transient_islands(np.roll(labels, 2, axis=3), spacing, mode="4d")
+    rotated, removed = remove_transient_islands(np.roll(labels, 2, axis=3), spacing, max_volume_mm3=20., mode="4d")
     assert removed == 20
     np.testing.assert_array_equal(np.roll(rotated, -2, axis=3), expected)
 
@@ -14245,7 +14445,7 @@ def test_continuous_reference_phantom_rejects_an_unrelated_parent_without_fallba
     assert not planes and qc[0]['omitted_positions'][0]['reason']=='label_reference_not_found'
 
 
-@pytest.mark.parametrize('name',['LCarotid','LVenousOutflow','MPA','LRA','SSS','PV','SMV','SV'])
+@pytest.mark.parametrize('name',['LCarotid','LVenousOutflow','MPA','LRA','SSS','PV','SMV','SV','BA'])
 def test_continuous_trunk_gui_phantom_roundtrips_clinical_anchors(name):
     from PySide6 import QtWidgets
     from autoflow.ui.landmark_editor import LandmarkPlanDialog
@@ -14312,7 +14512,8 @@ def test_continuous_reference_phantom_cross_group_origin_requires_real_face_cont
         volume[volume==17]=0
         volume[19,20,10]=17
     planes,_,_,qc=generate_label_planes(paths,volume,{'LPCA':32,'LICA':17},
-        {'LPCA':_legacy_label_route_rule('LPCA')},path_info=infos,smoothing_window=1,inter_time=1)
+        {'LPCA':_legacy_label_route_rule('LPCA')},path_info=infos,smoothing_window=1,inter_time=1,
+        labels_by_path_group={'Posterior': {32}, 'Anterior': {17}})
     if expected:
         assert len(planes)==1 and qc[0]['status']=='selected'
         np.testing.assert_allclose(planes[0].center,[25.,20.,10.],atol=1e-8)
@@ -15284,11 +15485,12 @@ def test_random_position_phantom_draws_on_each_generation(monkeypatch):
 
 def test_random_position_phantom_plan_validation_and_gui_roundtrip():
     from PySide6 import QtWidgets
-    from autoflow.plane_rules import normalize_label_plane_rules, load_plane_rules_file
+    from autoflow.plane_rules import normalize_label_plane_rules
     from autoflow.ui.landmark_editor import LandmarkPlanDialog, placement_summary
 
-    plan = DATA_DIR.parent / "configs" / "plane_plans" / "match.json"
-    rule = load_plane_rules_file(plan)["AAO"]
+    rule = normalize_label_plane_rules({"AAO": {"plane_mode": "landmark", "plane_count": 1, "placements": [
+        {"anchor": "label_branch", "scope": "label", "path_selection": "longest",
+         "position": "random", "fraction_range": [.1, .9]}]}})["AAO"]
     for bounds in ([.9, .1], [0, .9], [.1, 1], [True, .9], [.1], [.1, float("nan")]):
         invalid = dict(rule, placements=[dict(rule["placements"][0], fraction_range=bounds)])
         with pytest.raises(ValueError, match="fraction_range"):
@@ -15307,16 +15509,22 @@ def test_random_position_phantom_plan_validation_and_gui_roundtrip():
         dialog.deleteLater()
         app.processEvents()
 
-@pytest.mark.parametrize("name", ["MPA","LVenousOutflow"])
-def test_random_branch_position_phantom_preserves_flow_reference_in_gui(name):
+@pytest.mark.parametrize("name,placement,position", [
+    ("MPA", {"anchor": "mpa_connected_trunk"}, "random"),
+    ("LVenousOutflow", {"anchor": "flow_outlet_branch", "scope": "label", "path_selection": "unique",
+                        "fraction_reference": "flow_end", "outlet_selection": "lowest_z"}, "flow_end_random"),
+])
+def test_random_branch_position_phantom_preserves_flow_reference_in_gui(name, placement, position):
     from PySide6 import QtWidgets
-    from autoflow.plane_rules import load_plane_rules_file
+    from autoflow.plane_rules import normalize_label_plane_rules
     from autoflow.ui.landmark_editor import LandmarkPlanDialog
-    rule=load_plane_rules_file(DATA_DIR.parent/"configs/plane_plans/match.json")[name]
+
+    rule = normalize_label_plane_rules({name: {"plane_mode": "landmark", "plane_count": 1, "placements": [
+        {**placement, "position": "random", "fraction_range": [.1, .9]}]}})[name]
     app=QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     dialog=LandmarkPlanDialog(name,rule)
     try:
-        assert dialog.table.cellWidget(0,3).currentData()==("random" if name == "MPA" else "flow_end_random")
+        assert dialog.table.cellWidget(0,3).currentData() == position
         dialog.accept()
         assert dialog.rule["placements"]==rule["placements"]
     finally:
@@ -17742,22 +17950,81 @@ def test_terminal_ring_phantom_removes_loop_and_keeps_all_external_branches(exte
 
 
 @pytest.mark.parametrize("reverse_storage", [False, True])
-def test_ba_hf_branch_phantom_prefers_long_vertical_branch_to_horizontal_detour(reverse_storage):
+def test_ba_default_phantom_ranks_foot_head_span_without_orientation_filter(reverse_storage):
     from autoflow.algorithms.label_planes import generate_label_planes
     from autoflow.plane_rules import default_label_plane_rules
 
     paths = [np.column_stack((np.full(16,10.),np.full(16,20.),np.arange(5.,21.))),
-             np.column_stack((np.arange(5.,56.),np.full(51,30.),np.full(51,10.))),
+             np.column_stack((np.arange(5.,56.),np.full(51,30.),np.linspace(2.,20.,51))),
              np.column_stack((20.+(np.arange(15)%2),np.full(15,20.),np.arange(5.,20.)))]
     if reverse_storage:
         paths = [p[::-1] for p in paths]
     volume, infos = _landmark_phantom(paths, [np.full(len(p),21) for p in paths],
-        [(0,1),(2,3),(4,5)], {'BA':21})
+        [(0,1),(2,3),(4,5)], {'BA':21}, [{"flow_sign": 1}, {}, {"flow_sign": 1}])
     planes, _, _, _ = generate_label_planes(paths,volume,{'BA':21},
         {'BA':default_label_plane_rules()['BA']},path_info=infos,smoothing_window=1,inter_time=1)
-    assert [p.path_index for p in planes] == [0]
-    np.testing.assert_allclose(planes[0].center, [10.,20.,12.5])
-    assert planes[0].placement['branch_hf_span_mm'] == pytest.approx(15.)
+    assert [p.path_index for p in planes] == [1]
+    np.testing.assert_allclose(planes[0].center, [30.,30.,11.], atol=.25)
+    assert planes[0].placement['branch_hf_span_mm'] == pytest.approx(18.)
+    assert planes[0].placement["flow_direction_midpoint"]
+    assert "flow_direction_midpoint" in planes[0].placement["warnings"]
+
+    oriented = {"plane_mode": "landmark", "plane_count": 1, "placements": [{"anchor": "label_branch",
+        "scope": "label", "path_selection": "hf_longest", "position": "fractions", "fractions": [.5]}]}
+    legacy, *_ = generate_label_planes(paths, volume, {"BA": 21}, {"BA": oriented}, path_info=infos,
+                                       smoothing_window=1, inter_time=1)
+    assert [p.path_index for p in legacy] == [0]
+
+def test_ba_default_phantom_uses_midpoint_of_short_reversed_branch():
+    from autoflow.algorithms.label_planes import generate_label_planes
+    from autoflow.plane_rules import default_label_plane_rules
+
+    path = np.array([[20., 20., z] for z in range(5, 12)])
+    mapping = {"BA": 21}
+    volume, infos = _landmark_phantom([path], [np.full(len(path), 21)], [(0, 1)],
+                                     mapping, [{"flow_sign": -1}])
+    planes, *_ = generate_label_planes([path], volume, mapping, {"BA": default_label_plane_rules()["BA"]},
+                                        path_info=infos, smoothing_method="none", inter_time=1)
+    plane, = planes
+    assert plane.center[2] == pytest.approx(8.)
+    assert plane.placement["requested_offset_mm"] == 8.0
+    assert plane.placement["short_interval_midpoint"]
+    assert not plane.placement.get("flow_direction_midpoint")
+
+
+def test_ba_default_phantom_ranks_fh_span_even_with_a_vertebral_confluence():
+    from autoflow.algorithms.label_planes import generate_label_planes
+    from autoflow.plane_rules import default_label_plane_rules
+
+    paths = [
+        np.array([[20., 20., z] for z in range(5, 13)]),
+        np.array([[20., y, 5.] for y in range(12, 21)]),
+        np.array([[x, 20., 5.] for x in range(12, 21)]),
+        np.array([[42., 42., z] for z in range(2, 20)]),
+    ]
+    mapping = {"BA": 21, "LVA": 18, "RVA": 19}
+    labels = [np.full(len(path), label) for path, label in zip(paths, (21, 18, 19, 21))]
+    labels[1][-1] = labels[2][-1] = 21
+    volume, infos = _landmark_phantom(paths, labels, [(0, 1), (2, 0), (3, 0), (4, 5)],
+                                     mapping, [{"flow_sign": 1}] * len(paths))
+    rules = {"BA": default_label_plane_rules()["BA"]}
+    planes, *_ = generate_label_planes(paths, volume, mapping, rules, path_info=infos,
+                                       smoothing_method="none", inter_time=1)
+    plane, = planes
+    assert plane.path_index == 3
+    assert plane.placement["branch_hf_span_mm"] == pytest.approx(17.)
+    assert plane.placement["branch_target_distance_mm"] == pytest.approx(8.)
+    assert plane.center[2] == pytest.approx(10.)
+    assert not plane.placement["short_interval_midpoint"]
+
+    rules["BA"] = {"plane_mode": "landmark", "plane_count": 1, "placements": [{"anchor": "label_branch",
+        "scope": "label", "path_selection": "hf_longest", "position": "fractions", "fractions": [.5]}]}
+    legacy, *_ = generate_label_planes(paths, volume, mapping, rules, path_info=infos,
+                                       smoothing_method="none", inter_time=1)
+    plane, = legacy
+    assert plane.path_index == 0
+    assert plane.placement["connection_kind"] == "vertebral_confluence"
+
 
 @pytest.mark.parametrize(('name', 'label', 'expected_index'), [('LPCA', 26, 5), ('RPCA', 27, 2)])
 @pytest.mark.parametrize('mode', ['connected', 'gap', 'tied', 'tied_higher'])
@@ -17845,7 +18112,7 @@ def test_pca_phantom_anterior_connections_do_not_exclude_entries(name, label, ar
     assert [p.path_index for p in planes] == [2]
 
 
-@pytest.mark.parametrize("shape", ["direct", "mixed", "upstream_pca"])
+@pytest.mark.parametrize("shape", ["direct", "mixed", "upstream_pca", "short_stem", "competing_exits"])
 def test_mca_default_phantom_enters_durable_mca_after_mixed_junction(shape):
     from autoflow.algorithms.label_planes import generate_label_planes
     from autoflow.plane_rules import default_label_plane_rules
@@ -17857,13 +18124,16 @@ def test_mca_default_phantom_enters_durable_mca_after_mixed_junction(shape):
     paths = [line(np.arange(5., 23.), 20.), line(np.arange(22., 41.), 20.),
              line(22., np.arange(20., 25.)), line(22., np.arange(24., 35.))]
     edges = [(0, 1), (1, 2), (1, 3), (3, 4)]
+    if shape == "short_stem":
+        paths = paths[:2] + [paths[2][:2]]
+        edges = edges[:3]
     if shape == "upstream_pca":
         paths[0] = paths[0][10:]
         paths.extend([line(np.arange(5., 16.), 20.), line(15., np.arange(20., 9., -1.))])
         edges[0] = (5, 1)
         edges.extend([(0, 5), (5, 6)])
     values = [np.where(paths[0][:, 0] < 21, 20, 29)] + [np.full(len(p), 29) for p in paths[1:]]
-    mixed = shape != "direct"
+    mixed = shape in {"mixed", "upstream_pca"}
     if mixed:
         values[3][2:] = 30
     if shape == "upstream_pca":
@@ -17872,18 +18142,25 @@ def test_mca_default_phantom_enters_durable_mca_after_mixed_junction(shape):
     volume, infos = _landmark_phantom(paths, values, edges, mapping,
                                      [{"flow_sign": 1} for _ in paths])
     rule = default_label_plane_rules()["RMCA"]
+    if shape in {"short_stem", "competing_exits"}:
+        rule["placements"][0]["anchor"] = "continuous_mca_exit"
     planes, _, _, _ = generate_label_planes(paths, volume, mapping, {"RMCA": rule}, path_info=infos,
                                            smoothing_method="none", inter_time=1)
     plane, = planes
-    assert plane.path_index == (1 if mixed else 0)
+    assert plane.path_index == (1 if mixed or shape == "short_stem" else 0)
     assert plane.placement["branch_target_distance_mm"] == pytest.approx(
-        .1 * plane.placement["branch_placement_length_mm"])
+        .2 * plane.placement["branch_placement_length_mm"])
     if mixed:
-        assert plane.center == pytest.approx([23.8, 20., 10.])
+        assert plane.center == pytest.approx([25.6, 20., 10.])
         assert plane.placement["branch_ica_connection_path_index"] == 0
         assert plane.placement["connection_kind"] == "ica_mca_mixed_junction_exit"
     else:
         assert plane.placement["connection_kind"] == "label_boundary"
+    if shape in {"short_stem", "competing_exits"}:
+        routing = plane.placement["rule_trace"]["path_selection"]
+        assert routing["measurement_path_indices"] == ([1] if shape == "short_stem" else [0])
+        if shape == "short_stem":
+            assert plane.placement["branch_inlet_stem_path_index"] == 0
 
 
 @pytest.mark.parametrize("shape", ["mixed_path", "shared_node"])
@@ -17906,7 +18183,7 @@ def test_pca_shortest_entry_phantom_keeps_the_pca_measurement_path(shape):
         edges[-1] = (5, 4)
     mapping = {"BA": 21, "LPCA": 26}
     volume, infos = _landmark_phantom(paths, values, edges, mapping)
-    rule = default_label_plane_rules()["LPCA"]
+    rule = _legacy_landmark_rule("ba_pca_shortest_entry", fractions=[.1])
     planes, _, _, qc = generate_label_planes(paths, volume, mapping, {"LPCA": rule}, path_info=infos,
                                             smoothing_method="none", inter_time=1)
     plane, = planes
@@ -17918,6 +18195,95 @@ def test_pca_shortest_entry_phantom_keeps_the_pca_measurement_path(shape):
     assert trace["position"]["distance_mm"] < trace["path_selection"]["selection_distance_mm"]
     assert [p["path_index"] for row in qc[0]["placements"][0]["branch_selection"]
             for p in row.get("ba_pca_entries", []) if p["path_index"] == 2] == []
+
+
+@pytest.mark.parametrize("side,label,sign", [("LPCA", 26, -1), ("RPCA", 27, 1)])
+@pytest.mark.parametrize("fork", ["none", "distal", "competing", "headward"])
+def test_continuous_pca_phantom_measures_past_a_short_inlet_interval(side, label, sign, fork):
+    from autoflow.algorithms.label_planes import generate_label_planes
+
+    trunk = np.array([[40., 20., float(z)] for z in range(2, 14)])
+    entry = np.array([[40. + sign * x, 20., 13.] for x in range(5)])
+    continuation = np.array([[40. + sign * x, 20., 13.] for x in range(4, 25)])
+    paths = [trunk, entry, continuation]
+    labels = [np.full(len(trunk), 21), np.array([21, 21, 21, label, label]),
+              np.full(len(continuation), label)]
+    edges = [(0, 1), (1, 2), (2, 3)]
+    if fork == "distal":
+        for offset, direction in enumerate((-1, 1), start=4):
+            tail = continuation[-1] + np.array([[0., direction * y, 0.] for y in range(21)])
+            paths.append(tail)
+            labels.append(np.full(len(tail), label))
+            edges.append((3, offset))
+    elif fork in {"competing", "headward"}:
+        toward_head = int(fork == "headward")
+        outlet = continuation[0] + np.array([[0., float(y), toward_head * float(y)] for y in range(7 if toward_head else 11)])
+        paths.append(outlet[::-1] if toward_head else outlet)
+        labels.append(np.full(len(outlet), label))
+        edges.append((4, 2) if toward_head else (2, 4))
+    mapping = {"BA": 21, side: label}
+    hierarchy = [{"flow_sign": 1} for _ in paths]
+    if fork == "headward":
+        hierarchy[-1]["flow_sign"] = -1
+    volume, infos = _landmark_phantom(paths, labels, edges, mapping, hierarchy)
+    ba_rule = {"plane_mode": "landmark", "plane_count": 1, "placements": [
+        {"anchor": "label_branch", "position": "after_start", "offset_mm": 5.,
+         "path_selection": "longest_fh_span"}]}
+    baseline, _, _, _ = generate_label_planes(
+        paths, volume, mapping, {"BA": ba_rule}, path_info=infos, smoothing_method="none")
+    rule = _legacy_landmark_rule("continuous_pca_inlet", fractions=[.1])
+    planes, _, _, qc = generate_label_planes(
+        paths, volume, mapping, {"BA": ba_rule, side: rule}, path_info=infos, smoothing_method="none")
+    ba, = [plane for plane in planes if plane.segmentation_label == 21]
+    np.testing.assert_array_equal(ba.center, baseline[0].center)
+    np.testing.assert_array_equal(ba.normal, baseline[0].normal)
+    if fork == "competing":
+        assert len(planes) == 1
+        outcome = next(row for row in qc if row["label_name"] == side)
+        assert outcome["placements"][0]["reason"] == "ambiguous_pca_local_outlet"
+        return
+    pca, = [plane for plane in planes if plane.segmentation_label == label]
+    trace = pca.placement["rule_trace"]
+    assert pca.placement["branch_inlet_stem_path_index"] == 1
+    if fork == "headward":
+        assert trace["path_selection"]["measurement_path_indices"] == [3]
+        assert trace["position"]["distance_mm"] == pytest.approx(.6 * np.sqrt(2))
+        assert pca.center == pytest.approx([40. + sign * 4., 20.6, 13.6], abs=.03)
+        return
+    assert trace["path_selection"]["measurement_path_indices"] == [2]
+    assert trace["position"]["interval_length_mm"] == pytest.approx(20.)
+    assert trace["position"]["distance_mm"] == pytest.approx(2.)
+    assert pca.path_index == 2
+    assert pca.center == pytest.approx([40. + sign * 6., 20., 13.], abs=.03)
+
+
+@pytest.mark.parametrize("name, side, label", [("LPCA", -1, 26), ("RPCA", 1, 27)])
+@pytest.mark.parametrize("equal_lr", [False, True])
+def test_legacy_pca_phantom_uses_medial_flow_inlet_even_with_a_ba_connection(name, side, label, equal_lr):
+    from autoflow.algorithms.label_planes import generate_label_planes
+
+    medial = np.array([[30., float(y), 10.] for y in range(10, 28)])
+    lateral = medial[:12] + [0., 22., 4.] if equal_lr else medial + [side * 5., 0., 0.]
+    ba = lateral[0] + np.column_stack((np.zeros(8), np.arange(-7., 1.), np.zeros(8)))
+    paths = [lateral, medial, ba]
+    mapping = {name: label, "BA": 21}
+    volume, infos = _landmark_phantom(paths, [np.full(len(p), label) for p in paths[:2]] +
+                                    [np.r_[np.full(len(ba) - 1, 21), label]],
+                                    [(0, 1), (2, 3), (4, 0)], mapping,
+                                    [{"flow_sign": 1}] * len(paths))
+    rule = _legacy_landmark_rule("pca_medial_inlet", fractions=[.1])
+    planes, _, _, labels = generate_label_planes(paths, volume, mapping, {name: rule},
+                                                  path_info=infos, smoothing_method="none", inter_time=1)
+    plane, = planes
+    assert plane.path_index == 1
+    assert plane.placement["branch_pca_entry_source"] == "flow_inlet"
+    trace = plane.placement["rule_trace"]
+    assert trace["start"]["requested_anchor"] == "pca_medial_inlet"
+    assert not trace["path_selection"]["reference_path_indices"]
+    assert trace["position"]["fraction"] == pytest.approx(.1)
+    candidates, = [row["medial_entry"] for row in labels[0]["placements"][0]["branch_selection"]
+                   if "medial_entry" in row]
+    assert {0, 1} <= {entry["path_index"] for entry in candidates["candidates"]}
 
 
 @pytest.mark.parametrize("ba_samples,path_samples", [(14, 24), (6, 8)], ids=["distant", "short"])

@@ -1,10 +1,12 @@
 """Freeze display evidence for the offline, phase-addressable QC viewer."""
 
 import base64
+from colorsys import hls_to_rgb
 import gzip
 import json
 from pathlib import Path
 import struct
+import re
 
 import numpy as np
 
@@ -141,24 +143,84 @@ def _pcmra_assets(workspace, resources):
             "afterTitle": "Current PC-MRA" if workspace.uses_dual_venc_reconstruction() else "Corrected PC-MRA"}
 
 
-def _display_mask(labels, spacing):
-    if labels is None:
-        return None
+def _mask_surface(mask, spacing, face_budget):
+    from .algorithms.preprocess import _component_bbox
     from .report_surfaces import smooth_report_surface
 
-    mask = np.asarray(labels)
-    mask = np.any(mask > 0, axis=3) if mask.ndim == 4 else mask > 0
-    if mask.ndim != 3 or not mask.any():
+    box = _component_bbox(mask)
+    if box is None:
         return None
-    indices = [np.flatnonzero(mask.any(axis=tuple(other for other in range(3) if other != axis)))
-               for axis in range(3)]
-    bounds = np.asarray([[index[0] for index in indices], [index[-1] for index in indices]])
-    surfaces = smooth_report_surface(mask, False, spacing, {0: bounds}, 8_000, 8_000)
-    if not surfaces:
+    bounds = np.asarray([[axis.start for axis in box], [axis.stop - 1 for axis in box]])
+    surfaces = smooth_report_surface(mask, False, spacing, {0: bounds}, face_budget, face_budget)
+    return surfaces[0] if surfaces else None
+
+
+def _display_mask(labels, spacing, label_names=None, label_colors=None, *, unlabeled=None):
+    if labels is None:
         return None
-    surface = surfaces[0]
-    return {"points": base64.b64encode(np.asarray(surface["vertices_mm"], dtype="<f4")).decode(),
-            "triangles": base64.b64encode(np.asarray(surface["triangles"], dtype="<u4")).decode()}
+    values = np.asarray(labels)
+    if values.ndim not in (3, 4):
+        return None
+
+    if label_names is None or values.dtype == np.bool_:
+        mask = values > 0
+        surface = _mask_surface(np.any(mask, axis=3) if values.ndim == 4 else mask, spacing, 8_000)
+        if surface is None:
+            return None
+        return {"points": _encode_mask_array(surface["vertices_mm"], "<f4"),
+                "triangles": _encode_mask_array(surface["triangles"], "<u4")}
+
+    ids = [int(value) for value in np.unique(values)
+           if np.isfinite(value) and 0 < value <= np.iinfo(np.int32).max and value == int(value)]
+    if unlabeled is not None and np.any(unlabeled):
+        ids.append(0)
+    if not ids:
+        return None
+    face_budget = max(700, min(7_000, 36_000 // len(ids)))
+    vertices, triangles, face_labels, key, samples = [], [], [], [], []
+    for label in ids:
+        check_cancelled()
+        mask = unlabeled if label == 0 else values == label
+        if mask.ndim == 4:
+            mask = np.any(mask, axis=3)
+        color = (label_colors or {}).get(str(label), "")
+        if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            rgb = hls_to_rgb((label * 0.61803398875 + .06) % 1, .63, .74)
+            color = "#" + "".join(f"{round(255 * value):02x}" for value in rgb) if label else "#b3bdc8"
+        name = label_names.get(label, f"Label {label}") if label else "Unlabeled support"
+        key.append({"id": label, "name": name, "color": color})
+        surface = _mask_surface(mask, spacing, face_budget)
+        if surface is None:
+            coords = np.column_stack(np.nonzero(mask))
+            indices = np.linspace(0, len(coords) - 1, min(700, len(coords)), dtype=int)
+            samples.append({"id": label, "points": (coords[indices] * spacing).tolist()})
+            continue
+        offset = len(vertices)
+        vertices.extend(surface["vertices_mm"])
+        triangles.extend([[index + offset for index in face] for face in surface["triangles"]])
+        face_labels.extend([label] * len(surface["triangles"]))
+    return {"points": _encode_mask_array(vertices, "<f4"), "triangles": _encode_mask_array(triangles, "<u4"),
+            "labels": _encode_mask_array(face_labels, "<i4"), "key": key, "samples": samples}
+
+
+def _encode_mask_array(values, dtype):
+    return base64.b64encode(np.asarray(values, dtype=dtype).tobytes()).decode("ascii")
+
+
+def build_mask_cleanup_evidence(workspace):
+    names = {value: name for name, value in workspace.skeleton_params.label_map.items()}
+    names.update({int(value): name for value, name in workspace.segmentation.label_names.items()
+                  if str(value).isdigit() and name})
+    colors = workspace.segmentation.label_colors
+    raw = _display_mask(workspace.segmask_raw, workspace.resolution, names, colors)
+    retained = workspace.segmentation_analysis_labels_3d
+    if retained is None:
+        prepared = _display_mask(workspace.segmask_3d, workspace.resolution)
+    else:
+        mask = workspace.segmentation_analysis_mask
+        extra = mask & (retained == 0) if mask is not None and mask.shape == retained.shape else None
+        prepared = _display_mask(retained, np.ones(3), names, colors, unlabeled=extra)
+    return [raw, prepared]
 
 
 def _style(workspace, key, fallback):
@@ -222,9 +284,7 @@ def build_review_evidence(workspace, status, plane_indices, *, prepared_pathline
     resources = {}
     count = workspace.time_count()
     pcmra = _pcmra_assets(workspace, resources)
-    raw = _display_mask(workspace.segmask_raw, workspace.resolution)
-    prepared = _display_mask(workspace.segmask_3d, workspace.resolution)
-    masks = [raw, prepared]
+    masks = build_mask_cleanup_evidence(workspace)
     if any(masks):
         resources["maskFrames"] = encode_json(masks)
     meta = {"prep": {"pcmra": pcmra, "hasMasks": any(masks)}}

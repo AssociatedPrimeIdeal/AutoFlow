@@ -12,7 +12,7 @@ const layers=Object.fromEntries(Array.from(document.querySelectorAll("[data-laye
 const ink={graph:"#91caff",removed:"#ff7786",retained:"#ffcb76",mask:"#5f9fce",planes:"#ff8b9f"};
 let data,stages,stageIndex=0,decisionIndex=0,decisionView="changes",current="overview",phase=0,planeIndex=0;
 let stageCamera=camera(),sceneCamera=camera(),timer,picks=[],bounds,surface,planeSlices=new Map();
-let selectedCenterline=null;
+let selectedCenterline=null,selectedOmission=null;
 function activePanel(name,focus=false){
  current=name;
  tabNames.forEach(tab=>{const b=$("tab-"+tab),active=tab===name;b.setAttribute("aria-selected",active);b.tabIndex=active?0:-1;$(tab).hidden=!active;});
@@ -129,14 +129,14 @@ function selectStage(i,j=0,view="changes"){
  $("stageLegend").hidden=name==="Segment & BGC";
  $("pathPickTip").hidden=!data.order.includes(name)||!available.length;
  const placement=name==="Plane Placement";
- $("showChanges").parentElement.hidden=placement;
+ $("showChanges").parentElement.hidden=placement||name==="Mask cleanup";
  document.querySelectorAll(".stage").forEach((button,k)=>button.setAttribute("aria-pressed",k===i));
  if(placement){
   showMissingPlanes();
-  $("stageLegend").innerHTML=key(ink.mask,"Segmentation mask")+key(ink.graph,"Final centerline")+key(ink.planes,"Placed planes");
   if(current==="processing"){revealStage();drawStage();}
   return;
  }
+ $("focusChange").textContent="Focus segment";
  $("changeTitle").textContent=records.length?"Decisions":"Stage result";
  $("changeCount").textContent=records.length?records.length+" records":"";
  $("changes").innerHTML=records.map((r,k)=>'<button class="change" aria-label="'+escape(r.action+" "+r.code)+'" aria-pressed="'+(k===decisionIndex)+'"><span>'+escape(r.code||r.group)+'</span><em>'+escape(r.action.charAt(0).toUpperCase()+r.action.slice(1))+'</em></button>').join("");
@@ -241,14 +241,33 @@ function stageSummary(name){
  if(data.missing[name]?.length)return "Decision evidence unavailable for "+data.missing[name].join(", ")+".";
  return n?"No change decisions recorded at this step. All available groups are shown.":"Stage output was unavailable.";
 }
-function maskSurface(row){
+function maskSurface(row,labelId){
  if(!row)return null;
- if(row.decoded)return row.decoded;
- const p=new Float32Array(bytes(row.points).buffer),t=new Uint32Array(bytes(row.triangles).buffer);
- return row.decoded=[
-  Array.from({length:p.length/3},(_,i)=>p.subarray(i*3,i*3+3)),
-  Array.from({length:t.length/3},(_,i)=>t.subarray(i*3,i*3+3)),[]
- ];
+ if(!row.decoded){
+  const p=new Float32Array(bytes(row.points).buffer),t=new Uint32Array(bytes(row.triangles).buffer);
+  row.decoded=[
+   Array.from({length:p.length/3},(_,i)=>p.subarray(i*3,i*3+3)),
+   Array.from({length:t.length/3},(_,i)=>t.subarray(i*3,i*3+3)),
+   row.labels?new Int32Array(bytes(row.labels).buffer):[],
+   row.key?new Map(row.key.map(item=>[item.id,item.color])):null,
+   row.samples||[]
+  ];
+ }
+ if(labelId===undefined)return row.decoded;
+ const [points,triangles,ids,colors,samples]=row.decoded;
+ if(!colors?.has(labelId))return null;
+ row.selected||=new Map();
+ if(!row.selected.has(labelId)){
+  const faces=triangles.filter((_,i)=>ids[i]===labelId);
+  row.selected.set(labelId,[points,faces,new Int32Array(faces.length).fill(labelId),colors,
+   samples.filter(group=>group.id===labelId)]);
+ }
+ return row.selected.get(labelId);
+}
+function maskLegend(input,prepared){
+ const labels=new Map();
+ for(const item of [...(input?.key||[]),...(prepared?.key||[])])labels.set(item.id,item);
+ $("stageLegend").innerHTML=labels.size?[...labels.values()].map(row=>key(row.color,row.name)).join(""):key(ink.mask,"Segmentation mask");
 }
 function drawStage(){
  if(current!=="processing")return;
@@ -284,7 +303,8 @@ function drawStage(){
    }else if(loaded.prep.hasMasks){
     requestMasks();o.empty=loadErrors.has("maskFrames")?"Segmentation unavailable":"Loading segmentation…";
    }else if(input||!surface[1].length&&!data.boundary.length)o.empty="Segmentation unavailable";
-   side.textContent=input?"Input mask · temporal union":"Prepared mask";
+   const names=loaded.prep.masks?.[input?0:1]?.key;
+   side.textContent=input?(names?"Input labels · temporal union":"Input mask · temporal union"):(names?"Prepared labels":"Prepared mask");
   }else if(name==="Skeleton"){
    o.skeleton=groupedSkeleton();side.textContent="Skeleton";
   }else if(name==="Path extraction"){
@@ -296,9 +316,28 @@ function drawStage(){
   }else{
    o.center=true;o.mask=true;o.planes=after;
    side.textContent=after?data.planes.length+" placed planes":"Centerlines";
+   if(selectedOmission){
+    const {labelId,maskCounts}=selectedOmission,audit=placementAudit(selectedOmission);
+    o.placementAudit=audit;
+    o.planes=false;
+    o.dimCenter=true;
+    const filtered=maskCounts?.input_union_voxels>0&&maskCounts.retained_group_voxels===0;
+    if(filtered&&!after){
+     if(loaded.prep.hasMasks&&!loaded.prep.masks)requestMasks();
+     const target=maskSurface(loaded.prep.masks?.[0],labelId);
+     if(target){o.maskSurface=target;o.center=false;}
+     else if(loaded.prep.hasMasks&&!loaded.prep.masks&&!loadErrors.has("maskFrames"))o.empty="Loading input labels…";
+     else o.empty="Input label surface unavailable";
+    }
+    side.textContent=filtered?(after?"Target removed by cleanup":"Input target label"):
+     after?(audit.attempts.length?"Rejected plane positions":"Selected vessel · placement failed"):
+      audit.branches.length?audit.branches.length+" candidate intervals":"Centerlines · no located candidate";
+   }
   }
   paint($(k),stageCamera,o);
  }
+ if(name==="Mask cleanup")maskLegend(...(loaded.prep.masks||[]));
+ else if(name==="Skeleton")maskLegend(null,loaded.prep.masks?.[1]);
 }
 function initCorr(){
  $("corrPhase").innerHTML=Array.from({length:data.phaseCount},(_,i)=>'<option value="'+i+'">'+two(i)+'</option>').join("");
@@ -348,7 +387,7 @@ function paintCorr(canvas,side){
 
 function projectPlane(p){
  const n=unit(p.normal),u=unit(cross(n,Math.abs(n[2])>.9?[0,1,0]:[0,0,1])),v=unit(cross(n,u));
- const areas=(p.series[data.metrics.findIndex(row=>row[0]==="Area")]||[]).filter(a=>Number.isFinite(a)&&a>0).sort((a,b)=>a-b);
+ const areas=(p.series?.[data.metrics.findIndex(row=>row[0]==="Area")]||[]).filter(a=>Number.isFinite(a)&&a>0).sort((a,b)=>a-b);
  const half=1.5*(areas.length?Math.min(7.5,Math.max(2.3,1.15*Math.sqrt(areas[Math.floor(areas.length/2)]/Math.PI))):4);
  return [[-1,-1],[1,-1],[1,1],[-1,1]].map(([a,b])=>p.p.map((x,i)=>x+half*(a*u[i]+b*v[i])));
 }
@@ -420,18 +459,23 @@ function paint(canvas,c,mode){
  }
  ctx.textAlign="start";ctx.lineJoin="round";ctx.lineCap="round";
  if(mode.mask&&!gpu){
-  const [vertices,triangles,labels]=mode.maskSurface||surface, verts=vertices.map(project);
+  const [vertices,triangles,labels,colors]=mode.maskSurface||surface, verts=vertices.map(project);
   const faces=triangles.map(([a,b,d],i)=>[a,b,d,verts[a][2]+verts[b][2]+verts[d][2],labels[i]]);
   faces.sort((a,b)=>a[3]-b[3]);
   for(const [a,b,d,,label] of faces){
    const ps=[verts[a],verts[b],verts[d]],v=ps[1],u=ps[0],q=ps[2];
    const face=(v[0]-u[0])*(q[1]-u[1])-(v[1]-u[1])*(q[0]-u[0]);
-   fill(ps,maskColors[(label||0)%maskColors.length]+(face>0?"38":"21"));
+   const color=colors?.get(label)||maskColors[(label||0)%maskColors.length];
+   fill(ps,color+(colors?(face>0?"ec":"bc"):(face>0?"38":"21")));
   }
  }
  if(mode.mask&&!mode.maskSurface&&!surface[1].length){
   ctx.fillStyle="#73a6d288";
   for(const p of data.boundary){const [x,y]=project(p);ctx.fillRect(x,y,1.5,1.5);}
+ }
+ for(const group of mode.maskSurface?.[4]||[]){
+  const color=mode.maskSurface[3].get(group.id);
+  for(const p of group.points)point(project(p),1.2,color);
  }
  if(mode.skeleton)for(const g of mode.skeleton){ctx.fillStyle=g.color;for(const p of g.points){const [x,y]=project(p);ctx.fillRect(x-.75,y-.75,1.5,1.5);}}
  for(const g of mode.graphs||(mode.graph?[mode.graph]:[])){
@@ -441,13 +485,14 @@ function paint(canvas,c,mode){
  }
  if(mode.center){
   const selectedPath=mode.pick?(selectedCenterline??data.planes[planeIndex]?.pathId):null;
-  ctx.globalAlpha=Number.isInteger(selectedPath)&&selectedPath>=0 ? .82 : 1;
+  ctx.globalAlpha=mode.dimCenter ? .26 : Number.isInteger(selectedPath)&&selectedPath>=0 ? .82 : 1;
   data.paths.forEach(p=>{if(p.id!==selectedPath)stroke(p.points.map(project),groupColor(p.group),2);});
   ctx.globalAlpha=1;
   data.paths.filter(p=>p.id===selectedPath).forEach(p=>stroke(p.points.map(project),"#ffd46a",3.1));
  }
  if(mode.rawPaths)mode.rawPaths.forEach(p=>stroke(p.points.map(project),groupColor(p.group),1.65));
  if(!gpu)nativeLayers(ctx,project,mode);
+ if(mode.placementAudit)drawPlacementEvidence(ctx,project,mode.placementAudit,stroke,fill,point);
  if(mode.records)mode.records.forEach(r=>{
   if(!r.points.length)return;
   const pts=r.points.map(project), active=r===mode.activeRecord,kept=r.action==="retained",color=kept?ink.retained:ink.removed;
@@ -637,11 +682,11 @@ const ruleNames={
  shortest_ba_route:"Shortest BA route to the PCA entry",lowest_fh_endpoint:"Most inferior label endpoint",
  highest_fh:"Most superior flow inlet",lowest_z:"Most inferior flow endpoint",
  hf_longest:"Greatest FH span, then arc length",unique:"Unique eligible path",all:"Each distinct eligible entry",
- ba_pca_shortest_entry:"First BA–PCA entry",ba_pca_path_boundary:"BA and PCA on one path",
+ continuous_pca_inlet:"Proximal PCA from inlet",ba_pca_medial_entry:"Most medial PCA inlet",ba_pca_shortest_entry:"First BA–PCA entry",ba_pca_path_boundary:"BA and PCA on one path",
  ba_pca_shared_node:"PCA path entered at a shared BA node",flow_inlet_branch:"Flow inlet",
  flow_outlet_branch:"Flow outlet",label_reference_branch:"Reference vessel connection",
  portal_common_trunk:"Common PV route",portal_inlet:"Connection to PV",mpa_connected_trunk:"MPA at PA split",
- mca_ica_exit:"ICA connection or MCA exit from a mixed junction",label_branch:"Label interval"};
+ continuous_mca_exit:"Proximal MCA from ICA",mca_ica_exit:"ICA connection or MCA exit from a mixed junction",label_branch:"Label interval"};
 const ruleText=value=>ruleNames[value]||String(value||"").replaceAll("_"," ");
 function planeRule(placement){
  const box=$("placementRule"), trace=placement?.rule_trace;
@@ -674,7 +719,8 @@ function ruleOutcomes(){
  $("ruleRows").innerHTML=rules.map(row=>{
   const reasons=Object.entries(row.excluded||{}).map(([reason,count])=>ruleText(reason)+" ("+count+")").join(" · ")||ruleText(row.reason);
   return "<details><summary>"+escape(row.label+" · "+row.placed+"/"+row.requested+" placed"+(reasons?" · "+reasons:""))+
-   "</summary><pre>"+escape(JSON.stringify({condition:row.condition,placements:row.placements,omitted:row.omitted},null,2))+"</pre></details>";
+   "</summary><pre>"+escape(JSON.stringify({condition:row.condition,placements:row.placements,omitted:row.omitted,
+    excludedByVesselGroup:row.groupExcludedCandidates?.length?row.groupExcludedCandidates:undefined},null,2))+"</pre></details>";
  }).join("");
 }
 
@@ -682,9 +728,15 @@ const placementReasons={
  removed_by_group_component_filter:"Removed by the vessel-group connected-component filter",
  removed_by_majority_vote:"Removed by temporal majority voting",
  no_label_path:"No centerline through this vessel label",
+ no_label_path_in_vessel_group:"No centerline through this label in its vessel group",
+ no_supported_pca_route:"No PCA route supports the requested section",
+ ambiguous_pca_local_outlet:"Adjacent PCA outlets tie after ranking toward the head",
  no_branch_support:"The section has no support from the selected vessel branch",
  no_label_section:"The section has no measurable area for this vessel label",
  ambiguous_label_branch:"Multiple branches matched the placement rule",
+ ambiguous_ba_pca_entry:"More than one PCA entry tied under the BA connection rule",
+ ambiguous_mpa_daughter_connection:"The main pulmonary trunk could not be uniquely connected to its daughter arteries",
+ portal_inlet_not_found:"The target vein inlet at the portal connection could not be found",
  fov_boundary_contact:"The section reached the FOV contact threshold used by this report",
  ba_pca_entry_unreachable:"No connected route from the BA to the PCA entry",
  label_reference_not_found:"The reference vessel connection could not be found",
@@ -708,21 +760,171 @@ function omittedPosition(row,item){
  else if(Number.isFinite(spec?.offset_mm))target=fmt(spec.offset_mm,1)+" mm · "+ruleText(spec.position);
  return [count>1?count+" positions":"",anchor,target].filter(Boolean).join(" · ");
 }
+const omissionAudit=new WeakMap();
+const candidateColors=["#ffd56d","#65e9df","#ff8eb7","#b4a0ff","#83d48c","#8dbdff","#ffb379","#ecf184","#dd9ff7","#8adbee","#ecaa93","#a7cfff"];
+const branchKey=row=>row.path_index+":"+(row.segment_index??0);
+const point3=value=>Array.isArray(value)&&value.length===3&&value.every(Number.isFinite);
+const closestSample=(points,target)=>points.reduce((best,point,i)=>{
+ const distance=(point[0]-target[0])**2+(point[1]-target[1])**2+(point[2]-target[2])**2;
+ return distance<best.distance?{i,distance}:best;
+},{i:0,distance:Infinity}).i;
+
+function archivedEndpoints(rows,hint){
+ const endpoint=(row,end)=>{
+  const node=end?row.end_node:row.start_node;
+  return node>=0?row.group_name+":"+node:branchKey(row)+":"+Number(end);
+ };
+ const inbound=hint.endpoint==="flow_start";
+ const oriented=rows.map(r=>{
+  const known=Math.abs(r.flow_sign)===1;
+  const ends=[endpoint(r,false),endpoint(r,true)];
+  if(r.flow_sign===-1)ends.reverse();
+  return {r,known,ends};
+ });
+ const side=inbound?0:1;
+ const choices=oriented.filter(({r,known,ends})=>known&&!oriented.some(other=>
+  other.r!==r&&(other.known?other.ends[1-side]===ends[side]:other.ends.includes(ends[side]))));
+ if(choices.length!==hint.candidate_count)return [];
+ return choices.map(({r})=>({...r,point_mm:((r.flow_sign===-1)===inbound)?r.end_point:r.start_point}));
+}
+
+function archivedAttempt(path,arc){
+ if(!path||!Number.isFinite(arc)||arc<0)return null;
+ let distance=0;
+ for(let i=1;i<path.length;i++){
+  const a=path[i-1],b=path[i],step=Math.hypot(...b.map((value,k)=>value-a[k]));
+  if(step>0&&arc<=distance+step){
+   return a.map((value,k)=>value+(b[k]-value)*(arc-distance)/step);
+  }
+  distance+=step;
+ }
+ return null;
+}
+
+function placementAudit(row){
+ if(omissionAudit.has(row))return omissionAudit.get(row);
+ const omitted=row.omitted||[],indices=new Set(omitted.map(item=>item.placement_index));
+ const evaluations=(row.placements||[]).filter(item=>item.status==="omitted"||indices.has(item.placement_index));
+ const audit=evaluations.flatMap(item=>[...item.branch_selection||[],...item.trunk_selection||[]]);
+ const rows=row.candidates||[],topology=row.topologyCandidates?.length?row.topologyCandidates:rows;
+ const paths=new Map(data.paths.map(path=>[path.id,path.points]));
+ const join=(key)=>audit.flatMap(item=>Array.isArray(item[key])?item[key]:[]);
+ let shortlist=[],scope="Recorded label intervals";
+ const entries=join("ba_pca_entries");
+ const referenced=join("reference_candidates");
+ const trunk=join("pulmonary_trunk_candidates");
+ const endpointAudit=audit.find(item=>item.connection_fallback==="flow_endpoint"&&Number.isInteger(item.candidate_count));
+ const namedEndpoints=join("endpoint_candidates");
+ const reconstructed=endpointAudit&&!namedEndpoints.length?archivedEndpoints(topology,endpointAudit):[];
+ if(omitted.some(item=>item.reason==="ambiguous_ba_pca_entry")&&entries.length){
+  const distances=entries.map(item=>item.ba_distance_mm).filter(Number.isFinite);
+  const minimum=Math.min(...distances);
+  shortlist=(distances.length===entries.length?entries.filter(item=>Math.abs(item.ba_distance_mm-minimum)<=1e-6):entries);
+  scope="Competing BA entry routes";
+ }else if(trunk.length){
+  shortlist=trunk;
+  scope="Recorded main pulmonary trunk candidates";
+ }else if(referenced.length&&evaluations.some(item=>item.status==="omitted")){
+  shortlist=referenced;
+  scope="Recorded reference connections";
+ }else if(namedEndpoints.length||reconstructed.length){
+  shortlist=namedEndpoints.length?namedEndpoints:reconstructed;
+  scope=namedEndpoints.length?"Eligible flow endpoints":"Flow endpoints reconstructed from archived topology";
+ }else{
+  const attempted=omitted.filter(item=>Number.isInteger(item.path_index));
+  const selected=rows.filter(candidate=>attempted.some(item=>item.path_index===candidate.path_index&&
+   (item.rule_trace?.path_selection?.label_interval_index??candidate.segment_index)===candidate.segment_index));
+  shortlist=selected.length?selected:rows;
+  if(selected.length)scope="Intervals used for rejected positions";
+ }
+ const groupExcluded=row.groupExcludedCandidates||[];
+ const excludedKeys=new Set(groupExcluded.map(branchKey));
+ if(groupExcluded.length)scope=shortlist.length?"Branch evidence":"Intervals excluded by vessel group";
+ const controls=new Map();
+ for(const item of [...shortlist,...groupExcluded]){
+  if(!Number.isInteger(item.path_index))continue;
+  const id=branchKey(item);
+  const base=rows.find(candidate=>branchKey(candidate)===id)||topology.find(candidate=>branchKey(candidate)===id)||item;
+  const path=paths.get(item.path_index);
+  const endpoints=[base.start_point,base.end_point].filter(point3);
+  let points=endpoints;
+  if(path?.length&&endpoints.length===2){
+   const [first,last]=endpoints.map(point=>closestSample(path,point)).sort((a,b)=>a-b);
+   points=[endpoints[0],...path.slice(first+1,last),endpoints[1]];
+  }else if(path?.length&&!endpoints.length){
+   points=path;
+  }
+  const existing=controls.get(id)||{base,points,markers:[],notes:new Set()};
+  const at=item.entry_mm||item.connection_mm||item.point_mm;
+  if(point3(at)&&!existing.markers.some(p=>p.every((v,i)=>v===at[i])))existing.markers.push(at);
+  if(Number.isFinite(item.ba_distance_mm))existing.notes.add("BA route "+fmt(item.ba_distance_mm,2)+" mm");
+  if(item.kind||item.connection_kind)existing.notes.add(String(item.kind||item.connection_kind).replaceAll("_"," "));
+  if(excludedKeys.has(id))existing.notes.add("Outside vessel group");
+  if(item.daughter_labels?.length)existing.notes.add("Daughters "+item.daughter_labels.map(id=>data.labelNames?.[id]||"label "+id).join(", "));
+  controls.set(id,existing);
+ }
+ const branches=[...controls.values()].map((candidate,i)=>({...candidate,number:i+1,color:candidateColors[i%candidateColors.length]}));
+ const attempts=omitted.flatMap(item=>{
+  const direct=item.center_mm||item.center;
+  const path=paths.get(item.path_index);
+  const approx=point3(direct)?null:archivedAttempt(path,item.rule_trace?.position?.plane_path_arc_mm);
+  const p=point3(direct)?direct:approx;
+  return point3(p)?[{p,normal:point3(item.normal)?item.normal:null,approximate:!!approx,item}]:[];
+ });
+ const anchors=omitted.map(item=>item.rule_trace?.start?.point_mm).filter(point3);
+ const focus=[...branches.flatMap(branch=>[...branch.points,...branch.markers]),...attempts.map(item=>item.p),...anchors];
+ const report={branches,attempts,anchors,scope,focus,endpointAudit,
+  drivingAudit:audit.find(item=>Number.isInteger(item.portal_outlet_candidates))};
+ omissionAudit.set(row,report);
+ return report;
+}
+
+function drawPlacementEvidence(ctx,project,audit,stroke,fill,point){
+ for(const branch of audit.branches){
+  if(branch.points.length>1)stroke(branch.points.map(project),branch.color,3.0);
+  for(const marker of branch.markers){const p=project(marker);point(p,4.9,"#112235");point(p,3.2,branch.color);}
+  const representative=branch.points.length>1?branch.points[0].map((v,i)=>(v+branch.points.at(-1)[i])/2):
+   branch.markers[0]||branch.points[0];
+  if(representative){
+   const [x,y]=project(representative);
+   ctx.fillStyle="#14283b";ctx.fillRect(x+4,y-12,20,14);
+   ctx.font="bold 10px system-ui";ctx.fillStyle=branch.color;ctx.fillText(String(branch.number),x+7,y-2);
+  }
+ }
+ for(const anchor of audit.anchors){
+  const [x,y]=project(anchor);
+  stroke([[x,y-5],[x+5,y],[x,y+5],[x-5,y],[x,y-5]],"#ffe9a2",1.6);
+ }
+ for(const attempt of audit.attempts){
+  if(attempt.normal){
+   const corners=projectPlane(attempt).map(project);
+   fill(corners,"#ff667a35");stroke(corners.concat([corners[0]]),"#ff8295",2,[4,3]);
+  }
+  const [x,y]=project(attempt.p);
+  stroke([[x-5,y-5],[x+5,y+5]],"#ff8295",2.6);
+  stroke([[x-5,y+5],[x+5,y-5]],"#ff8295",2.6);
+ }
+}
+
 function showMissingPlanes(){
- const rules=data.planeRules||[],list=$("changes"),detail=$("changeDetail");
- const missing=rules.filter(row=>row.requested>row.placed||["error","incomplete"].includes(row.status));
+ const rules=data.planeRules||[],list=$("changes"),detail=$("changeDetail"),focus=$("focusChange");
+ const missing=rules.filter(row=>row.requested>row.placed||row.cviMissing?.length||["error","incomplete"].includes(row.status));
  $("changeTitle").textContent="Missing planes";
  $("changeCount").textContent=missing.length?missing.length+(missing.length===1?" vessel":" vessels"):"";
- $("focusChange").hidden=true;
+ focus.hidden=true;focus.textContent="Focus evidence";
+ selectedOmission=null;
+ $("stageLegend").innerHTML=key(ink.graph,"Final centerline")+key(ink.planes,"Placed planes");
  detail.hidden=!!missing.length;
  detail.style.borderTop="0";detail.style.marginTop="0";detail.style.paddingTop="0";
  detail.textContent=rules.length?"All expected planes were placed.":"No plane rule audit available.";
  list.innerHTML=missing.map((row,i)=>{
   const omitted=row.requested-row.placed;
   return '<button type="button" class="change" aria-pressed="'+(i===0)+'"><span>'+escape(row.label)+
-   '</span><em>'+(omitted>0?omitted+" missing":"Count unavailable")+'</em></button>';
+   '</span><em>'+(omitted>0?omitted+" missing":row.cviMissing?.length?"CVI gap":"Count unavailable")+'</em></button>';
  }).join("");
  function show(row){
+  selectedOmission=row;
+  const audit=placementAudit(row),counts=row.maskCounts||{};
   const known=row.requested>row.placed;
   const count=known?row.placed+" of "+row.requested+" placed":row.placed+" placed · Expected count unavailable";
   const configured=!known&&row.configured_per_path>0
@@ -731,23 +933,56 @@ function showMissingPlanes(){
   const reasons=new Set(omissions.map(item=>item.reason));
   const otherReasons=[...new Set([row.reason,...Object.keys(row.excluded||{}),...(row.failure_reasons||[])])]
    .filter(reason=>reason&&!reasons.has(reason));
-  const entries=omissions.map(item=>[placementReason(item.reason),omittedPosition(row,item)]);
+  const entries=omissions.map(item=>{
+   const support=Number.isFinite(item.supported_phase_count)&&Number.isFinite(item.phase_count)?
+     "Support in "+item.supported_phase_count+"/"+item.phase_count+" phases.":"";
+   const sampled=Number.isInteger(item.sampled_label)?
+     "Center sampled "+(data.labelNames?.[item.sampled_label]||("label "+item.sampled_label))+".":"";
+   const offset=[omittedPosition(row,item),support,sampled].filter(Boolean).join(" ");
+   return [placementReason(item.reason),offset];
+  });
   entries.push(...otherReasons.map(reason=>[placementReason(reason),""]));
+  for(const gap of row.cviMissing||[])entries.push([gap.label,gap.reason]);
   if(!entries.length)entries.push(["No omission reason recorded",""]);
+  const supportSummary=Number.isFinite(counts.voted_voxels)&&Number.isFinite(counts.retained_group_voxels)?
+   "<p>Voted label "+counts.voted_voxels.toLocaleString()+" → retained "+counts.retained_group_voxels.toLocaleString()+" voxels.</p>":"";
+  const hint=audit.endpointAudit&&Number.isInteger(audit.endpointAudit.candidate_count)?
+   "<p>"+audit.endpointAudit.candidate_count+" eligible "+escape(audit.endpointAudit.endpoint.replaceAll("_"," "))+
+    " candidates. "+escape(placementReason(audit.endpointAudit.fallback_reason))+".</p>":"";
+  const portal=audit.drivingAudit?
+   "<p>"+audit.drivingAudit.outlet_candidates_leading_to_pv+"/"+audit.drivingAudit.portal_outlet_candidates+
+    " outlets confirmed to lead to PV.</p>":"";
+  const candidateList=audit.branches.length?"<strong>"+escape(audit.scope)+"</strong><ol class=\"candidate-list\">"+
+   audit.branches.map(branch=>{
+    const {base,number}=branch;
+    const fields=[Number.isFinite(base.length_mm)?fmt(base.length_mm,2)+" mm":"",
+     Number.isInteger(base.segment_index)?"segment "+(base.segment_index+1):"",...branch.notes].filter(Boolean);
+    return '<li>'+key(branch.color,number+" · "+pathName(base.path_index))+(fields.length?"<small>"+escape(fields.join(" · "))+"</small>":"")+'</li>';
+   }).join("")+"</ol>":"";
+  const attempts=audit.attempts.length?
+    "<p>Crosses mark rejected positions."+
+    (audit.attempts.some(item=>item.approximate)?" Archived centers are reconstructed from the saved centerline.":"")+"</p>":"";
   detail.innerHTML="<strong>"+escape(row.label)+" · "+escape(count)+"</strong>"+configured+
    "<ul>"+entries.map(([reason,position])=>"<li>"+escape(reason)+
-    (position?"<br><small>"+escape(position)+"</small>":"")+"</li>").join("")+"</ul>";
+    (position?"<br><small>"+escape(position)+"</small>":"")+"</li>").join("")+"</ul>"+
+   supportSummary+hint+portal+candidateList+attempts;
   detail.hidden=false;
-  detail.style.borderTop="";detail.style.marginTop="";detail.style.paddingTop="";
+  detail.style.borderTop="";
+  detail.style.marginTop="";
+  detail.style.paddingTop="";
+  focus.hidden=!audit.focus.length;
+  $("stageLegend").innerHTML=key(ink.graph,"Final centerline")+
+   (audit.branches.length?key(candidateColors[0],"Numbered candidates"):"")+
+   (audit.attempts.length?key("#ff8295","Rejected position"):"")+
+   (audit.anchors.length?key("#ffe9a2","Rule anchor"):"");
+  drawStage();
  }
- const buttons=[...list.querySelectorAll("button")];
- buttons.forEach((button,i)=>button.onclick=()=>{
-  buttons.forEach((other,j)=>other.setAttribute("aria-pressed",j===i));
+ [...list.querySelectorAll("button")].forEach((button,i)=>button.onclick=()=>{
+  for(const sibling of list.querySelectorAll("button"))sibling.setAttribute("aria-pressed",sibling===button);
   show(missing[i]);
  });
  if(missing.length)show(missing[0]);
 }
-
 function planeDetails(){
  $("phaseNumber").textContent=two(phase)+" / "+two(data.phaseCount-1);$("phase").value=phase;
  const p=data.planes[planeIndex],showPath=selectedCenterline!==null;
@@ -774,7 +1009,8 @@ function planeDetails(){
  const isWss=metrics[metric]?.[1]==="Pa" && metrics[metric][0].includes("WSS");
  const support=isWss && counts.length ? (counts[phase]>0 ? counts[phase]+" valid wall samples" : "No valid wall samples")
   +" · "+p.series[metric].filter(Number.isFinite).length+"/"+counts.length+" phases available" : "";
- const note=[support,fovNote,flagged?.title||(p.validity.startsWith("Current")?"":p.validity)].filter(Boolean).join(" ");
+ const recovery=p.recovery?"Supplemental plane: "+p.recovery.method+" ("+p.recovery.coverage.join("/")+" valid phases).":"";
+ const note=[recovery,support,fovNote,flagged?.title||(p.validity.startsWith("Current")?"":p.validity)].filter(Boolean).join(" ");
  $("planeNote").hidden=!note;
  $("planeNote").textContent=note;
  const card=i=>'<div><span class="small">'+metrics[i][0]+'</span><strong>'+fmt(values[i])+'</strong><span class="small">'+metrics[i][1]+'</span></div>';
@@ -834,9 +1070,14 @@ function init(){
  $("decisionMode").onchange=e=>selectStage(stageIndex,0,e.target.value);
  $("resetSteps").onclick=()=>{stageCamera=camera();if(stages[stageIndex][0]==="Segment & BGC"){$("corrAxis").value="2";$("corrMode").value="slice";$("corrPhase").value="0";updateSlicePosition(true);}drawStage();};$("resetScene").onclick=()=>{sceneCamera=camera();drawScene();};
  $("focusChange").onclick=()=>{
-  const points=stageRecords()[decisionIndex]?.points;if(!points?.length)return;
-  const anchor=points[Math.floor(points.length/2)],canvas=$("before"),w=canvas.clientWidth,h=canvas.clientHeight;
-  Object.assign(stageCamera,{zoom:3.5,x:0,y:0});
+  const isPlacement=stages[stageIndex][0]==="Plane Placement";
+  const points=isPlacement&&selectedOmission?placementAudit(selectedOmission).focus:stageRecords()[decisionIndex]?.points;
+  if(!points?.length)return;
+  const box=[0,1,2].map(axis=>points.reduce(([lo,hi],point)=>[Math.min(lo,point[axis]),Math.max(hi,point[axis])],[Infinity,-Infinity]));
+  const extent=Math.max(...box.map(([lo,hi])=>hi-lo));
+  const anchor=isPlacement?box.map(([lo,hi])=>(lo+hi)/2):points[Math.floor(points.length/2)];
+  const canvas=$("before"),w=canvas.clientWidth,h=canvas.clientHeight;
+  Object.assign(stageCamera,{zoom:isPlacement?Math.min(7,Math.max(1,bounds.extent*.65/Math.max(1,extent))):3.5,x:0,y:0});
   const [x,y]=projector(w,h,stageCamera)(anchor);stageCamera.x=w/2-x;stageCamera.y=h/2-y;
   $("showChanges").checked=true;drawStage();
  };
@@ -1150,14 +1391,21 @@ function colorBytes(text,fallback=[115,166,210]){
  return [1,3,5].map(i=>Number.parseInt(text.slice(i,i+2),16));
 }
 function glMaskGeometry(source){
- const [vertices,triangles,labels]=source;
+ const [vertices,triangles,labels,paletteById]=source;
+ const paletteForLabel=paletteById&&new Map([...paletteById].map(([id,color])=>[id,colorBytes(color)]));
  const n=triangles.length*3,positions=new Float32Array(n*3),colors=new Uint8Array(n*4),indices=new Uint32Array(n);
  const palette=maskColors.map(x=>colorBytes(x));
  let i=0;
  for(let j=0;j<triangles.length;j++){
-  const col=palette[(labels[j]||0)%palette.length];
+  let col=paletteForLabel?.get(labels[j])||palette[(labels[j]||0)%palette.length];
+  if(paletteForLabel){
+   const [a,b,c]=Array.from(triangles[j],k=>vertices[k]);
+   const normal=unit(cross(b.map((v,k)=>v-a[k]),c.map((v,k)=>v-a[k])));
+   const shade=.68+.32*Math.abs(normal[0]*.36+normal[1]*.80+normal[2]*.48);
+   col=col.map(value=>Math.round(value*shade));
+  }
   for(const k of triangles[j]){
-   positions.set(vertices[k],i*3);colors.set([col[0],col[1],col[2],39],i*4);indices[i]=i++;
+   positions.set(vertices[k],i*3);colors.set([...col,paletteForLabel?255:39],i*4);indices[i]=i++;
   }
  }
  return {positions,colors,indices};
@@ -1212,7 +1460,12 @@ function drawQuick(front,c,mode,w,h,dpi){
  const scale=viewScale(w,h,c);
  gl.uniform4f(u.view,2*scale/w,2*scale/h,2*c.x/w,-2*c.y/h);
  gl.uniform1f(u.pointSize,3.2*dpi);
- if(mode.mask){const geometry=mode.maskSurface||surface;glDraw(state,glMesh(state,geometry,()=>glMaskGeometry(geometry)),gl.TRIANGLES);}
+ if(mode.mask){
+  const geometry=mode.maskSurface||surface;
+  if(geometry[3]){gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);}
+  glDraw(state,glMesh(state,geometry,()=>glMaskGeometry(geometry)),gl.TRIANGLES);
+  gl.disable(gl.DEPTH_TEST);
+ }
  const wss=loaded.wss.frames[phase],stream=loaded.stream.frames[phase],lines=loaded.path.frames[phase];
  if(mode.wss&&wss){
   gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);

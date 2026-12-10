@@ -304,6 +304,27 @@ class PipelineEngine:
                 continue
         return f"label_{int(label_value)}"
 
+    @staticmethod
+    def _independent_pca_labels(ws):
+        from ..plane_rules import independent_pca_labels
+
+        if not ws.skeleton_params.posterior_split_pca:
+            return set()
+        return independent_pca_labels(ws.plane_gen_params.label_rules, ws.skeleton_params.label_map)
+
+    def _pca_skeleton_changed(self, ws):
+        if not ws.skeleton_geometry:
+            return False
+        present = {value for state in ws.multilabel_groups.values() for value in state.get("labels", ())}
+        pca = {ws.skeleton_params.label_map[name] for name in ("LPCA", "RPCA")
+               if name in ws.skeleton_params.label_map}
+        if pca & present and not ws.skeleton_geometry.get("posterior_shared_trunk"):
+            return True
+        if pca & present and ws.skeleton_geometry.get("posterior_split_pca", True) != ws.skeleton_params.posterior_split_pca:
+            return True
+        applied = set(ws.skeleton_geometry.get("independent_pca_labels", ()))
+        return applied != (self._independent_pca_labels(ws) & present)
+
     def _build_group_specs(self, ws, labels_3d, *, contact_labels=None):
         positive = sorted(int(x) for x in np.unique(labels_3d) if int(x) != 0)
         if not positive:
@@ -362,7 +383,8 @@ class PipelineEngine:
             specs.append({"name": name, "labels": [int(label_value)], "source_groups": [name]})
         from ..algorithms.group_contacts import merge_groups_on_contacts
         specs = merge_groups_on_contacts(specs, configured, ws.skeleton_params.label_map,
-            labels_3d if contact_labels is None else contact_labels, ws.skeleton_params.params_for_group)
+            labels_3d if contact_labels is None else contact_labels, ws.skeleton_params.params_for_group,
+            independent_labels=self._independent_pca_labels(ws))
         for spec in specs:
             spec["browser_color"] = ws.skeleton_params.browser_color_for_group(spec["name"])
             spec["scene_color"] = ws.skeleton_params.scene_color_for_group(spec["name"])
@@ -747,7 +769,8 @@ class PipelineEngine:
             json.dumps(ws.skeleton_params.to_dict(), sort_keys=True, default=str),
             bool(getattr(getattr(ws, "segmentation", None), "cleanup_4d_components", False)),
             str(getattr(getattr(ws, "segmentation", None), "cleanup_4d_mode", "absolute")),
-            float(getattr(getattr(ws, "segmentation", None), "cleanup_4d_min_volume_mm3", 50.0)),
+            float(getattr(getattr(ws, "segmentation", None), "cleanup_4d_min_volume_mm3", 200.0)),
+            tuple(sorted(self._independent_pca_labels(ws))),
             QUANTITATIVE_POLICY,
         )
         if (
@@ -768,7 +791,7 @@ class PipelineEngine:
                 geometry_filtered,
                 geometry_spacing,
                 mode=str(getattr(getattr(ws, "segmentation", None), "cleanup_4d_mode", "absolute")),
-                min_volume_mm3=float(getattr(getattr(ws, "segmentation", None), "cleanup_4d_min_volume_mm3", 50.0)),
+                min_volume_mm3=float(getattr(getattr(ws, "segmentation", None), "cleanup_4d_min_volume_mm3", 200.0)),
             )
         voted_labels_3d = (majority_vote_labels_3d(geometry_filtered)
                            if ws.segmentation.cleanup_4d_components else geometry_labels)
@@ -845,6 +868,7 @@ class PipelineEngine:
                 "planes": list(previous_state.get("planes", [])),
                 "path_index_offset": int(previous_state.get("path_index_offset", 0)),
                 "plane_index_offset": int(previous_state.get("plane_index_offset", 0)),
+                "posterior_skeleton": previous_state.get("posterior_skeleton", {}),
                 "skeleton_points": previous_state.get("skeleton_points"),
                 "skeleton_mask": previous_state.get("skeleton_mask"),
             }
@@ -874,7 +898,7 @@ class PipelineEngine:
         ws.segmentation_preprocess_qc["cleanup_4d"] = {
             "enabled": bool(getattr(getattr(ws, "segmentation", None), "cleanup_4d_components", False)),
             "mode": str(getattr(getattr(ws, "segmentation", None), "cleanup_4d_mode", "absolute")),
-            "min_volume_mm3": float(getattr(getattr(ws, "segmentation", None), "cleanup_4d_min_volume_mm3", 50.0)),
+            "min_volume_mm3": float(getattr(getattr(ws, "segmentation", None), "cleanup_4d_min_volume_mm3", 200.0)),
         }
         ws.segmentation_preprocess_qc["group_filters"] = [{
             "group_name": name, "labels": list(ws.multilabel_groups[name]["labels"]),
@@ -1669,12 +1693,17 @@ class PipelineEngine:
         self._clear_pwv_state(ws)
         self.preprocess(ws)
         from ..algorithms.geometry_grid import prepare_skeleton_geometry
+        from ..algorithms.pca_skeleton import split_posterior_skeleton
         from ..algorithms.preprocess import preprocess_mask_for_skeleton
         geometry_labels, geometry_spacing, geometry_info = prepare_skeleton_geometry(ws)
         ws.skeleton_labels = geometry_labels
         ws.skeleton_spacing = geometry_spacing.copy()
-        ws.skeleton_geometry = geometry_info
-        ws.segmentation_preprocess_qc["skeleton_geometry"] = dict(geometry_info,
+        independent = self._independent_pca_labels(ws)
+        present = {value for state in ws.multilabel_groups.values() for value in state.get("labels", ())}
+        ws.skeleton_geometry = dict(geometry_info, independent_pca_labels=sorted(independent & present),
+                                    posterior_shared_trunk=True,
+                                    posterior_split_pca=ws.skeleton_params.posterior_split_pca)
+        ws.segmentation_preprocess_qc["skeleton_geometry"] = dict(ws.skeleton_geometry,
             spacing_mm=geometry_spacing.tolist(), native_spacing_mm=np.asarray(ws.resolution).tolist(),
             native_counts_scope="shared 1-mm segmentation preprocessing; velocity-grid masks are sampling adapters")
         # Preprocessing owns group resolution. Do not split a contact-merged
@@ -1714,6 +1743,14 @@ class PipelineEngine:
                     exact_union=not native_grid, support_mask=processed if contact_merged else None)
             else:
                 pts, mask = generate_skeleton_from_mask3d(processed, geometry_spacing)
+            split = split_posterior_skeleton(
+                pts, geometry_labels, processed, geometry_spacing, group_labels,
+                ws.skeleton_params.label_map, group_params.graph_connectivity, independent_labels=independent,
+            ) if ws.skeleton_params.posterior_split_pca else None
+            if split is None:
+                group_state.pop("posterior_skeleton", None)
+            else:
+                pts, mask, group_state["posterior_skeleton"] = split
             group_state["skeleton_points"] = np.asarray(pts, dtype=float)
             group_state["skeleton_mask"] = np.asarray(mask, dtype=bool)
             ws.multilabel_groups[group_name] = group_state
@@ -1756,7 +1793,10 @@ class PipelineEngine:
         ws.skeleton_params.geometry_spacing_mm = 1.
         actual_spacing = getattr(ws, "skeleton_spacing", None)
         grid_changed = actual_spacing is not None and not np.allclose(actual_spacing, expected_spacing)
-        if (rebuild_groups is None and (ws.skeleton_points is None or len(ws.skeleton_points) == 0)) or grid_changed:
+        topology_changed = self._pca_skeleton_changed(ws)
+        if (rebuild_groups is None and (ws.skeleton_points is None or len(ws.skeleton_points) == 0)) or grid_changed or topology_changed:
+            if topology_changed:
+                rebuild_groups = None
             skel_result = self._step_generate_skeleton(ws)
             if skel_result.skipped or not skel_result.success:
                 return StepResult(StepId.GENERATE_GRAPH, skel_result.success, True, skel_result.message)
@@ -1798,9 +1838,12 @@ class PipelineEngine:
             if rebuild:
                 triangle_records = []
                 review_stages = {}
+                posterior = group_state.get("posterior_skeleton", {})
                 local_graph = build_graph_from_points(local_points, geometry_spacing, connectivity=group_params.graph_connectivity,
                     segmentation_labels=geometry_labels, separated_label_values=separated_values, triangle_records=triangle_records,
-                    blocked_label_pairs=group_state.get("contact_merge", {}).get("blocked_label_pairs", []),
+                    blocked_label_pairs=[*group_state.get("contact_merge", {}).get("blocked_label_pairs", []),
+                                         *posterior.get("blocked_label_pairs", [])],
+                    face_only_label_pairs=posterior.get("face_only_label_pairs", []),
                     review_stages=review_stages)
                 review_stages["Triangle contraction"] = local_graph
                 local_graph, junction_cleanup = simplify_junction_clusters(local_graph, geometry_labels,
@@ -1854,7 +1897,7 @@ class PipelineEngine:
                     review_stages["Loop path cleanup"] = local_graph
                 cycle_cleanup["mask_clip"] = mask_clip
                 group_state["cycle_cleanup"] = cycle_cleanup
-                min_edge_points = max(0, int(getattr(group_params, "min_edge_points", 9)))
+                min_edge_points = max(0, int(getattr(group_params, "min_edge_points", 10)))
                 terminal_records = []
                 local_graph = remove_short_terminal_branches(local_graph, min_edge_points=min_edge_points,
                                                               records=terminal_records)
@@ -2551,7 +2594,7 @@ class PipelineEngine:
                 or (previous_policy and previous_policy != QUANTITATIVE_POLICY)):
             self.preprocess(ws)
         self._clear_pwv_state(ws)
-        if generate_missing_graph and (ws.graph is None or len(ws.graph.points) == 0):
+        if generate_missing_graph and (ws.graph is None or len(ws.graph.points) == 0 or self._pca_skeleton_changed(ws)):
             graph_result = self._step_generate_graph(ws)
             if graph_result.skipped or not graph_result.success:
                 return StepResult(StepId.GENERATE_PLANES, graph_result.success, True, graph_result.message)
@@ -2604,9 +2647,11 @@ class PipelineEngine:
             return StepResult(StepId.GENERATE_PLANES, True, False,
                 "Planes: 0 | QC error: label_map_unavailable; see plane_qc.json")
         if by_label:
+            labels_by_path_group = {name: set(group["labels"]) for name, group in ws.multilabel_groups.items()
+                                    if "labels" in group}
             label_plan = generate_label_planes(
                 ws.centerline_paths, measurement.labels_3d, ws.skeleton_params.label_map, pgp.label_rules,
-                source_segmentation=ws.segmask_raw,
+                source_segmentation=ws.segmask_raw, labels_by_path_group=labels_by_path_group,
                 spacing=measurement.spacing, path_info=ws.path_info,
                 branch_labels_3d=measurement.branches,
                 filter_defaults={"segmentation_filter": pgp.segmentation_filter, "voxel_centered": True,

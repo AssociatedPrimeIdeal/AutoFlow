@@ -13,6 +13,10 @@ ANCHORS = (
     ("Label branch", "label_branch"),
     ("Branch at vessel connection", "label_reference_branch"),
     ("MCA exit from ICA junction", "mca_ica_exit"),
+    ("Proximal MCA from ICA", "continuous_mca_exit"),
+    ("Most medial PCA flow inlet", "pca_medial_inlet"),
+    ("Proximal PCA from inlet", "continuous_pca_inlet"),
+    ("Most medial PCA inlet via BA or ICA", "ba_pca_medial_entry"),
     ("Shortest BA route to the PCA inlet", "ba_pca_shortest_entry"),
     ("Anterior LPCA entry at BA fork", "ba_lpca_anterior_entry"),
     ("BA fork entry (left: superior exit; right: medial entry)", "ba_pca_fork_entry"),
@@ -38,6 +42,7 @@ ANCHORS = (
 ANCHOR_TITLES = {value: title for title, value in ANCHORS}
 PATH_CHOICES = (("Require one branch", "unique"), ("Dominant branch / longest saved interval", "longest"),
                 ("Each independent origin / saved path", "all"),
+                ("Greatest foot–head span", "longest_fh_span"),
                 ("Longest FH-oriented branch", "hf_longest"),
                 ("Most inferior label endpoint", "lowest_fh_endpoint"))
 
@@ -50,7 +55,7 @@ def placement_summary(rule):
         title = ANCHOR_TITLES.get(spec["anchor"], spec["anchor"])
         if spec["anchor"] == "label_level":
             title += f" L{spec.get('level', 1)}"
-        if spec["anchor"] in {"label_level", "label_terminal", "label_trunk", "label_reference", "label_branch", "label_reference_branch", "mca_ica_exit", "flow_inlet_branch", "flow_outlet_branch", "portal_branch"}:
+        if spec["anchor"] in {"label_level", "label_terminal", "label_trunk", "label_reference", "label_branch", "label_reference_branch", "mca_ica_exit", "continuous_mca_exit", "flow_inlet_branch", "flow_outlet_branch", "portal_branch"}:
             title += "; " + dict((value, label) for label, value in PATH_CHOICES)[spec.get("path_selection", "unique")]
         position = (f"{spec['count']} planes every {spec['spacing_mm']:g} mm" if spec["position"] == "fixed_spacing" else
                     "before flow-oriented end " + f"{spec.get('offset_mm',5):g} mm" if spec["position"]=="before_end" else
@@ -61,8 +66,11 @@ def placement_summary(rule):
                     ", ".join(f"{100 * float(x):.6g}%" for x in spec["fractions"]))
         if spec.get("fraction_reference"):
             position += " from flow-oriented " + ("end" if spec["fraction_reference"] == "flow_end" else "start")
+        if spec.get("flow_direction_fallback") == "midpoint":
+            position += " (midpoint for short intervals or unknown flow)"
         rows.append(title + " → " + position)
-        if spec.get('inlet_selection') == 'lowest_z': rows[-1] += '; lowest Z terminal entry'
+        if spec.get('inlet_selection') == 'lowest_z':
+            rows[-1] += '; most inferior branch start' if spec["anchor"] == "label_reference_branch" else '; lowest Z terminal entry'
         if spec.get('inlet_selection') == 'highest_fh': rows[-1] += '; most superior terminal entry'
         if spec.get('outlet_selection') == 'lowest_z': rows[-1] += '; lowest Z terminal exit'
         if spec.get("connection_fallback") == "flow_endpoint":
@@ -213,13 +221,13 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
         self.table.insertRow(row)
         anchor = QtWidgets.QComboBox()
         for title, value in ANCHORS:
-            if value == "mca_ica_exit" and self.name not in {"LMCA", "RMCA"}:
+            if value in {"mca_ica_exit", "continuous_mca_exit"} and self.name not in {"LMCA", "RMCA"}:
                 continue
             if value == "ba_lpca_anterior_entry" and self.name != "LPCA":
                 continue
             if value == "mpa_connected_trunk" and self.name != "MPA":
                 continue
-            if value in {"ba_pca_shortest_entry", "ba_pca_fork_entry", "medial_ba_pca"} and self.name not in {"LPCA", "RPCA"} and spec["anchor"] != value:
+            if value in {"pca_medial_inlet", "continuous_pca_inlet", "ba_pca_medial_entry", "ba_pca_shortest_entry", "ba_pca_fork_entry", "medial_ba_pca"} and self.name not in {"LPCA", "RPCA"} and spec["anchor"] != value:
                 continue
             if value in {"label_trunk","label_reference"} and spec["anchor"] != value:
                 continue
@@ -242,10 +250,16 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
         position.addItem("Random from flow-oriented end", "flow_end_random")
         position.addItem("Before flow-oriented end", "before_end")
         position.addItem("After flow-oriented start", "after_start")
+        if self.name == "BA":
+            position.addItem("After flow start (midpoint if unknown)", "after_start_midpoint")
         position.addItem("Fractions from flow-oriented start", "flow_start_fractions")
         position.addItem("Fractions from flow-oriented end", "flow_end_fractions")
-        position.setCurrentIndex(position.findData(spec["fraction_reference"] + "_" + spec["position"]
-            if spec.get("fraction_reference") else spec["position"]))
+        position_value = spec["position"]
+        if spec.get("fraction_reference"):
+            position_value = spec["fraction_reference"] + "_" + position_value
+        elif spec.get("flow_direction_fallback") == "midpoint":
+            position_value = "after_start_midpoint"
+        position.setCurrentIndex(position.findData(position_value))
         offset = QtWidgets.QDoubleSpinBox()
         offset.setDecimals(3)
         offset.setRange(0, 10000)
@@ -296,8 +310,8 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
         inlet.addItem("Most anterior endpoint", "anterior")
         inlet.addItem("Patient rightmost endpoint", "rightmost")
         inlet.addItem("Patient leftmost endpoint", "leftmost")
-        inlet.addItem("Most inferior terminal endpoint", "lowest_z")
-        inlet.addItem("Most superior terminal endpoint", "highest_fh")
+        inlet.addItem("Most inferior endpoint", "lowest_z")
+        inlet.addItem("Most superior endpoint", "highest_fh")
         inlet.setCurrentIndex(inlet.findData(spec.get("outlet_selection", spec.get("inlet_selection", "any"))))
         self.table.setCellWidget(row, 9, inlet); inlet.currentIndexChanged.connect(self.refresh)
         fallback_combo = QtWidgets.QComboBox()
@@ -371,15 +385,17 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
                     if value.startswith(("flow_start_", "flow_end_")) else value}
             if value.startswith(("flow_start_", "flow_end_")):
                 spec["fraction_reference"] = value.rsplit("_", 1)[0]
+            elif value == "after_start_midpoint":
+                spec.update(position="after_start", flow_direction_fallback="midpoint")
             if spec["anchor"] == "label_level":
                 spec["level"] = level.value()
             if spec["anchor"] == "label_reference_branch" and anchor.property("reference_labels"):
                 spec["reference_labels"] = list(anchor.property("reference_labels"))
-            if spec["anchor"] in {"label_level", "label_terminal", "label_trunk", "label_reference", "label_branch", "label_reference_branch", "mca_ica_exit", "flow_inlet_branch", "flow_outlet_branch", "portal_branch"}:
+            if spec["anchor"] in {"label_level", "label_terminal", "label_trunk", "label_reference", "label_branch", "label_reference_branch", "mca_ica_exit", "continuous_mca_exit", "flow_inlet_branch", "flow_outlet_branch", "portal_branch"}:
                 choice = paths.currentData()
                 if choice == "lowest_fh_endpoint" and spec["anchor"] != "label_branch":
                     choice = "unique"
-                if choice != "unique" or spec["anchor"] in {"label_branch","label_reference_branch","mca_ica_exit","flow_inlet_branch","flow_outlet_branch","portal_branch"}:
+                if choice != "unique" or spec["anchor"] in {"label_branch","label_reference_branch","mca_ica_exit","continuous_mca_exit","flow_inlet_branch","flow_outlet_branch","portal_branch"}:
                     spec["path_selection"] = choice
             scope=self.table.cellWidget(row,8)
             if spec["anchor"] in {"label_level","label_terminal","label_longest","label_trunk","label_branch","flow_inlet_branch","flow_outlet_branch"} and scope.currentData()=="label":
@@ -404,7 +420,7 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
                     spec[key] = [float(part.strip().removesuffix("%")) / 100 for part in text.replace("，", ",").split(",")]
             inlet, fallback_combo = self.table.cellWidget(row, 9), self.table.cellWidget(row, 10)
             if inlet.currentData() != 'any':
-                if spec['anchor'] == 'flow_inlet_branch':
+                if spec['anchor'] in {'flow_inlet_branch', 'label_reference_branch'}:
                     spec['inlet_selection'] = inlet.currentData()
                 elif spec['anchor'] == 'flow_outlet_branch':
                     spec['outlet_selection'] = inlet.currentData()
@@ -424,8 +440,12 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
             anchor, level, paths, position, offset, fractions = [self.table.cellWidget(row, i) for i in range(6)]
             if fractions is None:
                 continue
+            continuous_pca = anchor.currentData() == "continuous_pca_inlet"
+            if continuous_pca and position.currentData() != "fractions":
+                position.setCurrentIndex(position.findData("fractions"))
+            position.setEnabled(not continuous_pca)
             level.setEnabled(anchor.currentData() == "label_level")
-            paths.setEnabled(anchor.currentData() in {"label_level", "label_terminal", "label_trunk", "label_reference", "label_branch", "label_reference_branch", "mca_ica_exit", "flow_inlet_branch", "flow_outlet_branch", "portal_branch"})
+            paths.setEnabled(anchor.currentData() in {"label_level", "label_terminal", "label_trunk", "label_reference", "label_branch", "label_reference_branch", "mca_ica_exit", "continuous_mca_exit", "flow_inlet_branch", "flow_outlet_branch", "portal_branch"})
             fallback = self.table.cellWidget(row, 6)
             condition = self.table.cellWidget(row, 7)
             scope=self.table.cellWidget(row,8)
@@ -436,12 +456,23 @@ class LandmarkPlanDialog(QtWidgets.QDialog):
             if condition is not None:
                 condition.setEnabled(False)
             inlet, fallback_combo = self.table.cellWidget(row, 9), self.table.cellWidget(row, 10)
-            if inlet is not None: inlet.setEnabled(anchor.currentData() in {'flow_inlet_branch', 'flow_outlet_branch'})
+            if inlet is not None:
+                is_reference = anchor.currentData() == "label_reference_branch"
+                inlet.setEnabled(is_reference or anchor.currentData() in {"flow_inlet_branch", "flow_outlet_branch"})
+                inlet.model().item(inlet.findData("terminal")).setEnabled(not is_reference)
+                if is_reference and inlet.currentData() == "terminal":
+                    inlet.setCurrentIndex(inlet.findData("any"))
             if fallback_combo is not None:
                 fallback_combo.setEnabled(supports_connection_flow_fallback(self.name, anchor.currentData()))
+            midpoint_index = position.findData("after_start_midpoint")
+            if midpoint_index >= 0:
+                eligible = anchor.currentData() == "label_branch" and paths.currentData() == "longest_fh_span"
+                position.model().item(midpoint_index).setEnabled(eligible)
+                if not eligible and position.currentIndex() == midpoint_index:
+                    position.setCurrentIndex(position.findData("after_start"))
             fixed = position.currentData() == "fixed_spacing"
             self.table.cellWidget(row, 11).setEnabled(fixed)
-            offset.setEnabled(fixed or position.currentData() in {"near", "before_end", "after_start"})
+            offset.setEnabled(fixed or position.currentData() in {"near", "before_end", "after_start", "after_start_midpoint"})
             fractions.setEnabled(not offset.isEnabled())
             for column in (1, 2, 4, 5, 6, 7, 8, 9, 10, 11):
                 control = self.table.cellWidget(row, column)

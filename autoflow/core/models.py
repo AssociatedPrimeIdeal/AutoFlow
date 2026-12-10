@@ -165,7 +165,7 @@ def validate_junction_cluster_parameters(enabled, max_extent_voxels, min_cycle_r
     return bool(enabled), extent, int(min_cycle_rank)
 
 
-DEFAULT_LOOP_PATH_EXCLUDED_LABELS = ("PCA", "MCA", "ACA", "BA")
+DEFAULT_LOOP_PATH_EXCLUDED_LABELS: tuple[str, ...] = ()
 DEFAULT_LOOP_PATH_FLOW_THRESHOLD = 0.60
 
 
@@ -186,15 +186,16 @@ def validate_loop_path_cleanup(enabled, excluded_labels, flow_threshold, preserv
 @dataclass
 class SkeletonParams:
     geometry_spacing_mm: float = 1.0
+    posterior_split_pca: bool = False
     remove_small_cc: bool = True
     special_merge_radius_mm: float = 1.5
     special_contact_labels: List[str] = field(default_factory=lambda: ["BCT", "LCarotid", "LSA", "HA", "SMA", "LRA", "RRA"])
-    min_cc_volume_mm3: float = 50.0
-    cc_filter_mode: str = "hybrid"
+    min_cc_volume_mm3: float = 200.0
+    cc_filter_mode: str = "absolute"
     cc_rel_min_ratio: float = 0.10
     # Minimum number of graph edge segments retained in a terminal branch.
     # Short endpoint-to-junction spurs are removed during graph generation.
-    min_edge_points: int = 9
+    min_edge_points: int = 10
     graph_connectivity: int = 26
     cycle_flow_threshold: float = 0.25
     cycle_preserve_connectivity: bool = True
@@ -230,6 +231,7 @@ class SkeletonParams:
             self.junction_cluster_enabled, self.junction_cluster_max_extent_voxels, self.junction_cluster_min_cycle_rank)
         return {
             "geometry_spacing_mm": float(self.geometry_spacing_mm),
+            "posterior_split_pca": self.posterior_split_pca,
             "remove_small_cc": self.remove_small_cc,
             "special_merge_radius_mm": float(self.special_merge_radius_mm),
             "special_contact_labels": [str(value) for value in self.special_contact_labels],
@@ -320,15 +322,19 @@ class SkeletonParams:
         geometry_spacing = float(payload.get("geometry_spacing_mm", 1.0))
         if not np.isfinite(geometry_spacing) or geometry_spacing < 0:
             raise ValueError("geometry_spacing_mm must be finite and nonnegative; legacy values migrate to the shared 1-mm grid")
+        split_pca = payload.get("posterior_split_pca", True)
+        if not isinstance(split_pca, bool):
+            raise ValueError("posterior_split_pca must be a boolean")
         return SkeletonParams(
             geometry_spacing_mm=1.0,
+            posterior_split_pca=split_pca,
             remove_small_cc=bool(payload.get("remove_small_cc", True)),
             special_merge_radius_mm=max(0.0, float(payload.get("special_merge_radius_mm", 1.5))),
             special_contact_labels=special_labels,
-            min_cc_volume_mm3=float(payload.get("min_cc_volume_mm3", 50.0)),
-            cc_filter_mode=str(payload.get("cc_filter_mode", "hybrid") or "hybrid"),
+            min_cc_volume_mm3=float(payload.get("min_cc_volume_mm3", 200.0)),
+            cc_filter_mode=str(payload.get("cc_filter_mode", "absolute") or "absolute"),
             cc_rel_min_ratio=float(payload.get("cc_rel_min_ratio", 0.10)),
-            min_edge_points=max(0, int(payload.get("min_edge_points", payload.get("min_edge_count", 9)) or 0)),
+            min_edge_points=max(0, int(payload.get("min_edge_points", payload.get("min_edge_count", 10)) or 0)),
             graph_connectivity=validate_graph_connectivity(payload.get("graph_connectivity", 26)),
             cycle_flow_threshold=threshold,
             cycle_preserve_connectivity=preserve,
@@ -1290,8 +1296,8 @@ class SegmentationState:
     import_path: str = ""
     threshold_scalar: str = "pcmra"
     threshold_value: Any = field(default_factory=lambda: {"mode": "manual", "min_percent": 10.0, "max_percent": 100.0})
-    threshold_keep_largest_cc: bool = True
-    threshold_min_component_volume_mm3: float = 0.0
+    threshold_keep_largest_cc: bool = False
+    threshold_min_component_volume_mm3: float = 200.0
     threshold_closing: bool = True
     threshold_opening: bool = False
     auto_backend: str = "nnUNet4D"
@@ -1306,10 +1312,10 @@ class SegmentationState:
     force_recompute_auto_cache: bool = False
     write_auto_cache: bool = True
     transient_island_mode: str = "3d"
-    transient_island_max_volume_mm3: float = 20.0
+    transient_island_max_volume_mm3: float = 200.0
     cleanup_4d_components: bool = False
     cleanup_4d_mode: str = "absolute"
-    cleanup_4d_min_volume_mm3: float = 50.0
+    cleanup_4d_min_volume_mm3: float = 200.0
     surface_grid_3d: str = "native"
     joint_inference_engine: str = "tensorrt-fp16"
 
@@ -1390,6 +1396,7 @@ class SegmentationState:
         if tool not in ("brush", "erase", "relabel"):
             tool = "brush"
         retired_static_model = str(payload.get('auto_backend', 'nnUNet4D')).strip().lower() in {'nnunet', '3d'}
+        cleanup_volume = payload.get("cleanup_4d_min_volume_mm3")
         return SegmentationState(
             revision=int(payload.get("revision", 0)),
             original=SegmentationVersion.from_dict(payload.get("original", {})),
@@ -1416,8 +1423,8 @@ class SegmentationState:
             import_path=str(payload.get("import_path", "")),
             threshold_scalar=str(payload.get("threshold_scalar", "pcmra")),
             threshold_value=SegmentationState._coerce_threshold_value(payload.get("threshold_value")),
-            threshold_keep_largest_cc=bool(payload.get("threshold_keep_largest_cc", True)),
-            threshold_min_component_volume_mm3=float(payload.get("threshold_min_component_volume_mm3", 0.0)),
+            threshold_keep_largest_cc=bool(payload.get("threshold_keep_largest_cc", False)),
+            threshold_min_component_volume_mm3=float(payload.get("threshold_min_component_volume_mm3", 200.0)),
             threshold_closing=bool(payload.get("threshold_closing", True)),
             threshold_opening=bool(payload.get("threshold_opening", False)),
             auto_backend='nnUNet4D',
@@ -1433,10 +1440,10 @@ class SegmentationState:
             force_recompute_auto_cache=bool(payload.get("force_recompute_auto_cache", False)),
             write_auto_cache=bool(payload.get("write_auto_cache", True)),
             transient_island_mode=str(payload.get("transient_island_mode", "3d") or "3d").lower(),
-            transient_island_max_volume_mm3=float(payload.get("transient_island_max_volume_mm3", 20.0)),
+            transient_island_max_volume_mm3=float(payload.get("transient_island_max_volume_mm3", 200.0)),
             cleanup_4d_components=bool(payload.get("cleanup_4d_components", False)),
             cleanup_4d_mode=str(payload.get("cleanup_4d_mode", "absolute") or "absolute"),
-            cleanup_4d_min_volume_mm3=float(payload.get("cleanup_4d_min_volume_mm3", 50.0) or 50.0),
+            cleanup_4d_min_volume_mm3=float(200.0 if cleanup_volume is None else cleanup_volume),
         )
 
 
@@ -1960,6 +1967,7 @@ class Workspace:
             group_payload[str(group_name)] = {
                 "labels": [int(x) for x in state.get("labels", [])],
                 "contact_merge": copy.deepcopy(state.get("contact_merge", {})),
+                "posterior_skeleton": copy.deepcopy(state.get("posterior_skeleton", {})),
                 "browser_color": str(state.get("browser_color", "") or ""),
                 "scene_color": str(state.get("scene_color", "") or ""),
                 "segmask_binary": arr(state.get("segmask_binary")),
@@ -2192,6 +2200,7 @@ class Workspace:
             self.multilabel_groups[str(group_name)] = {
                 "labels": [int(x) for x in state.get("labels", [])],
                 "contact_merge": copy.deepcopy(state.get("contact_merge", {})),
+                "posterior_skeleton": copy.deepcopy(state.get("posterior_skeleton", {})),
                 "browser_color": str(state.get("browser_color", "") or ""),
                 "scene_color": str(state.get("scene_color", "") or ""),
                 "segmask_binary": None if state.get("segmask_binary") is None else np.asarray(state.get("segmask_binary"), dtype=bool),

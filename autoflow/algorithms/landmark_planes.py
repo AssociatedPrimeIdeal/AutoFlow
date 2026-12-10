@@ -292,7 +292,7 @@ class ConnectionGraph:
         self.cache["portal_route"] = result
         return result
 
-    def resolve(self, name, spec):
+    def resolve(self, name, spec, *, is_supported=None):
         anchor = spec["anchor"]
         from .label_branches import BRANCH_ANCHORS, LabelBranches
         if anchor == "straight_label_trunk":
@@ -303,6 +303,8 @@ class ConnectionGraph:
         if anchor in BRANCH_ANCHORS:
             if 'label_branches' not in self.cache:
                 self.cache['label_branches'] = LabelBranches(self)
+            if anchor == "continuous_pca_inlet":
+                return self.cache['label_branches'].resolve(name, spec, is_supported=is_supported)
             return self.cache['label_branches'].resolve(name, spec)
         if anchor in {"label_trunk", "label_reference"}:
             from .label_trunks import LabelTrunks
@@ -418,6 +420,88 @@ class ConnectionGraph:
         return [{"chain": arms, "anchor_nodes": [], "boundary_path_indices": [], "route_path_indices": chain}], ""
 
 
+def _landmark_route_spans(selection, smooth_paths):
+    spans = []
+    for arm in selection["chain"]:
+        index, source = arm["path_index"], arm["span"]
+        smooth = smooth_paths[index]
+        cum = np.r_[0., np.cumsum(np.linalg.norm(np.diff(smooth, axis=0), axis=1))]
+        lo, hi = source["sample_start"], source["sample_end"]
+        if hi >= len(smooth) or hi <= lo:
+            continue
+        start, end = float(cum[lo]), float(cum[hi])
+        if "entry_neighbour" in arm:
+            adjacent = cum[arm["entry_neighbour"]]
+            if arm["reverse"]:
+                end = (end + adjacent) / 2
+            else:
+                start = (start + adjacent) / 2
+        if "exit_neighbour" in arm:
+            adjacent = cum[arm["exit_neighbour"]]
+            if arm["reverse"]:
+                start = (start + adjacent) / 2
+            else:
+                end = (end + adjacent) / 2
+        spans.append(dict(arm, cumulative=cum, start=start, end=end, length=end - start))
+    return spans
+
+
+def _landmark_target(spans, nominal):
+    local = nominal
+    for arm in spans:
+        if local <= arm["length"] + 1e-8:
+            return arm, local
+        local -= arm["length"]
+    return spans[-1], local
+
+
+def _landmark_plane_at_target(smooth_paths, arm, target, value, labels, spacing, origin,
+                              mask4d, branch_labels, filter_defaults, rule, support_cache, flow_sign):
+    index = arm["path_index"]
+    plane = _build_plane(smooth_paths[index], arm["cumulative"], target, index)
+    sampled_label = int(_sample_path_labels(np.asarray([plane.center]), labels, spacing, origin)[0])
+    if sampled_label != value:
+        return plane, "center_outside_label", dict(sampled_label=sampled_label), None
+    plane.segmentation_label = value
+    if flow_sign == -1:
+        plane.normal = -plane.normal
+    if mask4d is None:
+        return plane, "", {}, None
+    from .metrics.sampling import filter_planes_by_branch_support
+
+    enabled = rule.get("fov_boundary_filter")
+    enabled = filter_defaults.get("fov_boundary_filter", True) if enabled is None else enabled
+    fraction = rule.get("fov_boundary_max_fraction")
+    fraction = filter_defaults.get("fov_boundary_max_fraction", .25) if fraction is None else fraction
+    check = rule.get("segmentation_filter")
+    check = filter_defaults.get("segmentation_filter", True) if check is None else check
+    kept, reports = filter_planes_by_branch_support([plane], mask4d, spacing, origin,
+        branch_labels_3d=branch_labels, segmentation_labels_3d=labels,
+        support_cache=support_cache, check_branch_support=check,
+        fov_boundary_max_fraction=fraction if enabled else None,
+        voxel_centered=bool(filter_defaults.get("voxel_centered", False)))
+    report = reports[0]
+    if not kept or (check and report.get("max_cell_count", 1) == 0):
+        evidence = {key: report[key] for key in (
+            "supported_phase_count", "phase_count", "max_cell_count", "fov_boundary") if key in report}
+        return plane, report.get("reason") or "no_label_section", evidence, None
+    return plane, "", {}, report.get("fov_boundary")
+
+
+def _local_pca_supported(selection, spec, smooth_paths, plane_at_target):
+    spans = _landmark_route_spans(selection, smooth_paths)
+    length = sum(arm["length"] for arm in spans)
+    if length <= 1e-8:
+        return False
+    for fraction in spec["fractions"]:
+        arm, local = _landmark_target(spans, length * fraction)
+        target = arm["end"] - local if arm["reverse"] else arm["start"] + local
+        _, reason, _, _ = plane_at_target(arm, target)
+        if reason:
+            return False
+    return True
+
+
 def _placement_trace(selection, requested, spec, condition, spans, arm, smooth_paths, nominal, target, total, short):
     """Record the exact path, measuring endpoint and resulting arc position."""
     from_end = spec["position"] == "before_end" or spec.get("fraction_reference") == "flow_end"
@@ -481,7 +565,20 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
             # Resolve anatomical eligibility and competing branches before RNG.
             # Fixed probes keep selection independent of the realized position.
             spec = dict(spec, position="fractions", fractions=[.1, .5, .9])
-        selections, reason = context.resolve(name, spec)
+        def plane_at_target(arm, target):
+            index = arm["path_index"]
+            info = context.infos[index] if index < len(context.infos) else {}
+            flow_sign = info.get("hierarchy", {}).get("flow_sign")
+            return _landmark_plane_at_target(smooth_paths, arm, target, value, segmentation_labels,
+                spacing, origin, mask4d, branch_labels, filter_defaults, rule, support_cache, flow_sign)
+
+        if spec["anchor"] == "continuous_pca_inlet":
+            def is_supported(selection):
+                return _local_pca_supported(selection, spec, smooth_paths, plane_at_target)
+
+            selections, reason = context.resolve(name, spec, is_supported=is_supported)
+        else:
+            selections, reason = context.resolve(name, spec)
         count = placement_count(declared_spec)
         placement_qc = {"placement_index": placement_index, "spec": declared_spec, "status": "resolved" if selections else "omitted",
                         "reason": reason, "resolved_count": len(selections)}
@@ -524,48 +621,33 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                     spec["fraction_reference"] = "flow_end"
             count = placement_count(spec)
             qc["requested_plane_count"] += count
-            spans = []
-            for arm in selection["chain"]:
-                index, source = arm["path_index"], arm["span"]
-                smooth = smooth_paths[index]
-                cum = np.r_[0., np.cumsum(np.linalg.norm(np.diff(smooth, axis=0), axis=1))]
-                lo, hi = source["sample_start"], source["sample_end"]
-                if hi >= len(smooth) or hi <= lo:
-                    continue
-                start, end = float(cum[lo]), float(cum[hi])
-                if "entry_neighbour" in arm:
-                    adjacent = cum[arm["entry_neighbour"]]
-                    if arm["reverse"]:
-                        end = (end + adjacent) / 2
-                    else:
-                        start = (start + adjacent) / 2
-                if "exit_neighbour" in arm:
-                    adjacent = cum[arm["exit_neighbour"]]
-                    if arm["reverse"]:
-                        start = (start + adjacent) / 2
-                    else:
-                        end = (end + adjacent) / 2
-                spans.append(dict(arm, cumulative=cum, start=start, end=end, length=end - start))
+            spans = _landmark_route_spans(selection, smooth_paths)
             total = sum(arm["length"] for arm in spans)
             if not spans or total <= 1e-8:
                 qc.setdefault("omitted_positions", []).append({"reason": "empty_landmark_interval", "placement_index": placement_index})
                 continue
-            if (spec["position"] in {"before_end","after_start"} or spec.get("fraction_reference")) and any(
-                    arm["path_index"] >= len(context.infos) or
-                    context.infos[arm["path_index"]].get("hierarchy",{}).get("flow_sign") not in (-1,1)
-                    for arm in spans):
+            requires_flow = spec["position"] in {"before_end", "after_start"} or spec.get("fraction_reference")
+            flow_unavailable = requires_flow and any(
+                arm["path_index"] >= len(context.infos) or
+                context.infos[arm["path_index"]].get("hierarchy", {}).get("flow_sign") not in (-1, 1)
+                for arm in spans
+            )
+            flow_midpoint = flow_unavailable and spec.get("flow_direction_fallback") == "midpoint"
+            if flow_unavailable and not flow_midpoint:
                 qc.setdefault("omitted_positions", []).append({"reason":"flow_direction_unavailable",
                     "placement_index":placement_index,"anchor":spec["anchor"]})
                 continue
             offset = float(spec.get("offset_mm", 5.))
             short = spec["position"] in {"near", "before_end", "after_start"} and offset > total
-            if spec["position"] == "fixed_spacing":
+            if flow_midpoint or short:
+                distances = [total / 2]
+            elif spec["position"] == "fixed_spacing":
                 distances = (spec["spacing_mm"] * (index + 1) for index in range(count))
             elif spec["position"] == "fractions":
                 distances = [total * (1 - fraction if spec.get("fraction_reference") == "flow_end" else fraction)
                              for fraction in spec["fractions"]]
             else:
-                distances = [total / 2 if short else total - offset if spec["position"] == "before_end" else offset]
+                distances = [total - offset if spec["position"] == "before_end" else offset]
             for nominal in distances:
                 if nominal > total + 1e-8:
                     qc.setdefault("omitted_positions", []).append({
@@ -574,12 +656,7 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                         "interval_length_mm": float(total)})
                     continue
                 # Validate the declared position without moving it to a substitute.
-                arm, local = spans[-1], nominal
-                for candidate in spans:
-                    arm = candidate
-                    if local <= candidate["length"] + 1e-8:
-                        break
-                    local -= candidate["length"]
+                arm, local = _landmark_target(spans, nominal)
                 index = arm["path_index"]
                 arm["span"].update(selected_main_path=True, selection_reason=spec["anchor"])
                 main_index = len(qc["selected_main_paths"])
@@ -593,34 +670,16 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                 target = arm["end"] - local if arm["reverse"] else arm["start"] + local
                 trace = _placement_trace(selection, requested_spec, spec, qc.get("label_presence_condition"),
                                          spans, arm, smooth_paths, nominal, target, total, short)
+                if flow_midpoint:
+                    trace["start"].update(direction="C", fallback_reason="flow_direction_unavailable")
+                    trace["position"]["midpoint_for_uncertain_flow"] = True
                 trials = [local]
-                accepted, failure = None, "center_outside_label"
+                accepted, failure, support_evidence = None, "center_outside_label", {}
                 for distance in trials:
-                    plane = _build_plane(smooth_paths[index], arm["cumulative"], target, index)
-                    if int(_sample_path_labels(np.asarray([plane.center]), segmentation_labels, spacing, origin)[0]) != value:
+                    plane, failure, support_evidence, fov = plane_at_target(arm, target)
+                    if failure:
                         continue
-                    plane.segmentation_label = value
                     hierarchy = context.infos[index].get("hierarchy", {}) if index < len(context.infos) else {}
-                    if hierarchy.get("flow_sign") == -1:
-                        plane.normal = -plane.normal
-                    fov = None
-                    if mask4d is not None:
-                        from .metrics.sampling import filter_planes_by_branch_support
-                        enabled = rule.get("fov_boundary_filter")
-                        enabled = filter_defaults.get("fov_boundary_filter", True) if enabled is None else enabled
-                        fraction = rule.get("fov_boundary_max_fraction")
-                        fraction = filter_defaults.get("fov_boundary_max_fraction", .25) if fraction is None else fraction
-                        check = rule.get("segmentation_filter")
-                        check = filter_defaults.get("segmentation_filter", True) if check is None else check
-                        kept, reports = filter_planes_by_branch_support([plane], mask4d, spacing, origin,
-                            branch_labels_3d=branch_labels, segmentation_labels_3d=segmentation_labels,
-                            support_cache=support_cache, check_branch_support=check,
-                            fov_boundary_max_fraction=fraction if enabled else None,
-                            voxel_centered=bool(filter_defaults.get('voxel_centered', False)))
-                        if not kept or (check and reports[0].get("max_cell_count", 1) == 0):
-                            failure = reports[0].get("reason") or "no_label_section"
-                            continue
-                        fov = reports[0].get("fov_boundary")
                     signature = (index, round(float(target), 6))
                     duplicate = signature in seen
                     if requested_spec["anchor"] == "label_connections":
@@ -645,6 +704,8 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                         "conditional_level_fallback": bool(selection.get("conditional_level_fallback")),
                         "requested_label_level": selection.get("requested_label_level"),
                         "missing_connected_labels": selection.get("missing_connected_labels", [])}
+                    if flow_midpoint:
+                        plane.placement["flow_direction_midpoint"] = True
                     if spec["position"] in {"near","before_end","after_start"}:
                         plane.placement.update(requested_offset_mm=float(spec.get("offset_mm",5.)),
                             offset_reference=("flow_end" if spec["position"]=="before_end" else
@@ -689,7 +750,9 @@ def generate_landmark_label_planes(context, name, value, rule, smooth_paths, seg
                     break
                 if accepted is None:
                     qc.setdefault("omitted_positions", []).append({"reason": failure, "placement_index": placement_index,
-                        "path_index": index, "main_path_index": main_index, "anchor": spec["anchor"], "rule_trace": trace})
+                        "path_index": index, "main_path_index": main_index, "anchor": spec["anchor"], "rule_trace": trace,
+                        "center_mm": np.asarray(plane.center).tolist(), "normal": np.asarray(plane.normal).tolist(),
+                        **support_evidence})
                 else:
                     output.append(accepted)
                     record["actual_plane_count"] = 1

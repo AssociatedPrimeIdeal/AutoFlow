@@ -8,6 +8,8 @@ def placement_warning_codes(placement):
         warnings.append('connection_anchor_fallback')
     if placement.get('short_interval_midpoint'):
         warnings.append('short_interval_midpoint')
+    if placement.get('flow_direction_midpoint'):
+        warnings.append('flow_direction_midpoint')
     if abs(float(placement.get('search_shift_mm') or 0.)) > 1e-8:
         warnings.append('placement_search_shift')
     if placement.get('conditional_level_fallback'):
