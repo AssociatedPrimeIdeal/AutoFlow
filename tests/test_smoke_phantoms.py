@@ -8850,6 +8850,43 @@ def test_noise_removal_only_masks_pcmra_and_keeps_steady_flow():
     assert not empty.any()
 
 
+def test_pcmra_coherence_defaults_to_strong_and_only_weights_rendering():
+    from autoflow.algorithms.noise_removal import pcmra_display_frame
+
+    ws = Workspace()
+    ws.data_loaded = True
+    ws.venc = np.full(3, 150.0)
+    ws.resolution = np.ones(3)
+    ws.mag_raw = np.ones((16, 5, 5, 1), dtype=np.float32)
+    flow = np.zeros((16, 5, 5, 4, 3), dtype=np.float32)
+    flow[..., 0] = 30.0
+    flow[8:, ..., 0] *= [1, -1, 1, -1]
+    ws.flow_raw = flow.copy()
+    ws.flow_raw.setflags(write=False)
+    engine = PipelineEngine()
+
+    assert engine.run_step(ws, StepId.GENERATE_PCMRA, lambda _: None).success
+    assert ws.noise_removal_result["coherence_strength"] == "strong"
+    raw = ws.pcmra_array.copy()
+    measurement_mask = ws.measurement_noise_mask.copy()
+    weighted = pcmra_display_frame(raw, mask=ws.pcmra_render_mask, weight=ws.pcmra_render_weight)
+    assert weighted[2, 2, 2] == pytest.approx(30.0)
+    assert weighted[13, 2, 2] == 0.0
+    assert raw[13, 2, 2, 0] == 30.0
+
+    restored = Workspace()
+    restored.restore_dict(ws.snapshot_dict(array_value=np.asarray))
+    np.testing.assert_array_equal(restored.pcmra_render_weight, ws.pcmra_render_weight)
+    assert restored.noise_removal_params.coherence_strength == "strong"
+
+    ws.noise_removal_params.coherence_strength = "off"
+    assert engine.run_step(ws, StepId.GENERATE_PCMRA, lambda _: None).success
+    assert ws.pcmra_render_weight is None
+    np.testing.assert_array_equal(ws.pcmra_array, raw)
+    np.testing.assert_array_equal(ws.measurement_noise_mask, measurement_mask)
+    np.testing.assert_array_equal(ws.flow_raw, flow)
+
+
 def test_noise_removal_defaults_and_manual_configuration():
     import inspect
     from autoflow.case_types import NoiseRemovalConfig, MeasurementNoiseConfig

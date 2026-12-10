@@ -32,7 +32,7 @@ Automatic basic metrics use a square-root rule based on the number of plane-phas
 
 Skeleton generation uses separate passes for configured systemic branches. Older workspaces open normally, and rebuilding the skeleton and graph applies the current method. The **Contact surface** option has been removed from the GUI, CLI and API. Dynamic 1 mm label resampling writes each phase contiguously to reduce skeleton preparation time.
 
-PC-MRA keeps its selected 3D colormap when the layer is rebuilt. Newly generated PC-MRA QC videos use the same colormap as the 3D layer.
+PC-MRA keeps its selected 3D colormap when the layer is rebuilt. Newly generated PC-MRA QC videos use the same colormap as the 3D layer. 3D PC-MRA defaults to Strong coherence weighting. Choose Medium or Off in **Noise Removal → PC-MRA rendering**.
 
 In 3D View, left-click to select a plane or centerline path, Ctrl+left-click to toggle planes, and right-click to open the object's menu. The path menu adds a batch of cross-sections. Its dialog asks for the plane count and offers spacing and end margins under **Advanced Parameters**.
 

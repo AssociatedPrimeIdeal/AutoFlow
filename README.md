@@ -28,7 +28,7 @@ AutoFlow brings correction, segmentation, plane metrics, hemodynamics, and quali
 It supports cardiopulmonary, cerebrovascular, carotid, portal venous, and renal artery analysis.
 The CLI and GUI **Preprocessing → Segment & BGC** action fill missing segmentation and background correction for complex H5 with the Dataset7020 joint checkpoint.
 In the dual-VENC workflow, AutoFlow fits the two encodings separately, fuses segmentation, and reconstructs DV after optional LV/HV unwrapping.
-Noise removal offers `magnitude_temporal` and `magnitude_local_velocity`. Basic plane measurements default to the local magnitude/velocity mask at **2.5% global magnitude, 75% local ratio, 2 mm Gaussian sigma and normalized-speed P90 > 0.1**. Right-click **Preprocessing → Noise Removal** to adjust rendering and measurement settings independently; acquired fields and anatomical ROI are preserved.
+Noise removal offers `magnitude_temporal` and `magnitude_local_velocity`. The 3D PC-MRA view defaults to Strong coherence weighting with Medium and Off available. Basic plane measurements default to the local magnitude/velocity mask at **2.5% global magnitude, 75% local ratio, 2 mm Gaussian sigma and normalized-speed P90 > 0.1**. Right-click **Preprocessing → Noise Removal** to adjust rendering and measurement settings independently; acquired fields and anatomical ROI are preserved.
 
 ## Quick start
 

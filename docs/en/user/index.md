@@ -194,6 +194,7 @@
 | 界面参数 | 位置 | 含义与用法 | 字段 |
 | --- | --- | --- | --- |
 | Enable | PC-MRA rendering | 启用本页的筛选。PC-MRA 页影响显示，Measurements 页影响基本切面的定量采样。 | `enabled` |
+| Coherence weighting | PC-MRA rendering | Strong by default. Choose Medium or Off and select **Save and run** to refresh the 3D PC-MRA layer. | `coherence_strength` |
 | Method | PC-MRA rendering | magnitude_temporal 结合幅度与速度时域标准差；magnitude_local_velocity 结合局部幅度与归一化速度门限。 可选 Magnitude + temporal speed SD、Global/local magnitude + velocity。 | `method` |
 | Magnitude fraction of maximum | PC-MRA rendering | 以时间平均幅度的全局最大值为基准设幅度下限，调低会保留更多低信号体素。 | `magnitude_fraction` |
 | Temporal SD fraction of maximum | PC-MRA rendering | 时间速度标准差上限占最大标准差的比例，仅时间幅度法使用。0 关闭此条件。 | `velocity_std_max` |

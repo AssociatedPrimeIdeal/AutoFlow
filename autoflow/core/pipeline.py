@@ -32,7 +32,7 @@ from ..algorithms import (
     segmentation_timestamp,
 )
 from ..algorithms.phase_unwrapping import unwrap_phase, resolve_mask_source
-from ..algorithms.noise_removal import (pcmra_render_mask, noise_mask_arguments,
+from ..algorithms.noise_removal import (pcmra_coherence_weight, pcmra_render_mask, noise_mask_arguments,
     build_measurement_noise_mask, ensure_measurement_noise_mask, measurement_noise_signature)
 from ..algorithms.data.venc import _reconstruct_dual_venc
 from ..algorithms.flow_seeding import volume_seed_domain
@@ -1369,6 +1369,12 @@ class PipelineEngine:
         return StepResult(StepId.RECONSTRUCT_DUAL_VENC, True, False,
                           "Dual-VENC reconstructed using the current LV and HV velocity fields")
 
+    @staticmethod
+    def _render_noise_signature(ws):
+        cfg = ws.noise_removal_params
+        return (measurement_noise_signature(ws.mag_raw, ws.flow_raw, cfg, spacing=ws.resolution, venc=ws.venc),
+                cfg.coherence_strength)
+
     def _step_remove_noise(self, ws):
         if not ws.data_loaded or ws.mag_raw is None or ws.flow_raw is None:
             return StepResult(StepId.REMOVE_NOISE, False, False, "Load magnitude and velocity before noise removal")
@@ -1399,6 +1405,10 @@ class PipelineEngine:
             else:
                 mask, report = render_mask()
                 measurement_mask, measurement_report = measurement_mask_for_case()
+            weight = None
+            if mask is not None and cfg.coherence_strength != "off":
+                weight, details = pcmra_coherence_weight(ws.mag_raw, ws.flow_raw, strength=cfg.coherence_strength)
+                report.update(details)
         except TaskCancelled:
             raise
         except Exception as exc:
@@ -1411,9 +1421,8 @@ class PipelineEngine:
             or (old_mask is not None and measurement_mask is not None and not np.array_equal(old_mask, measurement_mask)))
         ws.pcmra_render_mask = mask
         ws.noise_removal_result = report
-        ws.pcmra_render_weight = None
-        ws._noise_render_signature = measurement_noise_signature(ws.mag_raw, ws.flow_raw, cfg,
-            spacing=ws.resolution, venc=ws.venc) if cfg.enabled else None
+        ws.pcmra_render_weight = weight
+        ws._noise_render_signature = self._render_noise_signature(ws)
         ws.measurement_noise_mask = measurement_mask
         ws.measurement_noise_result = measurement_report
         ws._measurement_noise_signature = measurement_noise_signature(ws.mag_raw, ws.flow_raw, ws.measurement_noise_params,
@@ -1445,9 +1454,8 @@ class PipelineEngine:
         if (flow.ndim != 5 or flow.shape[-1] != 3 or magnitude.ndim != 4
                 or magnitude.shape[:3] != flow.shape[:3] or magnitude.shape[3] not in (1, flow.shape[3])):
             return StepResult(StepId.GENERATE_PCMRA, False, False, "Magnitude/velocity dimensions do not match for PC-MRA")
-        if ws.noise_removal_params.enabled and (ws.pcmra_render_mask is None or
-                getattr(ws, "_noise_render_signature", None) != measurement_noise_signature(
-                    ws.mag_raw, ws.flow_raw, ws.noise_removal_params, spacing=ws.resolution, venc=ws.venc)):
+        if ((ws.noise_removal_params.enabled or ws.pcmra_render_mask is not None)
+                and getattr(ws, "_noise_render_signature", None) != self._render_noise_signature(ws)):
             result = self._step_remove_noise(ws)
             if not result.success:
                 return StepResult(StepId.GENERATE_PCMRA, False, False, result.message)

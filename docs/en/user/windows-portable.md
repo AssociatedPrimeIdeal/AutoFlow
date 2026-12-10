@@ -6,6 +6,8 @@ New portable builds include the CUDA 13 TensorRT runtime and ONNX for complex-H5
 
 A push to `dev` starts Linux regression tests. After they pass, GitHub Actions builds the Windows x64 package, verifies the GUI and publishes a numbered GitHub Release. You can also build the package locally. The portable build provides the full GUI, DICOM conversion, 3D and 4D nnUNet inference, segmentation review in SpatioTemporal Labeler, traditional and learned phase unwrapping, metrics, and video export. PUDIP-Flow and GUST-Flow retain their Experimental status. The supplied `build-check.json` records whether CUDA execution was tested on the build host.
 
+3D PC-MRA uses **Strong** coherence weighting by default. Right-click **Preprocessing → Noise Removal** and open **PC-MRA rendering** to change it. Choose **Medium** or **Off** and select **Save and run** to refresh 3D PC-MRA. The setting is independent of **Measurements** and also applies to rendered PC-MRA videos. For a workspace saved before this setting was available, run **Noise Removal** to rebuild its display weights.
+
 ## Download and launch
 
 1. Open [GitHub Releases](https://github.com/AssociatedPrimeIdeal/AutoFlow/releases) and download the latest portable ZIP or every archive part with the joiner and manifest. See [Windows build instructions](../developer/windows-packaging.md) for local builds.

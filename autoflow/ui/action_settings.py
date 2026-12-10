@@ -219,6 +219,8 @@ def _action_sections(action, ws):
         return [("PC-MRA rendering", [
             render_flag,
             option(n + "method", "Method", *methods, visible=render_enabled),
+            option(n + "coherence_strength", "Coherence weighting", ("Off", "off"),
+                   ("Medium", "medium"), ("Strong", "strong"), visible=render_enabled),
             number(n + "magnitude_fraction", "Magnitude fraction of maximum", 0, 1, visible=render_enabled),
             number(n + "velocity_std_max", "Temporal SD fraction of maximum", 0, 1,
                    visible=lambda v: render_enabled(v) and v[n + "method"] == "magnitude_temporal"),

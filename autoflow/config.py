@@ -357,6 +357,7 @@ DEFAULT_CONFIG_BUNDLE: Dict[str, Dict[str, Any]] = {
         "ignore_embedded_segmentation": False,
     },
     "noise_removal": {"enabled": True, "method": "magnitude_temporal", "magnitude_fraction": 0.05, "velocity_std_max": 0.80,
+                      "coherence_strength": "strong",
                       "local_magnitude_ratio": 0.75, "local_sigma_mm": 2.0, "velocity_gate_enabled": True,
                       "velocity_percentile": 90.0, "velocity_threshold": 0.1},
     "measurement_noise": {"enabled": True, "method": "magnitude_local_velocity", "magnitude_fraction": 0.025,

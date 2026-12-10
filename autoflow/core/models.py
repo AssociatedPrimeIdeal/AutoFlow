@@ -2132,10 +2132,20 @@ class Workspace:
         self._measurement_noise_signature = None
         self.noise_removal_result = copy.deepcopy(d.get("noise_removal_result", {}))
         self.pcmra_render_mask = None if d.get("pcmra_render_mask") is None else np.asarray(d["pcmra_render_mask"], dtype=bool)
-        self.pcmra_render_weight = None  # Retired coherence weights are not restored.
+        self.pcmra_render_weight = None
+        strength = self.noise_removal_params.coherence_strength
+        if self.noise_removal_params.enabled and strength != "off":
+            weight = d.get("pcmra_render_weight")
+            if (weight is not None and self.pcmra_render_mask is not None
+                    and self.noise_removal_result.get("coherence_strength") == strength
+                    and np.shape(weight) == self.pcmra_render_mask.shape):
+                self.pcmra_render_weight = np.asarray(weight, dtype=np.float32)
+            elif d.get("pcmra_array") is not None:
+                self.pipeline.completed.pop(StepId.REMOVE_NOISE.value, None)
         retired_noise_methods = {"magnitude", "magnitude_4d", "magnitude_max"}
         if d.get("noise_removal_params", {}).get("method") in retired_noise_methods:
             self.pcmra_render_mask = None
+            self.pcmra_render_weight = None
             self.noise_removal_result = {}
             self.pipeline.completed.pop(StepId.REMOVE_NOISE.value, None)
         if ("measurement_noise_params" not in d or
